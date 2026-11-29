@@ -1,10 +1,5 @@
 /* ============================================================
    Kotak_Orders.js — Order Execution for Kotak Neo
-   ============================================================
-   Features:
-   1. Place, Modify, Cancel orders.
-   2. Supports CNC (Delivery), MIS (Intraday), and MTF.
-   3. Multi-user: Uses the userId to fetch the correct session.
    ============================================================ */
 
 import { getKotakSession } from './Kotak_Auth.js';
@@ -27,50 +22,44 @@ async function kotakRequest(userId, endpoint, method, payloadJson) {
   const options = { method, headers };
 
   if (method === 'POST' || method === 'PUT') {
-    // Kotak requires the JSON string to be passed as 'jData' in urlencoded format
     options.body = new URLSearchParams({ jData: JSON.stringify(payloadJson) });
   }
 
   const res = await fetch(url, options);
   const data = await res.json();
 
-  // Kotak usually returns { stat: "Ok", ... } on success, or an error structure
+  // Print the exact Kotak error to understand why it failed
   if (data.stat !== 'Ok' && !data.nOrdNo) {
-    throw new Error(data.emsg || data.message || 'Order execution failed');
+    console.error('🔴 Kotak API Rejection:', JSON.stringify(data));
+    throw new Error(data.emsg || data.message || data.errMsg || JSON.stringify(data));
   }
 
   return data;
 }
 
-/**
- * Place an Order
- * @param {string} userId - Unique User ID
- * @param {Object} order - { sym, qty, side, price, type, product, triggerPrice }
- */
 export async function placeOrder(userId, order) {
   try {
     const isBuy = order.side.toUpperCase() === 'BUY';
     
-    // Map product types: CNC (Delivery), MIS (Intraday), MTF (Margin)
     const validProducts = ['CNC', 'MIS', 'MTF'];
     const product = validProducts.includes(order.product?.toUpperCase()) 
                     ? order.product.toUpperCase() 
-                    : 'MIS'; // Default to Intraday
+                    : 'MIS';
 
     const payload = {
-      am: "NO",                                // Algo Name (None)
-      dq: "0",                                 // Disclosed Quantity
-      es: "nse_cm",                            // Exchange Segment (NSE Cash)
-      mp: "0",                                 // Market Protection
-      pc: product,                             // Product Code (CNC/MIS/MTF)
-      pf: "N",                                 // Portfolio Flag
-      pr: String(order.price || "0"),          // Price (0 for Market)
-      pt: order.type?.toUpperCase() || "MKT",  // Price Type (MKT/L)
-      qt: String(order.qty),                   // Quantity
-      rt: "DAY",                               // Retention Type (DAY/IOC)
-      tp: String(order.triggerPrice || "0"),   // Trigger Price (For SL)
-      ts: order.sym,                           // Trading Symbol (e.g., INFY-EQ)
-      tt: isBuy ? "B" : "S"                    // Transaction Type (Buy/Sell)
+      am: order.am || "NO",                    // <-- FIXED: Accepts AMO flag
+      dq: "0",                                 
+      es: "nse_cm",                            
+      mp: "0",                                 
+      pc: product,                             
+      pf: "N",                                 
+      pr: String(order.price || "0"),          
+      pt: order.type?.toUpperCase() || "MKT",  
+      qt: String(order.qty),                   
+      rt: "DAY",                               
+      tp: String(order.triggerPrice || "0"),   
+      ts: order.sym,                           
+      tt: isBuy ? "B" : "S"                    
     };
 
     const res = await kotakRequest(userId, '/quick/order/rule/ms/place', 'POST', payload);
@@ -84,22 +73,17 @@ export async function placeOrder(userId, order) {
   }
 }
 
-/**
- * Modify an existing Order
- * @param {string} userId - Unique User ID
- * @param {Object} order - { orderId, qty, price, type }
- */
 export async function modifyOrder(userId, order) {
   try {
     const payload = {
       am: "NO",
-      no: String(order.orderId),               // Order ID to modify
-      pr: String(order.price || "0"),          // New Price
-      pt: order.type?.toUpperCase() || "MKT",  // Price Type
-      qt: String(order.qty),                   // New Quantity
-      rt: "DAY",                               // Retention Type
-      tp: String(order.triggerPrice || "0"),   // New Trigger Price
-      vd: "DAY"                                // Validity
+      no: String(order.orderId),               
+      pr: String(order.price || "0"),          
+      pt: order.type?.toUpperCase() || "MKT",  
+      qt: String(order.qty),                   
+      rt: "DAY",                               
+      tp: String(order.triggerPrice || "0"),   
+      vd: "DAY"                                
     };
 
     const res = await kotakRequest(userId, '/quick/order/rule/ms/modify', 'POST', payload);
@@ -113,11 +97,6 @@ export async function modifyOrder(userId, order) {
   }
 }
 
-/**
- * Cancel an existing Order
- * @param {string} userId - Unique User ID
- * @param {string} orderId - Order ID to cancel
- */
 export async function cancelOrder(userId, orderId) {
   try {
     const payload = {

@@ -1101,7 +1101,7 @@ app.get('/api/screener/margins', auth, (req, res) => {
 
 app.post('/api/user/broker-credentials', auth, async (req, res) => {
   const { broker, client_id, user_api_key, totp_secret, mpin } = req.body;
-  const username = req.user.username || req.user.name; // From your JWT token
+  const username = req.user.username || req.user.name; 
 
   try {
     await db.query(`
@@ -1120,6 +1120,61 @@ app.post('/api/user/broker-credentials', auth, async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
+
+// --- NEW: BROKER TEST CONNECTION ROUTE ---
+app.post('/api/broker/test-connection', auth, async (req, res) => {
+  const { broker } = req.body;
+  const username = req.user.username || req.user.name || 'admin';
+
+  try {
+    // 1. Fetch saved credentials from DB
+    const { rows } = await db.query(
+      `SELECT client_id, user_api_key, totp_secret, mpin FROM broker_credentials WHERE username = $1 AND broker = $2`,
+      [username, broker]
+    );
+
+    if (rows.length === 0) {
+      return res.json({ success: false, error: 'No credentials saved. Please save them first.' });
+    }
+
+    const creds = rows[0];
+
+    // 2. Test Connection based on Broker
+    if (broker === 'kotak') {
+      // Import Kotak Auth dynamically
+      const { loginKotak } = await import('./brokers/kotak/Kotak_Auth.js');
+      
+      // NOTE: Since your DB schema does NOT have a "mobile" column yet, 
+      // we will use the mobile number from the frontend payload OR a dummy.
+      // Make sure to add mobile to the save route later if needed.
+      const mobile = req.body.mobile || '+919241112146'; // Fallback to your number
+
+      const loginRes = await loginKotak(username, {
+        apiKey: creds.user_api_key,
+        mobile: mobile,
+        ucc: creds.client_id,
+        totpSecret: creds.totp_secret,
+        mpin: creds.mpin
+      });
+
+      if (loginRes.success) {
+        return res.json({ success: true, message: 'Kotak Connected Successfully' });
+      } else {
+        // Return the exact error from Kotak (e.g., "MPIN Validation Failed")
+        return res.json({ success: false, error: loginRes.error });
+      }
+    } 
+    else {
+      return res.json({ success: false, error: `Testing for ${broker} is not implemented yet.` });
+    }
+
+  } catch (err) {
+    console.error('Broker Test Error:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+// ------------------------------------------
+
 
 app.get('/api/screener/stream', (req, res) => {
   const token = req.query.token;

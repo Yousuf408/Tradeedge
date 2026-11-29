@@ -689,13 +689,15 @@ Rahul Verma,9876543212,5d"></textarea>
         <!-- OTHER BROKERS -->
         <div id="otherBrokerFields" style="display:none;"><p>🔑 Enter credentials for your selected broker.</p></div>
 
-        <!-- SAVE BUTTON -->
-        <div style="margin-top: 20px;">
+              <!-- SAVE BUTTON -->
+        <div style="margin-top: 20px; display: flex; gap: 10px; align-items: center;">
           <button class="btn btn-primary" onclick="saveBrokerDetails()">💾 Save Broker Details</button>
+          <button class="btn btn-outline" onclick="testBrokerConnection()" id="testConnBtn">🔌 Test Connection</button>
+          <span id="connStatusBadge" style="font-size: 13px; font-weight: 600; display: none;"></span>
         </div>
       </div>
     </div>
-
+     
     <div class="panel-glass">
       <div class="panel-head"><h3>⚡ Risk Management</h3></div>
       <div class="panel-body settings-grid">

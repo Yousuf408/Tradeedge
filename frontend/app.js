@@ -1,6 +1,6 @@
 /* ============================================================
    APP.JS
-   Settings + Theme toggle
+   Settings + Theme toggle + Broker Connection Test
    ============================================================ */
 
 /* ============================================================
@@ -31,7 +31,6 @@ function updateThemeIcon(theme) {
   icon.textContent = theme === 'dark' ? '☀️' : '🌙';
 }
 
-// Apply saved theme on load
 (function initTheme() {
   const saved = localStorage.getItem('ta_theme') || 'light';
   applyTheme(saved);
@@ -48,17 +47,18 @@ function loadPortfolio() { /* removed — no-op */ }
 function toggleBrokerFields() {
   const b = document.getElementById('brokerSelect').value;
   
-  // Show/Hide Dhan fields
   const dhanDiv = document.getElementById('dhanFields');
   if (dhanDiv) dhanDiv.style.display = (b === 'dhan') ? 'grid' : 'none';
   
-  // Show/Hide Kotak fields
   const kotakDiv = document.getElementById('kotakFields');
   if (kotakDiv) kotakDiv.style.display = (b === 'kotak') ? 'grid' : 'none';
   
-  // Show/Hide Other fields
   const otherDiv = document.getElementById('otherBrokerFields');
   if (otherDiv) otherDiv.style.display = (b && b !== 'dhan' && b !== 'kotak') ? 'block' : 'none';
+
+  // Hide connection status when switching brokers
+  const badge = document.getElementById('connStatusBadge');
+  if (badge) badge.style.display = 'none';
 }
 
 async function saveBrokerDetails() {
@@ -81,7 +81,6 @@ async function saveBrokerDetails() {
   }
 
   try {
-    // API and getToken() are defined in screener.js, which loads before app.js
     const res = await fetch(API + '/api/user/broker-credentials', {
       method: 'POST',
       headers: {
@@ -93,7 +92,9 @@ async function saveBrokerDetails() {
     const data = await res.json();
     
     if (data.success) {
-      showToast('✅ Saved', 'Broker details saved successfully');
+      showToast('✅ Saved', 'Broker details saved successfully. Testing connection...');
+      // Automatically trigger test after save
+      testBrokerConnection();
     } else {
       showToast('❌ Error', data.error || 'Failed to save');
     }
@@ -103,6 +104,54 @@ async function saveBrokerDetails() {
 }
 
 /* ============================================================
-   SECTION 4 — INIT
+   SECTION 4 — TEST BROKER CONNECTION
+   ============================================================ */
+async function testBrokerConnection() {
+  const broker = document.getElementById('brokerSelect').value;
+  if (!broker) return showToast('⚠️ Error', 'Please select a broker first');
+
+  const btn = document.getElementById('testConnBtn');
+  const badge = document.getElementById('connStatusBadge');
+  
+  btn.disabled = true;
+  btn.textContent = '⏳ Testing...';
+  badge.style.display = 'none';
+
+  try {
+    const res = await fetch(API + '/api/broker/test-connection', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + getToken()
+      },
+      body: JSON.stringify({ broker })
+    });
+    
+    const data = await res.json();
+    
+    badge.style.display = 'inline-block';
+    
+    if (data.success) {
+      badge.textContent = '🟢 Connected';
+      badge.style.color = 'var(--success)';
+      showToast('✅ Connection Successful', `${broker.toUpperCase()} is connected and ready to trade.`);
+    } else {
+      badge.textContent = '🔴 Failed';
+      badge.style.color = 'var(--danger)';
+      showToast('❌ Connection Failed', data.error || 'Could not authenticate with broker.');
+    }
+  } catch (err) {
+    badge.style.display = 'inline-block';
+    badge.textContent = '🔴 Network Error';
+    badge.style.color = 'var(--danger)';
+    showToast('❌ Error', 'Network error while testing connection');
+  }
+
+  btn.disabled = false;
+  btn.textContent = '🔌 Test Connection';
+}
+
+/* ============================================================
+   SECTION 5 — INIT
    ============================================================ */
 toggleBrokerFields();

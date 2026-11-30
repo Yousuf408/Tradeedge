@@ -65,6 +65,7 @@ let scanData = [];
 let liveSSE = null;
 let latestTicks = {}; 
 let motherHighMap = {}; 
+let refreshTimer = null;
 
 // Set default date on load
 $('scanDate').value = getLastWorkingDay();
@@ -121,8 +122,8 @@ function updateLiveUI(ticks) {
       data.changePctEl.textContent = (pct > 0 ? '+' : '') + pct.toFixed(2) + '%';
     }
 
-    // Update Breakout Badge (if not already flagged)
-    if (price > data.mother_high && !data.trEl.classList.contains('live-broken')) {
+    // FIXED: Badge logic. Only show "Touched" if the backend hasn't confirmed a breakout yet.
+    if (price > data.mother_high && !data.trEl.classList.contains('live-broken') && !data.isConfirmed) {
       data.trEl.classList.add('live-broken');
       data.badgeEl.innerHTML = `<span class="badge b-wait" style="animation: pulse 1.5s infinite;">⏳ Touched (Wait 5m)</span>`;
       data.trEl.style.backgroundColor = 'rgba(245, 158, 11, 0.1)';
@@ -131,13 +132,15 @@ function updateLiveUI(ticks) {
 }
 
 // ─── 3. RUN SCAN ──────────────────────────────────────────
-async function runScan() {
+async function runScan(isAutoRefresh = false) {
   const date = $('scanDate').value;
-  $('tbody').innerHTML = `<tr><td colspan="12" style="text-align:center; padding: 20px; color: var(--text-muted);">Scanning ${date}... (this may take a few seconds)</td></tr>`;
   
-  // Stop live monitor if running
-  if ($('stopAutoBtn').style.display === 'inline-flex') {
-      $('stopAutoBtn').click();
+  if (!isAutoRefresh) {
+    $('tbody').innerHTML = `<tr><td colspan="12" style="text-align:center; padding: 20px; color: var(--text-muted);">Scanning ${date}... (this may take a few seconds)</td></tr>`;
+    // Stop live monitor if running manually
+    if ($('stopAutoBtn').style.display === 'inline-flex') {
+        $('stopAutoBtn').click();
+    }
   }
 
   try {
@@ -148,11 +151,9 @@ async function runScan() {
     
     if (!json.success) throw new Error(json.error);
     
-    // Keep ALL data for the Auto-Trader (including ❌ No)
     scanData = json.data; 
     motherHighMap = {}; 
     
-    // Fetch initial LTPs to populate the table immediately
     if (scanData.length > 0) {
       const tokens = scanData.map(d => d.token);
       try {
@@ -173,7 +174,6 @@ async function runScan() {
     // FILTER DATA FOR UI (Only show Yes or False Break)
     const uiData = scanData.filter(d => d.is_breakout === 'Yes' || d.breakout_ts != null);
     
-    // RENDER UI WITH FILTERED DATA
     render({ 
       data: uiData, 
       totalScanned: scanData.length, 
@@ -181,8 +181,7 @@ async function runScan() {
       scanMs: json.scanMs 
     });
 
-    // Auto-Start Paper Trade if there are setups (Uses the full scanData)
-    if (scanData.length > 0 && $('tradeMode').value === 'PAPER') {
+    if (!isAutoRefresh && scanData.length > 0 && $('tradeMode').value === 'PAPER') {
       const stocksToTrade = scanData.filter(d => d.is_breakout !== 'Yes').map(d => ({
         sym: d.sym, token: d.token, mother_high: d.mother_high, sector: d.sector
       }));
@@ -193,7 +192,9 @@ async function runScan() {
     }
     
   } catch (e) {
-    $('tbody').innerHTML = `<tr><td colspan="12" style="text-align:center; padding: 20px; color: var(--danger);">Error: ${e.message}</td></tr>`;
+    if (!isAutoRefresh) {
+      $('tbody').innerHTML = `<tr><td colspan="12" style="text-align:center; padding: 20px; color: var(--danger);">Error: ${e.message}</td></tr>`;
+    }
   }
 }
 
@@ -208,7 +209,6 @@ function render({ data, totalScanned, isLive, scanMs }) {
   });
   const avgChg = validChg ? (sumChg / validChg) : 0;
 
-  // UPDATE SUMMARY: Show Total Scanned (background) + UI Filtered counts
   $('summary').innerHTML = `
     <div class="card"><div class="card-label">Total Setups</div><div class="card-val">${totalScanned || data.length}</div></div>
     <div class="card"><div class="card-label">Intraday Breakouts</div><div class="card-val" style="color: var(--warning)">${broke}</div></div>
@@ -234,13 +234,20 @@ function render({ data, totalScanned, isLive, scanMs }) {
 
     const currentLtp = latestTicks[d.token] ? '₹' + (+latestTicks[d.token]).toFixed(2) : '—';
     
-    // Calculate dynamic change % for initial render
     let currentPct = d.change_pct;
     if (latestTicks[d.token] && d.mother_high) {
        currentPct = ((latestTicks[d.token] - d.mother_high) / d.mother_high) * 100;
     }
 
-    motherHighMap[d.token] = { mother_high: Number(d.mother_high), trEl: null, badgeEl: null, ltpEl: null, changePctEl: null };
+    // FIX: Store the DB confirmation status so live ticks don't override it
+    motherHighMap[d.token] = { 
+      mother_high: Number(d.mother_high), 
+      isConfirmed: d.is_breakout === 'Yes' || d.breakout_ts != null,
+      trEl: null, 
+      badgeEl: null, 
+      ltpEl: null, 
+      changePctEl: null 
+    };
 
     return `<tr data-token="${d.token}">
       <td>${i + 1}</td>
@@ -258,7 +265,6 @@ function render({ data, totalScanned, isLive, scanMs }) {
     </tr>`;
   }).join('');
 
-  // Cache elements for real-time SSE updates
   document.querySelectorAll('#tbody tr').forEach(tr => {
     const token = tr.dataset.token;
     if (motherHighMap[token]) {
@@ -286,8 +292,7 @@ $('startAutoBtn').addEventListener('click', async () => {
     if (!confirmReal) return;
   }
 
-  // Uses the FULL scanData (including ❌ No) so it can monitor them
-   const stocksToTrade = scanData.filter(d => d.is_breakout !== 'Yes').map(d => ({
+  const stocksToTrade = scanData.filter(d => d.is_breakout !== 'Yes').map(d => ({
     sym: d.sym,
     token: d.token,
     mother_high: d.mother_high,
@@ -348,9 +353,21 @@ $('stopAutoBtn').addEventListener('click', async () => {
 });
 
 // ─── 6. INIT & EVENTS ─────────────────────────────────────
-$('scanDate').addEventListener('change', runScan); // Auto scan when date changes
+$('scanDate').addEventListener('change', () => runScan(false));
 
 window.addEventListener('load', () => {
   startSSE(); 
-  runScan();  // Auto scan immediately on page load
+  runScan(false);  // Initial manual scan
+
+  // Start auto-refresh every 60 seconds
+  if (refreshTimer) clearInterval(refreshTimer);
+  refreshTimer = setInterval(() => {
+    // Only auto-refresh if we are NOT on a past date
+    const date = $('scanDate').value;
+    const today = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().split('T')[0];
+    // If scanning the live date or the previous working day, keep refreshing
+    if (date === today || date === getLastWorkingDay()) {
+      runScan(true); 
+    }
+  }, 60000); 
 });

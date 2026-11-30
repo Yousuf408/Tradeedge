@@ -1,5 +1,5 @@
 /* ============================================================
-   btstRoutes.js — BTST Engine (No Fake Historical Sectors)
+   btstRoutes.js — BTST Engine (Fixed Breakout Logic)
    ============================================================ */
 
 import express from 'express';
@@ -14,10 +14,6 @@ const pkey = (userId, token) => `${userId}|${token}`;
 
 async function savePos(db, p) {
   try {
-    // Only save sector info if it actually broke out
-    const finalSectorName = p.status === 'open' || p.reason ? p.sectorName : null;
-    const finalSectorRank = p.status === 'open' || p.reason ? p.sectorRank : null;
-
     await db.query(
       `INSERT INTO auto_positions
          (date, token, user_id, sym, qty, entry, sl, stage, peak, status, exit_price, exit_reason, entry_at, exit_at, updated_at, side, strategy, sector_name, sector_rank)
@@ -27,7 +23,7 @@ async function savePos(db, p) {
          status=EXCLUDED.status, exit_price=EXCLUDED.exit_price,
          exit_reason=EXCLUDED.exit_reason, exit_at=EXCLUDED.exit_at, updated_at=NOW(), side=EXCLUDED.side`,
       [p.entryDate, p.token, p.userId, p.sym, p.qty, p.entry, p.sl, p.stage, p.entry,
-       p.status, p.exitPrice, p.reason, p.entryAt, p.exitAt, p.side || 'BUY', 'BTST', finalSectorName, finalSectorRank]
+       p.status, p.exitPrice, p.reason, p.entryAt, p.exitAt, p.side || 'BUY', 'BTST', p.sectorName || null, p.sectorRank || null]
     );
   } catch (e) { console.error('BTST DB Save Error:', e.message); }
 }
@@ -42,8 +38,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
       if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ success: false, error: 'date required' });
 
       const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
-      const todayStr = istNow.toISOString().slice(0, 10);
-      const isLive = date === todayStr;
+      const isLive = date === istNow.toISOString().slice(0, 10);
 
       // 1. CHECK IF ALREADY SCANNED (CACHE FROM DB)
       const { rows: cachedRows } = await db.query(
@@ -55,10 +50,11 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
         const data = cachedRows.map(r => ({
           sym: r.sym, token: r.token, mother_date: r.mother_date, mother_high: r.mother_high,
           mother_low: r.mother_low, inside_high: r.inside_high, inside_low: r.inside_low,
-                   days_inside: r.days_inside, change_pct: r.change_pct, t1_pct: r.t1_pct,
+          days_inside: r.days_inside, change_pct: r.change_pct, t1_pct: r.t1_pct,
           breakout_ts: r.breakout_ts, breakout_time_ist: r.breakout_time_ist, breakout_rvol: r.breakout_rvol,
-          // If a breakout time exists, it's a YES.
-          is_breakout: r.breakout_ts ? 'Yes' : 'No', sector: r.sector_name, sector_rank: r.sector_rank
+          // FIX: If breakout_ts exists, it's a Yes.
+          is_breakout: r.breakout_ts ? 'Yes' : 'No', 
+          sector: r.sector_name, sector_rank: r.sector_rank
         }));
         return res.json({ success: true, date, isLive, scanMs: 5, count: data.length, data });
       }
@@ -81,6 +77,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
           CASE WHEN t.next_close > m.high THEN ROUND(((t.next_close - m.high) / NULLIF(m.high, 0)) * 100, 2) ELSE NULL END AS change_pct,
           CASE WHEN t.next_close > m.high THEN ROUND(((t.next2_high - m.high) / NULLIF(m.high, 0)) * 100, 2) ELSE NULL END AS t1_pct,
           bt.breakout_ts, bt.breakout_time_ist, bt.breakout_rvol,
+          -- FIX: If breakout_ts exists, it's a Yes.
           CASE WHEN bt.breakout_ts IS NOT NULL THEN 'Yes' ELSE 'No' END AS is_breakout
         FROM daily_data t
         CROSS JOIN LATERAL (
@@ -105,23 +102,22 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
       const { rows } = await db.query(sql, [date, strategyId]);
       
       const sectorMap = app.getSectorByToken ? app.getSectorByToken() : {};
-      
-      // ONLY fetch live ranks if we are scanning TODAY.
       let ranks = {};
-      if (isLive) {
-        ranks = getSectorRanks();
-      }
+      if (isLive) ranks = getSectorRanks();
 
       const data = rows.map(r => {
         const sector = sectorMap[r.token] || 'MISC';
         
-        // ONLY assign rank if it's live AND a breakout happened
         let rank = null;
+        // Only fetch live rank if it's today AND a breakout happened
         if (isLive && r.breakout_ts != null) {
            rank = ranks[sector] || null;
         }
         
-        return { ...r, sector, sector_rank: rank };
+        // Force is_breakout to reflect breakout_ts existence
+        const isBreak = r.breakout_ts ? 'Yes' : 'No';
+        
+        return { ...r, is_breakout: isBreak, sector, sector_rank: rank };
       });
 
       // 3. SAVE RESULTS TO DB
@@ -132,11 +128,9 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
            values.push(
              date, d.token, d.sym, d.mother_date, d.mother_high, d.mother_low, 
              d.inside_high, d.inside_low, d.days_inside, d.change_pct, d.t1_pct, 
-             d.breakout_ts, d.breakout_time_ist, d.breakout_rvol, 
-             (d.breakout_ts ? 'Yes' : 'No'), // <-- FORCE YES IF BREAKOUT EXISTS
+             d.breakout_ts, d.breakout_time_ist, d.breakout_rvol, d.is_breakout, 
              d.sector, d.sector_rank
            );
-           
            return `($${idx+1}::date, $${idx+2}, $${idx+3}, $${idx+4}::date, $${idx+5}::numeric, $${idx+6}::numeric, $${idx+7}::numeric, $${idx+8}::numeric, $${idx+9}::integer, $${idx+10}::numeric, $${idx+11}::numeric, $${idx+12}::timestamptz, $${idx+13}, $${idx+14}::numeric, $${idx+15}, $${idx+16}, $${idx+17}::integer)`;
         }).join(',');
         
@@ -144,7 +138,11 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
           INSERT INTO btst_setups 
             (scan_date, token, sym, mother_date, mother_high, mother_low, inside_high, inside_low, days_inside, change_pct, t1_pct, breakout_ts, breakout_time_ist, breakout_rvol, is_breakout, sector_name, sector_rank)
           VALUES ${placeholders}
-          ON CONFLICT (scan_date, token) DO NOTHING
+          ON CONFLICT (scan_date, token) DO UPDATE SET
+            is_breakout = EXCLUDED.is_breakout,
+            sector_rank = EXCLUDED.sector_rank,
+            breakout_ts = EXCLUDED.breakout_ts,
+            breakout_time_ist = EXCLUDED.breakout_time_ist
         `, values);
       }
 

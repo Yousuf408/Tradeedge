@@ -1,5 +1,5 @@
 /* ============================================================
-   btstRoutes.js — BTST Engine (Fixed Breakout Logic)
+   btstRoutes.js — BTST Engine (Bypass Cache & Fix Logic)
    ============================================================ */
 
 import express from 'express';
@@ -40,26 +40,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
       const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
       const isLive = date === istNow.toISOString().slice(0, 10);
 
-      // 1. CHECK IF ALREADY SCANNED (CACHE FROM DB)
-      const { rows: cachedRows } = await db.query(
-        `SELECT * FROM btst_setups WHERE scan_date = $1::date ORDER BY change_pct DESC NULLS LAST`, 
-        [date]
-      );
-
-      if (cachedRows.length > 0) {
-        const data = cachedRows.map(r => ({
-          sym: r.sym, token: r.token, mother_date: r.mother_date, mother_high: r.mother_high,
-          mother_low: r.mother_low, inside_high: r.inside_high, inside_low: r.inside_low,
-          days_inside: r.days_inside, change_pct: r.change_pct, t1_pct: r.t1_pct,
-          breakout_ts: r.breakout_ts, breakout_time_ist: r.breakout_time_ist, breakout_rvol: r.breakout_rvol,
-          // FIX: If breakout_ts exists, it's a Yes.
-          is_breakout: r.breakout_ts ? 'Yes' : 'No', 
-          sector: r.sector_name, sector_rank: r.sector_rank
-        }));
-        return res.json({ success: true, date, isLive, scanMs: 5, count: data.length, data });
-      }
-
-      // 2. IF NOT SCANNED, RUN THE SQL
+      // 1. RUN THE SQL FRESH (Skipping the cache for now to force update)
       const sql = `
         WITH daily_data AS (
           SELECT sym, date, MAX(token) AS token, MAX(day_high) AS high, MIN(day_low) AS low, MAX(day_close) AS close,
@@ -77,7 +58,6 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
           CASE WHEN t.next_close > m.high THEN ROUND(((t.next_close - m.high) / NULLIF(m.high, 0)) * 100, 2) ELSE NULL END AS change_pct,
           CASE WHEN t.next_close > m.high THEN ROUND(((t.next2_high - m.high) / NULLIF(m.high, 0)) * 100, 2) ELSE NULL END AS t1_pct,
           bt.breakout_ts, bt.breakout_time_ist, bt.breakout_rvol,
-          -- FIX: If breakout_ts exists, it's a Yes.
           CASE WHEN bt.breakout_ts IS NOT NULL THEN 'Yes' ELSE 'No' END AS is_breakout
         FROM daily_data t
         CROSS JOIN LATERAL (
@@ -107,20 +87,15 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
 
       const data = rows.map(r => {
         const sector = sectorMap[r.token] || 'MISC';
-        
         let rank = null;
-        // Only fetch live rank if it's today AND a breakout happened
         if (isLive && r.breakout_ts != null) {
            rank = ranks[sector] || null;
         }
-        
-        // Force is_breakout to reflect breakout_ts existence
         const isBreak = r.breakout_ts ? 'Yes' : 'No';
-        
         return { ...r, is_breakout: isBreak, sector, sector_rank: rank };
       });
 
-      // 3. SAVE RESULTS TO DB
+      // 2. OVERWRITE DB WITH FRESH DATA
       if (data.length > 0) {
         const values = [];
         const placeholders = data.map((d, i) => {

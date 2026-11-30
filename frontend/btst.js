@@ -21,7 +21,7 @@ const getToken = () => {
   return '';
 };
 
-// FIXED: Extracts just the username string, preventing duplicate orders
+// Extracts just the username string, preventing duplicate orders
 const getUserId = () => {
   let uid = localStorage.getItem('ta_user') || localStorage.getItem('username') || 'admin';
   try {
@@ -104,8 +104,11 @@ function startSSE() {
   };
 }
 
-// ─── 2. UPDATE DOM (LTP + Dynamic Change %) ───────────────
+// ─── 2. UPDATE DOM (LTP + Dynamic 3-State Badge) ───────────
 function updateLiveUI(ticks) {
+  const todayIST = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().split('T')[0];
+  if ($('scanDate').value !== todayIST) return; // Lock historical dates
+
   for (const [token, price] of Object.entries(ticks)) {
     const data = motherHighMap[token];
     if (!data || !data.trEl) continue;
@@ -122,11 +125,16 @@ function updateLiveUI(ticks) {
       data.changePctEl.textContent = (pct > 0 ? '+' : '') + pct.toFixed(2) + '%';
     }
 
-    // FIXED: Badge logic. Only show "Touched" if the backend hasn't confirmed a breakout yet.
-    if (price > data.mother_high && !data.trEl.classList.contains('live-broken') && !data.isConfirmed) {
-      data.trEl.classList.add('live-broken');
-      data.badgeEl.innerHTML = `<span class="badge b-wait" style="animation: pulse 1.5s infinite;">⏳ Touched (Wait 5m)</span>`;
-      data.trEl.style.backgroundColor = 'rgba(245, 158, 11, 0.1)';
+    // 1. Price crossed above Mother High -> Confirmed Breakout
+    if (price > data.mother_high) {
+      data.hasCrossed = true;
+      data.badgeEl.innerHTML = `<span class="badge b-yes">✅ Yes (Confirmed)</span>`;
+      data.trEl.style.backgroundColor = 'rgba(16, 185, 129, 0.08)';
+    } 
+    // 2. Price fell back below Mother High after crossing -> False Break
+    else if (data.hasCrossed && price < data.mother_high) {
+      data.badgeEl.innerHTML = `<span class="badge b-warn">⚠️ False Break</span>`;
+      data.trEl.style.backgroundColor = 'rgba(239, 68, 68, 0.08)';
     }
   }
 }
@@ -137,7 +145,6 @@ async function runScan(isAutoRefresh = false) {
   
   if (!isAutoRefresh) {
     $('tbody').innerHTML = `<tr><td colspan="12" style="text-align:center; padding: 20px; color: var(--text-muted);">Scanning ${date}... (this may take a few seconds)</td></tr>`;
-    // Stop live monitor if running manually
     if ($('stopAutoBtn').style.display === 'inline-flex') {
         $('stopAutoBtn').click();
     }
@@ -171,9 +178,14 @@ async function runScan(isAutoRefresh = false) {
       } catch (err) {}
     }
 
-    // FILTER DATA FOR UI (Only show Yes or False Break)
-    const uiData = scanData.filter(d => d.is_breakout === 'Yes' || d.breakout_ts != null);
-    
+    // FILTER DATA FOR UI: Only show stocks that have broken out or touched mother high (Hide ❌ No)
+    const uiData = scanData.filter(d => {
+      const livePrice = latestTicks[d.token] ? Number(latestTicks[d.token]) : null;
+      const hasCrossed = d.is_breakout === 'Yes' || d.breakout_ts != null || (livePrice !== null && livePrice > Number(d.mother_high));
+      return hasCrossed;
+    });
+
+    // Render only the filtered breakout/touched setups
     render({ 
       data: uiData, 
       totalScanned: scanData.length, 
@@ -223,13 +235,18 @@ function render({ data, totalScanned, isLive, scanMs }) {
   }
 
   $('tbody').innerHTML = data.map((d, i) => {
+    const livePrice = latestTicks[d.token] ? Number(latestTicks[d.token]) : null;
+    const hasCrossed = d.is_breakout === 'Yes' || d.breakout_ts != null || (livePrice !== null && livePrice > Number(d.mother_high));
+
     let badge = `<span class="badge b-no">❌ No</span>`;
-    if (d.is_breakout === 'Yes') {
-      badge = `<span class="badge b-yes">✅ Yes (Confirmed)</span>`;
-    } else if (d.breakout_ts) {
-      badge = `<span class="badge b-warn">⚠️ False Break</span>`;
-    } else if (isLive) {
-      badge = `<span class="badge b-wait">⏳ Waiting</span>`;
+    if (hasCrossed) {
+      if (livePrice !== null && livePrice < Number(d.mother_high)) {
+        badge = `<span class="badge b-warn">⚠️ False Break</span>`;
+      } else if (d.is_breakout === 'Yes' || (livePrice !== null && livePrice >= Number(d.mother_high))) {
+        badge = `<span class="badge b-yes">✅ Yes (Confirmed)</span>`;
+      } else if (d.breakout_ts) {
+        badge = `<span class="badge b-warn">⚠️ False Break</span>`;
+      }
     }
 
     const currentLtp = latestTicks[d.token] ? '₹' + (+latestTicks[d.token]).toFixed(2) : '—';
@@ -239,10 +256,9 @@ function render({ data, totalScanned, isLive, scanMs }) {
        currentPct = ((latestTicks[d.token] - d.mother_high) / d.mother_high) * 100;
     }
 
-    // FIX: Store the DB confirmation status so live ticks don't override it
     motherHighMap[d.token] = { 
       mother_high: Number(d.mother_high), 
-      isConfirmed: d.is_breakout === 'Yes' || d.breakout_ts != null,
+      hasCrossed: hasCrossed,
       trEl: null, 
       badgeEl: null, 
       ltpEl: null, 
@@ -362,10 +378,8 @@ window.addEventListener('load', () => {
   // Start auto-refresh every 60 seconds
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = setInterval(() => {
-    // Only auto-refresh if we are NOT on a past date
     const date = $('scanDate').value;
     const today = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().split('T')[0];
-    // If scanning the live date or the previous working day, keep refreshing
     if (date === today || date === getLastWorkingDay()) {
       runScan(true); 
     }

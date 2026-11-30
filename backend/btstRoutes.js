@@ -55,9 +55,10 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
         const data = cachedRows.map(r => ({
           sym: r.sym, token: r.token, mother_date: r.mother_date, mother_high: r.mother_high,
           mother_low: r.mother_low, inside_high: r.inside_high, inside_low: r.inside_low,
-          days_inside: r.days_inside, change_pct: r.change_pct, t1_pct: r.t1_pct,
+                   days_inside: r.days_inside, change_pct: r.change_pct, t1_pct: r.t1_pct,
           breakout_ts: r.breakout_ts, breakout_time_ist: r.breakout_time_ist, breakout_rvol: r.breakout_rvol,
-          is_breakout: r.is_breakout, sector: r.sector_name, sector_rank: r.sector_rank
+          // If a breakout time exists, it's a YES.
+          is_breakout: r.breakout_ts ? 'Yes' : 'No', sector: r.sector_name, sector_rank: r.sector_rank
         }));
         return res.json({ success: true, date, isLive, scanMs: 5, count: data.length, data });
       }
@@ -80,7 +81,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
           CASE WHEN t.next_close > m.high THEN ROUND(((t.next_close - m.high) / NULLIF(m.high, 0)) * 100, 2) ELSE NULL END AS change_pct,
           CASE WHEN t.next_close > m.high THEN ROUND(((t.next2_high - m.high) / NULLIF(m.high, 0)) * 100, 2) ELSE NULL END AS t1_pct,
           bt.breakout_ts, bt.breakout_time_ist, bt.breakout_rvol,
-          CASE WHEN t.next_close > m.high THEN 'Yes' ELSE 'No' END AS is_breakout
+          CASE WHEN bt.breakout_ts IS NOT NULL THEN 'Yes' ELSE 'No' END AS is_breakout
         FROM daily_data t
         CROSS JOIN LATERAL (
           SELECT d.date, d.high, d.low FROM daily_data d
@@ -131,9 +132,11 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
            values.push(
              date, d.token, d.sym, d.mother_date, d.mother_high, d.mother_low, 
              d.inside_high, d.inside_low, d.days_inside, d.change_pct, d.t1_pct, 
-             d.breakout_ts, d.breakout_time_ist, d.breakout_rvol, d.is_breakout, 
+             d.breakout_ts, d.breakout_time_ist, d.breakout_rvol, 
+             (d.breakout_ts ? 'Yes' : 'No'), // <-- FORCE YES IF BREAKOUT EXISTS
              d.sector, d.sector_rank
            );
+           
            return `($${idx+1}::date, $${idx+2}, $${idx+3}, $${idx+4}::date, $${idx+5}::numeric, $${idx+6}::numeric, $${idx+7}::numeric, $${idx+8}::numeric, $${idx+9}::integer, $${idx+10}::numeric, $${idx+11}::numeric, $${idx+12}::timestamptz, $${idx+13}, $${idx+14}::numeric, $${idx+15}, $${idx+16}, $${idx+17}::integer)`;
         }).join(',');
         

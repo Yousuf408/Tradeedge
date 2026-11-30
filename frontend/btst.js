@@ -137,6 +137,25 @@ function updateLiveUI(ticks) {
       data.trEl.style.backgroundColor = 'rgba(239, 68, 68, 0.08)';
     }
   }
+
+  // Recalculate summary confirmed counter dynamically on live tick update
+  updateSummaryCounters();
+}
+
+// Helper to update summary counts without re-rendering entire table
+function updateSummaryCounters() {
+  const rows = document.querySelectorAll('#tbody tr[data-token]');
+  let confirmedCount = 0;
+  let brokeCount = 0;
+
+  rows.forEach(tr => {
+    const badge = tr.querySelector('.action-cell');
+    if (badge && badge.textContent.includes('Confirmed')) confirmedCount++;
+    if (badge && (badge.textContent.includes('Confirmed') || badge.textContent.includes('False Break'))) brokeCount++;
+  });
+
+  const confirmedEl = document.querySelector('.card:nth-child(3) .card-val');
+  if (confirmedEl) confirmedEl.textContent = confirmedCount;
 }
 
 // ─── 3. RUN SCAN ──────────────────────────────────────────
@@ -212,8 +231,16 @@ async function runScan(isAutoRefresh = false) {
 
 // ─── 4. RENDER UI ─────────────────────────────────────────
 function render({ data, totalScanned, isLive, scanMs }) {
-  const broke = data.filter(d => d.breakout_ts).length;
-  const confirmed = data.filter(d => d.is_breakout === 'Yes').length;
+  const broke = data.filter(d => d.breakout_ts != null).length;
+  
+  // Confirmed: Count how many are currently above mother_high using live price or DB flag
+  const confirmed = data.filter(d => {
+    const livePrice = latestTicks[d.token] ? Number(latestTicks[d.token]) : null;
+    if (livePrice !== null) {
+      return livePrice > Number(d.mother_high);
+    }
+    return d.is_breakout === 'Yes';
+  }).length;
   
   let sumChg = 0, validChg = 0;
   data.forEach(d => {
@@ -242,7 +269,9 @@ function render({ data, totalScanned, isLive, scanMs }) {
     if (hasCrossed) {
       if (livePrice !== null && livePrice < Number(d.mother_high)) {
         badge = `<span class="badge b-warn">⚠️ False Break</span>`;
-      } else if (d.is_breakout === 'Yes' || (livePrice !== null && livePrice >= Number(d.mother_high))) {
+      } else if (livePrice !== null && livePrice >= Number(d.mother_high)) {
+        badge = `<span class="badge b-yes">✅ Yes (Confirmed)</span>`;
+      } else if (d.is_breakout === 'Yes') {
         badge = `<span class="badge b-yes">✅ Yes (Confirmed)</span>`;
       } else if (d.breakout_ts) {
         badge = `<span class="badge b-warn">⚠️ False Break</span>`;

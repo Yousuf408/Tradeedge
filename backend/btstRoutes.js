@@ -4,6 +4,8 @@
 
 import express from 'express';
 import { placeOrder } from './brokers/kotak/Kotak_Orders.js';
+import { fetchQuotesForTokens } from './brokers/angelone/Angel_Quote.js'; // <-- ADD THIS
+
 
 const activeTraders = new Map();
 const btstPositions = new Map(); 
@@ -84,6 +86,20 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
       const sectorMap = app.getSectorByToken ? app.getSectorByToken() : {};
       const ranks = getSectorRanks();
 
+      // NEW: Fetch live quotes to get 52-week high/low
+      let liveQuotes = {};
+      try {
+        const tokens = rows.map(r => r.token);
+        if (tokens.length > 0) {
+          const quotes = await fetchQuotesForTokens(tokens);
+          for (const q of quotes) {
+            liveQuotes[String(q.token)] = q;
+          }
+        }
+      } catch (e) {
+        console.error('Failed to fetch live quotes for 52w:', e.message);
+      }
+
       const data = rows.map(r => {
         const sector = sectorMap[r.token] || 'MISC';
         
@@ -92,32 +108,46 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
            rank = ranks[sector] || null;
         }
         
-        return { ...r, sector, sector_rank: rank };
+        // NEW: Attach 52-week data from the live quote
+        const q = liveQuotes[String(r.token)];
+        const w52High = q ? q.week52High : null;
+        const w52Low = q ? q.week52Low : null;
+        
+        return { 
+          ...r, 
+          sector, 
+          sector_rank: rank,
+          week_52_high: w52High, // <-- NEW
+          week_52_low: w52Low    // <-- NEW
+        };
       });
 
-      // SAVE TO DB (Using COALESCE to protect existing breakout times)
+          // SAVE TO DB (Using COALESCE to protect existing breakout times)
       if (data.length > 0) {
         const values = [];
         const placeholders = data.map((d, i) => {
-           const idx = i * 17;
+           const idx = i * 19; // <-- CHANGED TO 19 (2 new fields)
            values.push(
              date, d.token, d.sym, d.mother_date, d.mother_high, d.mother_low, 
              d.inside_high, d.inside_low, d.days_inside, d.change_pct, d.t1_pct, 
              d.breakout_ts, d.breakout_time_ist, d.breakout_rvol, d.is_breakout, 
-             d.sector, d.sector_rank
+             d.sector, d.sector_rank,
+             d.week_52_high, d.week_52_low // <-- NEW
            );
-           return `($${idx+1}::date, $${idx+2}, $${idx+3}, $${idx+4}::date, $${idx+5}::numeric, $${idx+6}::numeric, $${idx+7}::numeric, $${idx+8}::numeric, $${idx+9}::integer, $${idx+10}::numeric, $${idx+11}::numeric, $${idx+12}::timestamptz, $${idx+13}, $${idx+14}::numeric, $${idx+15}, $${idx+16}, $${idx+17}::integer)`;
+           return `($${idx+1}::date, $${idx+2}, $${idx+3}, $${idx+4}::date, $${idx+5}::numeric, $${idx+6}::numeric, $${idx+7}::numeric, $${idx+8}::numeric, $${idx+9}::integer, $${idx+10}::numeric, $${idx+11}::numeric, $${idx+12}::timestamptz, $${idx+13}, $${idx+14}::numeric, $${idx+15}, $${idx+16}, $${idx+17}::integer, $${idx+18}::numeric, $${idx+19}::numeric)`;
         }).join(',');
         
         await db.query(`
           INSERT INTO btst_setups 
-            (scan_date, token, sym, mother_date, mother_high, mother_low, inside_high, inside_low, days_inside, change_pct, t1_pct, breakout_ts, breakout_time_ist, breakout_rvol, is_breakout, sector_name, sector_rank)
+            (scan_date, token, sym, mother_date, mother_high, mother_low, inside_high, inside_low, days_inside, change_pct, t1_pct, breakout_ts, breakout_time_ist, breakout_rvol, is_breakout, sector_name, sector_rank, week_52_high, week_52_low)
           VALUES ${placeholders}
           ON CONFLICT (scan_date, token) DO UPDATE SET
             is_breakout = EXCLUDED.is_breakout,
             sector_rank = COALESCE(btst_setups.sector_rank, EXCLUDED.sector_rank),
             breakout_ts = COALESCE(btst_setups.breakout_ts, EXCLUDED.breakout_ts),
-            breakout_time_ist = COALESCE(btst_setups.breakout_time_ist, EXCLUDED.breakout_time_ist)
+            breakout_time_ist = COALESCE(btst_setups.breakout_time_ist, EXCLUDED.breakout_time_ist),
+            week_52_high = COALESCE(btst_setups.week_52_high, EXCLUDED.week_52_high),
+            week_52_low = COALESCE(btst_setups.week_52_low, EXCLUDED.week_52_low)
         `, values);
       }
 

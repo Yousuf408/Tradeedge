@@ -49,9 +49,13 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
      // =========================================================================
       // REQUIREMENT 2: DB-First / Cache-First Check for Past Dates (T-1, etc.)
       // =========================================================================
-      if (date < todayStr && !forceRefresh) {
+     if (date < todayStr && !forceRefresh) {
         const cachedResult = await db.query(
-          `SELECT *, sector_name AS sector FROM btst_setups WHERE scan_date = $1 ORDER BY is_breakout DESC, change_pct DESC NULLS LAST`,
+          `SELECT *, sector_name AS sector FROM btst_setups 
+           WHERE scan_date = $1 
+           ORDER BY 
+             CASE WHEN is_breakout ILIKE '%Yes%' THEN 0 ELSE 1 END ASC, 
+             change_pct DESC NULLS LAST`,
           [date]
         );
 

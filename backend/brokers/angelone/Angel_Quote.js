@@ -178,50 +178,24 @@ export async function fetchQuotesForTokens(tokens) {
     await waitForCooldown();
 
     try {
-      // 1. FETCH FULL DATA (LTP, Volume, OHLC)
       const r = await post('/rest/secure/angelbroking/market/v1/quote', {
         mode: 'FULL',
         exchangeTokens: { NSE: batch }
       });
-      
-      // 2. FETCH OHLC DATA (To get 52-week High/Low)
-      let ohlcMap = {};
-      try {
-        const rOhlc = await post('/rest/secure/angelbroking/market/v1/quote', {
-          mode: 'OHLC',
-          exchangeTokens: { NSE: batch }
-        });
-        if (rOhlc.status && rOhlc.data?.fetched) {
-          for (const o of rOhlc.data.fetched) {
-            ohlcMap[String(o.symbolToken)] = o;
-          }
-        }
-      } catch (e) {
-        console.error('[Quote] OHLC fetch failed (52w skipped):', e.message);
-      }
-
-      // 3. MERGE AND PUSH
       if (r.status && r.data?.fetched) {
         for (const q of r.data.fetched) {
           const open  = +q.open;
           const high  = +q.high;
           const low   = +q.low;
-          const close = +q.close;
+          const close = +q.close;   // previous day close
           const ltp   = +q.ltp;
-
-      // Grab 52w from the OHLC map (handling all possible API casing formats)
-          const ohlc = ohlcMap[String(q.symbolToken)] || {};
-          const w52High = +ohlc.week52high || +ohlc['52weekHigh'] || +ohlc.week52High || 0;
-          const w52Low  = +ohlc.week52low  || +ohlc['52weekLow']  || +ohlc.week52Low  || 0;
 
           if (!Number.isFinite(high) || !Number.isFinite(low)) continue;
           if (high <= 0 || low <= 0) continue;
 
-          out.push({
+                   out.push({
             token: String(q.symbolToken),
             open, high, low, close, ltp,
-            week52High: w52High, // <-- Now populated correctly
-            week52Low: w52Low,   // <-- Now populated correctly
             volume: +q.tradeVolume || 0
           });
         }

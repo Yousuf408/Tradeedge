@@ -4,9 +4,9 @@
 
 import express from 'express';
 import { placeOrder } from './brokers/kotak/Kotak_Orders.js';
-import { fetchQuotesForTokens } from './brokers/angelone/Angel_Quote.js'; // <-- ADD THIS
+import YahooFinance from 'yahoo-finance2';
 
-
+const yahooFinance = new YahooFinance();
 const activeTraders = new Map();
 const btstPositions = new Map(); 
 
@@ -86,21 +86,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
       const sectorMap = app.getSectorByToken ? app.getSectorByToken() : {};
       const ranks = getSectorRanks();
 
-      // NEW: Fetch live quotes to get 52-week high/low
-      let liveQuotes = {};
-      try {
-        const tokens = rows.map(r => r.token);
-        if (tokens.length > 0) {
-          const quotes = await fetchQuotesForTokens(tokens);
-          for (const q of quotes) {
-            liveQuotes[String(q.token)] = q;
-          }
-        }
-      } catch (e) {
-        console.error('Failed to fetch live quotes for 52w:', e.message);
-      }
-
-      const data = rows.map(r => {
+      const data = await Promise.all(rows.map(async (r) => {
         const sector = sectorMap[r.token] || 'MISC';
         
         let rank = null;
@@ -108,10 +94,16 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
            rank = ranks[sector] || null;
         }
         
-      // Attach 52-week data from the live quote
-        const q = liveQuotes[String(r.token)];
-        const w52High = q ? q.week52High : null;
-        const w52Low = q ? q.week52Low : null;
+        let w52High = null;
+        let w52Low = null;
+        try {
+          const querySymbol = r.sym.endsWith('.NS') ? r.sym : `${r.sym}.NS`;
+          const quote = await yahooFinance.quote(querySymbol);
+          w52High = quote?.fiftyTwoWeekHigh ?? null;
+          w52Low = quote?.fiftyTwoWeekLow ?? null;
+        } catch (err) {
+          console.error(`Yahoo 52w error for ${r.sym}:`, err.message);
+        }
         
         return { 
           ...r, 
@@ -120,9 +112,9 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
           "52_week_high": w52High, 
           "52_week_low": w52Low    
         };
-      });
+      }));
 
-          // SAVE TO DB (Using COALESCE to protect existing breakout times)
+      // SAVE TO DB (Using COALESCE to protect existing breakout times)
       if (data.length > 0) {
         const values = [];
         const placeholders = data.map((d, i) => {

@@ -190,12 +190,18 @@ export async function fetchQuotesForTokens(tokens) {
           const close = +q.close;   // previous day close
           const ltp   = +q.ltp;
 
+          // NEW: Extract 52-week High and Low
+          const w52High = +q['52weekHigh'] || 0;
+          const w52Low  = +q['52weekLow'] || 0;
+
           if (!Number.isFinite(high) || !Number.isFinite(low)) continue;
           if (high <= 0 || low <= 0) continue;
 
-                   out.push({
+          out.push({
             token: String(q.symbolToken),
             open, high, low, close, ltp,
+            week52High: w52High,
+            week52Low: w52Low,
             volume: +q.tradeVolume || 0
           });
         }

@@ -209,10 +209,10 @@ export async function fetchQuotesForTokens(tokens) {
           const close = +q.close;
           const ltp   = +q.ltp;
 
-          // Grab 52w from the OHLC map
+      // Grab 52w from the OHLC map (handling all possible API casing formats)
           const ohlc = ohlcMap[String(q.symbolToken)] || {};
-          const w52High = +ohlc['52weekHigh'] || 0;
-          const w52Low  = +ohlc['52weekLow'] || 0;
+          const w52High = +ohlc.week52high || +ohlc['52weekHigh'] || +ohlc.week52High || 0;
+          const w52Low  = +ohlc.week52low  || +ohlc['52weekLow']  || +ohlc.week52Low  || 0;
 
           if (!Number.isFinite(high) || !Number.isFinite(low)) continue;
           if (high <= 0 || low <= 0) continue;

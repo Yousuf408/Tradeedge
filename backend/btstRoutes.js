@@ -46,12 +46,12 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
       const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
       const todayStr = istNow.toISOString().slice(0, 10);
 
-      // =========================================================================
+     // =========================================================================
       // REQUIREMENT 2: DB-First / Cache-First Check for Past Dates (T-1, etc.)
       // =========================================================================
       if (date < todayStr && !forceRefresh) {
         const cachedResult = await db.query(
-          `SELECT * FROM btst_setups WHERE scan_date = $1 ORDER BY change_pct DESC NULLS LAST`,
+          `SELECT *, sector_name AS sector FROM btst_setups WHERE scan_date = $1 ORDER BY change_pct DESC NULLS LAST`,
           [date]
         );
 
@@ -68,7 +68,6 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
           });
         }
       }
-
       // =========================================================================
       // FRESH SCAN PIPELINE (For Today, Future, or Force Refresh)
       // =========================================================================

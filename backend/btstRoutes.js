@@ -1,5 +1,5 @@
 /* ============================================================
-   btstRoutes.js — BTST Engine (Final Fixed Logic with DB-Cache & Sector Mapping)
+   btstRoutes.js — BTST Engine (T-2+ DB-Cache, Live T-1 Updates & Sector Rank Fix)
    ============================================================ */
 
 import express from 'express';
@@ -46,10 +46,18 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
       const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
       const todayStr = istNow.toISOString().slice(0, 10);
 
+      // Calculate Previous Working Day (T-1) in IST
+      const yestDate = new Date(istNow);
+      yestDate.setDate(yestDate.getDate() - 1);
+      while (yestDate.getDay() === 0 || yestDate.getDay() === 6) {
+        yestDate.setDate(yestDate.getDate() - 1);
+      }
+      const yesterdayStr = yestDate.toISOString().slice(0, 10);
+
       // =========================================================================
-      // CACHE CHECK FOR PAST DATES
+      // DB-FIRST CACHE CHECK: Only for dates strictly older than Yesterday (T-2+)
       // =========================================================================
-      if (date < todayStr && !forceRefresh) {
+      if (date < yesterdayStr && !forceRefresh) {
         const cachedResult = await db.query(
           `SELECT *, sector_name AS sector FROM btst_setups 
            WHERE scan_date = $1 
@@ -74,7 +82,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
       }
 
       // =========================================================================
-      // FRESH SCAN PIPELINE
+      // FRESH SCAN PIPELINE (For Today, Yesterday T-1 live breakouts, or Force)
       // =========================================================================
       const sql = `
         WITH daily_data AS (
@@ -111,7 +119,10 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
           WHERE s.sym = t.sym AND s.strategy_id = $2 AND s.date = t.next_date AND u.close_val > m.high
           ORDER BY u.ts ASC LIMIT 1
         ) bt ON TRUE
-        WHERE t.date = $1::date ORDER BY change_pct DESC NULLS LAST;
+        WHERE t.date = $1::date 
+        ORDER BY 
+          CASE WHEN bt.breakout_ts IS NOT NULL THEN 0 ELSE 1 END ASC,
+          change_pct DESC NULLS LAST;
       `;
 
       const t0 = Date.now();
@@ -122,11 +133,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
 
       const data = await Promise.all(rows.map(async (r) => {
         const sector = sectorMap[r.token] || 'MISC';
-        
-        let rank = null;
-        if (r.breakout_date && r.breakout_date <= todayStr) {
-           rank = ranks[sector] || null;
-        }
+        const rank = ranks[sector] || null;
         
         let w52High = null;
         let w52Low = null;
@@ -148,7 +155,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
         };
       }));
 
-      // SAVE TO DB WITH SECTOR RANK & OTHER METRICS
+      // SAVE TO DB (Updates live breakouts, RVOL, change_pct, and sector_rank cleanly)
       if (data.length > 0) {
         const values = [];
         const placeholders = data.map((d, i) => {
@@ -173,7 +180,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
             t1_pct = COALESCE(EXCLUDED.t1_pct, btst_setups.t1_pct),
             breakout_rvol = COALESCE(EXCLUDED.breakout_rvol, btst_setups.breakout_rvol),
             sector_name = COALESCE(EXCLUDED.sector_name, btst_setups.sector_name),
-            sector_rank = COALESCE(EXCLUDED.sector_rank, EXCLUDED.sector_rank),
+            sector_rank = COALESCE(EXCLUDED.sector_rank, btst_setups.sector_rank),
             breakout_ts = COALESCE(btst_setups.breakout_ts, EXCLUDED.breakout_ts),
             breakout_time_ist = COALESCE(btst_setups.breakout_time_ist, EXCLUDED.breakout_time_ist),
             "52_week_high" = COALESCE(btst_setups."52_week_high", EXCLUDED."52_week_high"),
@@ -181,7 +188,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
         `, values);
       }
 
-      res.json({ success: true, date, isLive: date === todayStr, scanMs: Date.now() - t0, count: data.length, data });
+      res.json({ success: true, date, isLive: date === todayStr || date === yesterdayStr, scanMs: Date.now() - t0, count: data.length, data });
     } catch (err) {
       console.error('BTST Scan Error:', err);
       res.status(500).json({ success: false, error: err.message });
@@ -296,7 +303,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
         btstPositions.delete(key);
         console.log(`🤖 BTST ${pos.sym}: Exited at ₹${price} (${pos.reason})`);
         
-        let mode = activeTraders.get(pos.userId)?.config?.tradeMode;
+        const mode = activeTraders.get(pos.userId)?.config?.tradeMode;
         if (mode === 'REAL') {
            placeOrder(pos.userId, { sym: pos.sym, qty: pos.qty, side: 'SELL', price: 0, type: 'MKT', product: activeTraders.get(pos.userId).config.productType }).catch(e => console.error(e));
         }
@@ -305,5 +312,5 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
   };
 
   app.use('/api/btst', router);
-  console.log('🎯 BTST routes mounted with DB-Cache & Sector Mapping Fix');
+  console.log('🎯 BTST routes mounted with T-2+ DB-Cache & Live Breakout Updates');
 }

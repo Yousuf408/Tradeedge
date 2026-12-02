@@ -291,6 +291,11 @@ const temp5MinOpen = new Map();
 const temp5MinHigh = new Map();
 const temp5MinLow = new Map();
 
+// NEW: Track 15-min Open, High, Low
+const temp15MinOpen = new Map();
+const temp15MinHigh = new Map();
+const temp15MinLow = new Map();
+
 const chipList = new Map();
 let chipDate = null;
 
@@ -524,7 +529,69 @@ async function flushWSMinuteClose(prevKey, prevTs, date) {
   } catch (e) { console.error('WS minute-close flush failed:', e.message); }
 }
 
+// NEW: Independent 15-Minute Flush Function
+async function flush15MinClose(prevTs, date) {
+  const tokens = [], opens = [], highs = [], lows = [], closes = [], vols = [], tss = [];
+  
+  for (const s of STOCKS) {
+    const token = String(s.token);
+    const open = temp15MinOpen.get(token);
+    const high = temp15MinHigh.get(token);
+    const low = temp15MinLow.get(token);
+    const close = getCachedLTP(token);
+    
+    if (!open || !high || !low || !close) continue;
+
+    // Calculate volume for this 15m block using cumulative method
+    const cum = lastWsVolume.get(token) ?? bsCache.get(token)?.volume ?? null;
+    const prev = prev5mCumVol.get(token) || 0; // Reusing the same cumulative volume tracker
+    let vol = 0;
+    if (cum !== null && cum > 0) {
+      vol = cum - prev;
+      prev5mCumVol.set(token, cum); 
+    }
+
+    tokens.push(token);
+    opens.push(open);
+    highs.push(high);
+    lows.push(low);
+    closes.push(close);
+    vols.push(vol);
+    tss.push(prevTs);
+  }
+
+  if (!tokens.length) return;
+
+  try {
+    await db.query(
+      `UPDATE strategy_bs_snapshot AS s
+       SET ws_15min_open   = COALESCE(s.ws_15min_open,   ARRAY[]::numeric[]) || v.o,
+           ws_15min_high   = COALESCE(s.ws_15min_high,   ARRAY[]::numeric[]) || v.h,
+           ws_15min_low    = COALESCE(s.ws_15min_low,    ARRAY[]::numeric[]) || v.l,
+           ws_15min_close  = COALESCE(s.ws_15min_close,  ARRAY[]::numeric[]) || v.c,
+           ws_15min_ts     = COALESCE(s.ws_15min_ts,     ARRAY[]::timestamptz[]) || v.t,
+           ws_15min_volume = COALESCE(s.ws_15min_volume, ARRAY[]::numeric[]) || v.vol
+       FROM unnest($1::text[], $2::numeric[], $3::numeric[], $4::numeric[], $5::numeric[], $6::timestamptz[], $7::numeric[]) 
+       AS v(token, o, h, l, c, t, vol)
+       WHERE s.date = $8 AND s.token = v.token AND s.strategy_id = 'momentum'`,
+      [tokens, opens, highs, lows, closes, tss, vols, date]
+    );
+
+    console.log(`🕒 WS 15-min close saved: ${tokens.length} tokens @ ${prevTs}`);
+    
+    // Clear the 15-min temp maps after saving
+    for (const tk of tokens) {
+      temp15MinOpen.delete(tk);
+      temp15MinHigh.delete(tk);
+      temp15MinLow.delete(tk);
+    }
+  } catch (e) {
+    console.error('WS 15-min flush failed:', e.message);
+  }
+}
+
 setInterval(() => {
+   
   const ist = getIST();
   const hh = String(ist.getUTCHours()).padStart(2, '0');
   const mm = String(ist.getUTCMinutes()).padStart(2, '0');
@@ -547,6 +614,14 @@ setInterval(() => {
   const date = ist.toISOString().split('T')[0];
 
   flushWSMinuteClose(prevKey, prevTs, date).catch(() => {});
+
+  // NEW: Independent 15-Min Flush Trigger
+  const prevMin = Number(prevKey.slice(3));
+  // Check if the previous minute was the end of a 15-minute block (14, 29, 44, 59)
+  const isFifteen = (prevMin % 15 === 14); 
+  if (isFifteen) {
+    flush15MinClose(prevTs, date).catch(() => {});
+  }
 }, 1000);
 
 /* ============================================================
@@ -720,6 +795,11 @@ function handleTick(token, ltp, tickMs, extra) {
   if (!currentMinHighs.has(tk) || ltp > currentMinHighs.get(tk)) currentMinHighs.set(tk, ltp);
   if (!currentMinLows.has(tk) || ltp < currentMinLows.get(tk)) currentMinLows.set(tk, ltp);
 
+  // NEW: Track 15-min High/Low independently on every tick
+  if (!temp15MinHigh.has(tk) || ltp > temp15MinHigh.get(tk)) temp15MinHigh.set(tk, ltp);
+  if (!temp15MinLow.has(tk) || ltp < temp15MinLow.get(tk)) temp15MinLow.set(tk, ltp);
+  if (!temp15MinOpen.has(tk)) temp15MinOpen.set(tk, ltp);
+   
   if (extra && Number.isFinite(extra.volume) && extra.volume > 0) {
     const today = getIST().toISOString().split('T')[0];
     if (vwapDate !== today) { vwapPV.clear(); vwapV.clear(); vwapDate = today; }

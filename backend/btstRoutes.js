@@ -46,10 +46,10 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
       const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
       const todayStr = istNow.toISOString().slice(0, 10);
 
-     // =========================================================================
-      // REQUIREMENT 2: DB-First / Cache-First Check for Past Dates (T-1, etc.)
       // =========================================================================
-     if (date < todayStr && !forceRefresh) {
+      // CACHE CHECK FOR PAST DATES
+      // =========================================================================
+      if (date < todayStr && !forceRefresh) {
         const cachedResult = await db.query(
           `SELECT *, sector_name AS sector FROM btst_setups 
            WHERE scan_date = $1 
@@ -72,8 +72,9 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
           });
         }
       }
+
       // =========================================================================
-      // FRESH SCAN PIPELINE (For Today, Future, or Force Refresh)
+      // FRESH SCAN PIPELINE
       // =========================================================================
       const sql = `
         WITH daily_data AS (
@@ -122,11 +123,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
       const data = await Promise.all(rows.map(async (r) => {
         const sector = sectorMap[r.token] || 'MISC';
         
-        // =========================================================================
-        // REQUIREMENT 1: Correct Sector Rank Mapping based on Breakout Date
-        // =========================================================================
         let rank = null;
-        // Assign sector rank only if the breakout date has arrived or passed (breakout_date <= todayStr)
         if (r.breakout_date && r.breakout_date <= todayStr) {
            rank = ranks[sector] || null;
         }
@@ -151,7 +148,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
         };
       }));
 
-      // SAVE TO DB (Using COALESCE to protect existing breakout data and ranks)
+      // SAVE TO DB WITH SECTOR RANK & OTHER METRICS
       if (data.length > 0) {
         const values = [];
         const placeholders = data.map((d, i) => {
@@ -172,7 +169,11 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
           VALUES ${placeholders}
           ON CONFLICT (scan_date, token) DO UPDATE SET
             is_breakout = EXCLUDED.is_breakout,
-            sector_rank = COALESCE(NULLIF(EXCLUDED.sector_rank, NULL), btst_setups.sector_rank),
+            change_pct = COALESCE(EXCLUDED.change_pct, btst_setups.change_pct),
+            t1_pct = COALESCE(EXCLUDED.t1_pct, btst_setups.t1_pct),
+            breakout_rvol = COALESCE(EXCLUDED.breakout_rvol, btst_setups.breakout_rvol),
+            sector_name = COALESCE(EXCLUDED.sector_name, btst_setups.sector_name),
+            sector_rank = COALESCE(EXCLUDED.sector_rank, EXCLUDED.sector_rank),
             breakout_ts = COALESCE(btst_setups.breakout_ts, EXCLUDED.breakout_ts),
             breakout_time_ist = COALESCE(btst_setups.breakout_time_ist, EXCLUDED.breakout_time_ist),
             "52_week_high" = COALESCE(btst_setups."52_week_high", EXCLUDED."52_week_high"),
@@ -295,7 +296,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
         btstPositions.delete(key);
         console.log(`🤖 BTST ${pos.sym}: Exited at ₹${price} (${pos.reason})`);
         
-        const mode = activeTraders.get(pos.userId)?.config?.tradeMode;
+        let mode = activeTraders.get(pos.userId)?.config?.tradeMode;
         if (mode === 'REAL') {
            placeOrder(pos.userId, { sym: pos.sym, qty: pos.qty, side: 'SELL', price: 0, type: 'MKT', product: activeTraders.get(pos.userId).config.productType }).catch(e => console.error(e));
         }

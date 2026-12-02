@@ -197,11 +197,12 @@ async function runScan(isAutoRefresh = false) {
     }
 
     // FILTER DATA FOR UI: Only show stocks that have broken out or touched mother high (Hide ❌ No)
-    const uiData = scanData.filter(d => {
-      const livePrice = latestTicks[d.token] ? Number(latestTicks[d.token]) : null;
-      const hasCrossed = d.is_breakout === 'Yes' || d.breakout_ts != null || (livePrice !== null && livePrice > Number(d.mother_high));
-      return hasCrossed;
-    });
+   const uiData = scanData.filter(d => {
+  if (d.is_breakout === 'Ignore') return false; // 🚫 Skip ignored stocks
+  const livePrice = latestTicks[d.token] ? Number(latestTicks[d.token]) : null;
+  const hasCrossed = d.is_breakout === 'Yes' || d.breakout_ts != null || (livePrice !== null && livePrice > Number(d.mother_high));
+  return hasCrossed;
+});
 
     // SORT DATA: Confirmed first (highest change_pct on top), then False Breaks (highest change_pct on top)
     uiData.sort((a, b) => {
@@ -235,9 +236,9 @@ async function runScan(isAutoRefresh = false) {
     });
 
     if (!isAutoRefresh && scanData.length > 0 && $('tradeMode').value === 'PAPER') {
-      const stocksToTrade = scanData.filter(d => d.is_breakout !== 'Yes').map(d => ({
-        sym: d.sym, token: d.token, mother_high: d.mother_high, sector: d.sector
-      }));
+    const stocksToTrade = scanData.filter(d => d.is_breakout !== 'Yes' && d.is_breakout !== 'Ignore').map(d => ({
+  sym: d.sym, token: d.token, mother_high: d.mother_high, sector: d.sector
+   }));
       
       if (stocksToTrade.length > 0 && $('startAutoBtn').style.display !== 'none') {
         $('startAutoBtn').click();

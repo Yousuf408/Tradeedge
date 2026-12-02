@@ -39,7 +39,7 @@ const pctClass = v => v > 0 ? 'pos' : v < 0 ? 'neg' : '';
 
 // Helper: Get Last Working Day (Yesterday)
 function getLastWorkingDay() {
-  let d = new Date();
+  let d = new Date(Date.now() + 5.5 * 3600 * 1000);
   d.setDate(d.getDate() - 1); // Start with yesterday
   while (d.getDay() === 0 || d.getDay() === 6) { // Skip Sat/Sun
     d.setDate(d.getDate() - 1);
@@ -107,7 +107,8 @@ function startSSE() {
 // ─── 2. UPDATE DOM (LTP + Dynamic 3-State Badge) ───────────
 function updateLiveUI(ticks) {
   const todayIST = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().split('T')[0];
-  if ($('scanDate').value !== todayIST) return; // Lock historical dates
+  const selectedDate = $('scanDate').value;
+  if (selectedDate !== todayIST && selectedDate !== getLastWorkingDay()) return; // Lock older historical dates
 
   for (const [token, price] of Object.entries(ticks)) {
     const data = motherHighMap[token];
@@ -146,12 +147,10 @@ function updateLiveUI(ticks) {
 function updateSummaryCounters() {
   const rows = document.querySelectorAll('#tbody tr[data-token]');
   let confirmedCount = 0;
-  let brokeCount = 0;
 
   rows.forEach(tr => {
     const badge = tr.querySelector('.action-cell');
     if (badge && badge.textContent.includes('Confirmed')) confirmedCount++;
-    if (badge && (badge.textContent.includes('Confirmed') || badge.textContent.includes('False Break'))) brokeCount++;
   });
 
   const confirmedEl = document.querySelector('.card:nth-child(3) .card-val');
@@ -204,7 +203,30 @@ async function runScan(isAutoRefresh = false) {
       return hasCrossed;
     });
 
-    // Render only the filtered breakout/touched setups
+    // SORT DATA: Confirmed first (highest change_pct on top), then False Breaks (highest change_pct on top)
+    uiData.sort((a, b) => {
+      const getEffectivePct = (item) => {
+        const ltp = latestTicks[item.token] ? Number(latestTicks[item.token]) : null;
+        if (ltp !== null && item.mother_high) {
+          return ((ltp - Number(item.mother_high)) / Number(item.mother_high)) * 100;
+        }
+        return item.change_pct != null ? Number(item.change_pct) : -999;
+      };
+
+      const isConfirmed = (item) => {
+        const ltp = latestTicks[item.token] ? Number(latestTicks[item.token]) : null;
+        if (ltp !== null) return ltp >= Number(item.mother_high);
+        return item.is_breakout === 'Yes';
+      };
+
+      const aConf = isConfirmed(a) ? 0 : 1;
+      const bConf = isConfirmed(b) ? 0 : 1;
+      if (aConf !== bConf) return aConf - bConf;
+
+      return getEffectivePct(b) - getEffectivePct(a);
+    });
+
+    // Render only the filtered & sorted setups
     render({ 
       data: uiData, 
       totalScanned: scanData.length, 
@@ -237,14 +259,21 @@ function render({ data, totalScanned, isLive, scanMs }) {
   const confirmed = data.filter(d => {
     const livePrice = latestTicks[d.token] ? Number(latestTicks[d.token]) : null;
     if (livePrice !== null) {
-      return livePrice > Number(d.mother_high);
+      return livePrice >= Number(d.mother_high);
     }
     return d.is_breakout === 'Yes';
   }).length;
   
   let sumChg = 0, validChg = 0;
   data.forEach(d => {
-    if (d.change_pct !== null) { sumChg += Number(d.change_pct); validChg++; }
+    const livePrice = latestTicks[d.token] ? Number(latestTicks[d.token]) : null;
+    if (livePrice !== null && d.mother_high) {
+      sumChg += ((livePrice - Number(d.mother_high)) / Number(d.mother_high)) * 100;
+      validChg++;
+    } else if (d.change_pct !== null) {
+      sumChg += Number(d.change_pct);
+      validChg++;
+    }
   });
   const avgChg = validChg ? (sumChg / validChg) : 0;
 
@@ -299,7 +328,7 @@ function render({ data, totalScanned, isLive, scanMs }) {
       <td><span class="sym">${d.sym}</span></td>
       <td class="ltp-cell" style="font-weight:700;">${currentLtp}</td>
       <td>${formatDateOnly(d.mother_date)}</td>
-      <td class="change-pct-cell ${pctClass(currentPct)}">${currentPct != null ? currentPct.toFixed(2) + '%' : '—'}</td>
+      <td class="change-pct-cell ${pctClass(currentPct)}">${currentPct != null ? Number(currentPct).toFixed(2) + '%' : '—'}</td>
       <td class="${pctClass(d.t1_pct)}">${d.t1_pct != null ? d.t1_pct + '%' : '—'}</td>
       <td>${d.breakout_rvol != null ? fmt(d.breakout_rvol, 2) + 'x' : '—'}</td>
       <td>${formatDateTimeNoSec(d.breakout_ts)}</td>

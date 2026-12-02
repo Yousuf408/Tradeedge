@@ -1,5 +1,5 @@
 /* ============================================================
-   btstRoutes.js — BTST Engine (T-2+ DB-Cache, Live T-1 Updates & Sector Rank Fix)
+   btstRoutes.js — BTST Engine (T-2+ DB-Cache, Live T-1 Updates, Sector Rank & 52w Low Ignore)
    ============================================================ */
 
 import express from 'express';
@@ -62,7 +62,12 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
           `SELECT *, sector_name AS sector FROM btst_setups 
            WHERE scan_date = $1 
            ORDER BY 
-             CASE WHEN is_breakout ILIKE '%Yes%' THEN 0 ELSE 1 END ASC, 
+             CASE 
+               WHEN is_breakout = 'Yes' THEN 0 
+               WHEN is_breakout = 'False Break' THEN 1 
+               WHEN is_breakout = 'No' THEN 2 
+               ELSE 3 
+             END ASC, 
              change_pct DESC NULLS LAST`,
           [date]
         );
@@ -86,8 +91,9 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
       // =========================================================================
       const sql = `
         WITH daily_data AS (
-          SELECT sym, date, MAX(token) AS token, MAX(day_high) AS high, MIN(day_low) AS low, MAX(day_close) AS close,
+          SELECT sym, date, MAX(token) AS token, MAX(day_open) AS open, MAX(day_high) AS high, MIN(day_low) AS low, MAX(day_close) AS close,
             LEAD(date) OVER (PARTITION BY sym ORDER BY date) AS next_date,
+            LEAD(MAX(day_open)) OVER (PARTITION BY sym ORDER BY date) AS next_open,
             LEAD(MAX(day_close)) OVER (PARTITION BY sym ORDER BY date) AS next_close,
             LEAD(MAX(day_high), 2) OVER (PARTITION BY sym ORDER BY date) AS next2_high
           FROM strategy_bs_snapshot
@@ -98,10 +104,15 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
         SELECT t.sym, t.token, 
           m.date AS mother_date, m.high AS mother_high, m.low AS mother_low,
           t.high AS inside_high, t.low AS inside_low, (t.date - m.date) AS days_inside,
+          t.next_open, t.next_close,
           CASE WHEN t.next_close > m.high THEN ROUND(((t.next_close - m.high) / NULLIF(m.high, 0)) * 100, 2) ELSE NULL END AS change_pct,
           CASE WHEN t.next_close > m.high THEN ROUND(((t.next2_high - m.high) / NULLIF(m.high, 0)) * 100, 2) ELSE NULL END AS t1_pct,
           bt.breakout_ts, bt.breakout_time_ist, bt.breakout_rvol,
-          CASE WHEN bt.breakout_ts IS NOT NULL THEN 'Yes' ELSE 'No' END AS is_breakout,
+          CASE 
+            WHEN bt.breakout_ts IS NOT NULL AND t.next_close IS NOT NULL AND t.next_close < m.high THEN 'False Break'
+            WHEN bt.breakout_ts IS NOT NULL THEN 'Yes' 
+            ELSE 'No' 
+          END AS is_breakout,
           t.next_date::text AS breakout_date
         FROM daily_data t
         CROSS JOIN LATERAL (
@@ -145,9 +156,17 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
         } catch (err) {
           console.error(`Yahoo 52w error for ${r.sym}:`, err.message);
         }
+
+        // Check if Day Open (next_open) is within 10% above 52-week low -> mark 'Ignore'
+        let finalStatus = r.is_breakout;
+        const dayOpen = r.next_open != null ? Number(r.next_open) : null;
+        if (w52Low != null && dayOpen != null && dayOpen <= Number(w52Low) * 1.10) {
+          finalStatus = 'Ignore';
+        }
         
         return { 
           ...r, 
+          is_breakout: finalStatus,
           sector, 
           sector_rank: rank,
           "52_week_high": w52High, 
@@ -155,7 +174,7 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
         };
       }));
 
-      // SAVE TO DB (Updates live breakouts, RVOL, change_pct, and sector_rank cleanly)
+      // SAVE TO DB (Updates live breakouts, Ignore/False Break statuses, RVOL, change_pct, and sector_rank cleanly)
       if (data.length > 0) {
         const values = [];
         const placeholders = data.map((d, i) => {
@@ -312,5 +331,5 @@ export function registerBtstRoutes(app, db, getSectorRanks) {
   };
 
   app.use('/api/btst', router);
-  console.log('🎯 BTST routes mounted with T-2+ DB-Cache & Live Breakout Updates');
+  console.log('🎯 BTST routes mounted with T-2+ DB-Cache, Live Updates & 52w-Low Ignore');
 }

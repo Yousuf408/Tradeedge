@@ -677,6 +677,41 @@ function switchTab(name, e) {
   if (name === 'holidays') renderHolidays();
 }
 
+// --- NEW: SYNC NIFTY 500 ---
+async function syncNifty500() {
+  const btn = document.getElementById('syncBtn');
+  const resultBox = document.getElementById('syncResult');
+  
+  btn.disabled = true;
+  btn.textContent = '⏳ Syncing... (May take 10-20s)';
+  resultBox.innerHTML = '';
+
+  try {
+    const res = await api('/api/admin/sync-nifty500', { method: 'POST' });
+    const json = await res.json(); // Use regular fetch inside api() so we get raw response
+
+    if (json.success) {
+      let html = `<div style="padding:14px 18px; background:rgba(0,184,148,0.1); border-radius:10px; border:1px solid rgba(0,184,148,0.2);">`;
+      html += `<strong>✅ ${json.message}</strong>`;
+      
+      if (json.missing && json.missing.length > 0) {
+        html += `<div style="margin-top:10px; font-size:12px; color:var(--text-muted);">Added stocks: <br>${json.missing.join(', ')}</div>`;
+      }
+      
+      html += `</div>`;
+      resultBox.innerHTML = html;
+      showToast('✅ Sync Complete', json.message);
+    } else {
+      throw new Error(json.error || 'Unknown error');
+    }
+  } catch (e) {
+    resultBox.innerHTML = `<div style="color:var(--danger); font-weight:600;">❌ Sync Failed: ${e.message}</div>`;
+    showToast('❌ Sync Failed', e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🚀 Start Sync';
+  }
+}
 /* ============================================================
    SECTION 16 — ADMIN: KPIs
    ============================================================ */

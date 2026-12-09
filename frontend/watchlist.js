@@ -1,5 +1,5 @@
 /* ============================================================
-   watchlist.js — Manual Watchlist Frontend Logic
+   watchlist.js — Manual Watchlist Frontend Logic (Auto-Search)
    ============================================================ */
 
 const API = '';
@@ -20,7 +20,29 @@ const getToken = () => {
 
 const $ = id => document.getElementById(id);
 
-// ─── 1. FETCH & RENDER WATCHLIST ──────────────────────────
+let allStocks = []; // To hold the JSON data
+
+// ─── 1. LOAD STOCK LIST (For Autocomplete) ────────────────
+async function loadStockList() {
+  try {
+    const res = await fetch(`${API}/api/stocks`, {
+      headers: { Authorization: 'Bearer ' + getToken() }
+    });
+    if (res.ok) {
+      allStocks = await res.json();
+      
+      // Populate the datalist
+      const datalist = $('stockList');
+      datalist.innerHTML = allStocks.map(s => 
+        `<option value="${s.sym}">${s.sym}</option>`
+      ).join('');
+    }
+  } catch (err) {
+    console.error('Failed to load stock list:', err);
+  }
+}
+
+// ─── 2. FETCH & RENDER WATCHLIST ──────────────────────────
 async function loadWatchlist() {
   try {
     const res = await fetch(`${API}/api/watchlist/list`, {
@@ -55,19 +77,31 @@ async function loadWatchlist() {
   }
 }
 
-// ─── 2. ADD NEW ORDER ─────────────────────────────────────
+// ─── 3. ADD NEW ORDER ─────────────────────────────────────
 async function addOrder() {
-  const sym = $('wSym').value.trim();
-  const token = $('wToken').value.trim();
+  const symInput = $('wSym').value.trim();
   const target_price = $('wPrice').value;
   const qty = $('wQty').value;
   const side = $('wType').value;
   const product = $('wProduct').value;
 
-  if (!sym || !token || !target_price) {
-    alert('Please fill all fields (Symbol, Token, Price).');
+  if (!symInput || !target_price) {
+    alert('Please fill all fields (Symbol, Price).');
     return;
   }
+
+  // Find the stock in our JSON list to get the correct Token & Trading Symbol
+  const stock = allStocks.find(s => s.sym === symInput);
+  
+  if (!stock) {
+    alert('Invalid Symbol. Please select a stock from the dropdown list.');
+    return;
+  }
+
+  // For Kotak, we need the symbol with -EQ (e.g., TCS-EQ)
+  // If it already has -EQ, use it, otherwise add it.
+  const kotakSym = stock.sym.includes('-') ? stock.sym : `${stock.sym}-EQ`;
+  const angelToken = String(stock.token);
 
   try {
     const res = await fetch(`${API}/api/watchlist/add`, {
@@ -76,17 +110,22 @@ async function addOrder() {
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + getToken()
       },
-      body: JSON.stringify({ sym, token, target_price, qty, side, product })
+      body: JSON.stringify({ 
+        sym: kotakSym, 
+        token: angelToken, 
+        target_price, 
+        qty, 
+        side, 
+        product 
+      })
     });
     const json = await res.json();
     
     if (json.success) {
-      // Clear inputs
       $('wSym').value = '';
-      $('wToken').value = '';
       $('wPrice').value = '';
       $('wQty').value = '1';
-      loadWatchlist(); // Reload table
+      loadWatchlist();
     } else {
       alert('Error: ' + json.error);
     }
@@ -95,7 +134,7 @@ async function addOrder() {
   }
 }
 
-// ─── 3. DELETE ORDER ──────────────────────────────────────
+// ─── 4. DELETE ORDER ──────────────────────────────────────
 async function deleteOrder(id) {
   if (!confirm('Remove this order from watchlist?')) return;
   
@@ -110,13 +149,16 @@ async function deleteOrder(id) {
     });
     
     if (res.ok) {
-      loadWatchlist(); // Reload table
+      loadWatchlist();
     }
   } catch (err) {
     alert('Failed to remove order: ' + err.message);
   }
 }
 
-// ─── 4. INIT ──────────────────────────────────────────────
+// ─── 5. INIT ──────────────────────────────────────────────
 $('addBtn').addEventListener('click', addOrder);
-window.addEventListener('load', loadWatchlist);
+window.addEventListener('load', () => {
+  loadStockList();  // Load autocomplete data
+  loadWatchlist();  // Load pending orders
+});

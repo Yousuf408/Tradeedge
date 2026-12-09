@@ -563,4 +563,91 @@ export function registerAdminRoutes(app, deps) {
       res.json({ ok: true });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
+
+  // --- NEW: Sync Nifty 500 & Fetch Tokens ---
+  app.post('/api/admin/sync-nifty500', auth, adminOnly, async (req, res) => {
+    try {
+      const fs = await import('fs');
+      const path = await import('path');
+      
+      const __dirname = path.dirname(new URL(import.meta.url).pathname);
+      const jsonPath = path.join(__dirname, 'brokers/angelone/Angel_nifty500.json');
+      
+      console.log('🔄 Fetching NSE Nifty 500 list...');
+      const nseUrl = 'https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv';
+      const nseRes = await fetch(nseUrl, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0' }
+      });
+      if (!nseRes.ok) throw new Error(`NSE Fetch Failed: HTTP ${nseRes.status}`);
+      const csvText = await nseRes.text();
+      
+      const nseSymbols = new Set();
+      const lines = csvText.split('\n');
+      for (let i = 1; i < lines.length; i++) {
+        const parts = lines[i].split(',');
+        if (parts.length >= 3) {
+          const sym = parts[2].replace(/"/g, '').trim();
+          if (sym) nseSymbols.add(sym);
+        }
+      }
+
+      console.log('🔄 Fetching Angel One Scrip Master for Tokens...');
+      const angelUrl = 'https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json';
+      const angelRes = await fetch(angelUrl);
+      if (!angelRes.ok) throw new Error(`Angel Master Fetch Failed: HTTP ${angelRes.status}`);
+      const angelMaster = await angelRes.json();
+
+      const tokenMap = new Map();
+      for (const item of angelMaster) {
+        if (item.exch_seg === 'NSE' && item.symbol.endsWith('-EQ')) {
+          const cleanSym = item.symbol.replace('-EQ', '');
+          tokenMap.set(cleanSym, String(item.token));
+        }
+      }
+
+      const rawData = fs.readFileSync(jsonPath, 'utf8');
+      const existingData = JSON.parse(rawData);
+      
+      const existingSymbols = new Set();
+      Object.values(existingData).forEach(sectorArray => {
+        sectorArray.forEach(stock => existingSymbols.add(stock.sym));
+      });
+
+      const missingStocks = [];
+      nseSymbols.forEach(sym => {
+        if (!existingSymbols.has(sym)) {
+          const token = tokenMap.get(sym);
+          if (token) {
+            missingStocks.push({ sym, token });
+          } else {
+            console.warn(`⚠️ Token not found for ${sym}`);
+          }
+        }
+      });
+
+      if (missingStocks.length > 0) {
+        if (!existingData["NEW_STOCKS"]) existingData["NEW_STOCKS"] = [];
+        
+        missingStocks.forEach(stock => {
+          existingData["NEW_STOCKS"].push({ 
+            sym: stock.sym, 
+            token: stock.token
+          });
+        });
+
+        fs.writeFileSync(jsonPath, JSON.stringify(existingData, null, 2), 'utf8');
+        await log(req.user.username, 'SYNC_NIFTY500', `Added ${missingStocks.length} stocks`, 'success');
+      }
+
+      res.json({
+        success: true,
+        message: `Sync complete. Added ${missingStocks.length} stocks to "NEW_STOCKS".`,
+        missing: missingStocks.map(s => s.sym)
+      });
+
+    } catch (err) {
+      console.error('Sync Nifty500 Error:', err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
 }

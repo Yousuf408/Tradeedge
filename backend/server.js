@@ -57,6 +57,7 @@ import {
 
 import { registerAdminRoutes } from './admin.js';
 import { registerBtstRoutes } from './btstRoutes.js'; 
+import { registerWatchlistRoutes } from './watchlistRoutes.js'; // <-- ADD THIS
 import { generateAIPlan } from './aiAnalyzer.js';
 
 import {
@@ -824,8 +825,12 @@ function handleTick(token, ltp, tickMs, extra) {
   broadcastLTP(token, ltp);
   lastLtpAt.set(String(token), Date.now());
   onTickPos(token, ltp);
-   // Send tick to BTST Engine
+  
+  // Send tick to BTST Engine
   if (app.processBtstTick) app.processBtstTick(token, ltp); 
+  
+  // Send tick to Watchlist Engine
+  if (app.processWatchlistTick) app.processWatchlistTick(token, ltp);
 }
 
 function startWebSocketForReadyPhase() {
@@ -2481,6 +2486,8 @@ registerBtstRoutes(app, db, () => {
   sectors.forEach((s, i) => { rankMap[s.sector] = i + 1; });
   return rankMap;
 });
+
+registerWatchlistRoutes(app, db); // <-- ADD THIS related to watclist
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, async () => {

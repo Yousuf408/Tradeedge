@@ -103,6 +103,10 @@
       font-size: 13px;
       outline: none;
     }
+    
+    input::-webkit-calendar-picker-indicator {
+      display: none !important;
+    }
 
     .btn {
       padding: 8px 16px;
@@ -158,7 +162,6 @@
     }
     .b-pending { background: rgba(243, 156, 18, 0.15); color: var(--warning); }
     .b-executed { background: rgba(0, 184, 148, 0.15); color: var(--success); }
-    
   </style>
 </head>
 <body>
@@ -167,14 +170,14 @@
     <div class="panel-head">🎯 Manual Watchlist & Auto-Order</div>
     <div class="panel-body">
       <div class="form-grid">
+        
+        <!-- REMOVED TOKEN FIELD, ADDED DATALIST -->
         <div class="form-group">
           <label>Symbol (e.g. TCS-EQ)</label>
-          <input type="text" id="wSym" placeholder="TCS-EQ" />
+          <input type="text" id="wSym" list="stockList" placeholder="Type to search..." autocomplete="off" />
+          <datalist id="stockList"></datalist>
         </div>
-        <div class="form-group">
-          <label>Token</label>
-          <input type="text" id="wToken" placeholder="11536" />
-        </div>
+        
         <div class="form-group">
           <label>Trigger Price (₹)</label>
           <input type="number" id="wPrice" placeholder="3000" />

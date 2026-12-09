@@ -491,6 +491,8 @@ body.impersonating .main-col { padding-top:42px; }
       <button class="tab-btn" onclick="switchTab('audit', event)">📜 Audit Log</button>
       <button class="tab-btn" onclick="switchTab('prices', event)">💵 Plans & Pricing</button>
       <button class="tab-btn" onclick="switchTab('holidays', event)">📅 Holidays</button>
+      <button class="tab-btn" onclick="switchTab('sync', event)">🔄 Sync Stocks</button> <!-- NEW TAB -->
+
     </div>
 
     <!-- 5.3.1 — TAB: Users -->
@@ -615,7 +617,7 @@ Rahul Verma,9876543212,5d"></textarea>
         </div>
       </div>
 
-      <div class="panel-glass">
+           <div class="panel-glass">
         <div class="panel-head">
           <h3>📋 All Holidays</h3>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -626,8 +628,25 @@ Rahul Verma,9876543212,5d"></textarea>
         <div class="panel-body table-wrap" id="holidaysTable"></div>
       </div>
     </div>
-  </div>
 
+    <!-- NEW: TAB — Sync Stocks -->
+    <div id="tab-sync" class="tab-content">
+      <div class="panel-glass">
+        <div class="panel-head">
+          <h3>🔄 Sync Nifty 500 Stock List</h3>
+        </div>
+        <div class="panel-body">
+          <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 16px;">
+            This will download the latest Nifty 500 list from NSE, fetch the missing tokens from Angel One, and add them to your <code>Angel_nifty500.json</code> file under a new <strong>NEW_STOCKS</strong> sector.
+          </p>
+          <button class="btn btn-primary" id="syncBtn" onclick="syncNifty500()">🚀 Start Sync</button>
+          <div id="syncResult" style="margin-top: 20px;"></div>
+        </div>
+      </div>
+    </div>
+
+  </div> <!-- End of page-users -->
+   
   <!-- 5.4 — SETTINGS -->
   <div id="page-settings" class="page">
     <h2 class="section-title">⚙️ Settings</h2>

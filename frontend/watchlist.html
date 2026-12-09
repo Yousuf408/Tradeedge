@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Manual Watchlist — TradeAlgo Pro</title>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  
+  <script>
+    (function() {
+      const saved = localStorage.getItem('ta_theme') || 'light';
+      document.documentElement.setAttribute('data-theme', saved);
+      if (document.body) document.body.setAttribute('data-theme', saved);
+    })();
+    window.addEventListener('storage', (e) => {
+      if (e.key === 'ta_theme') {
+        document.documentElement.setAttribute('data-theme', e.newValue);
+        document.body.setAttribute('data-theme', e.newValue);
+      }
+    });
+  </script>
+
+  <style>
+    :root {
+      --bg-main: #f4f6fc;
+      --bg-card: #ffffff;
+      --border: rgba(0, 0, 0, 0.06);
+      --text-main: #0b1a33;
+      --text-muted: #7e8fa3;
+      --brand: #6C5CE7;
+      --success: #00b894;
+      --danger: #e17055;
+      --warning: #f39c12;
+      --hover-bg: rgba(108,92,231,0.04);
+    }
+    [data-theme="dark"] {
+      --bg-main: #0b0a1a;
+      --bg-card: #14122e;
+      --border: rgba(255, 255, 255, 0.08);
+      --text-main: #e8ebf5;
+      --text-muted: #7a849e;
+      --brand: #6C5CE7;
+      --success: #00b894;
+      --danger: #e17055;
+      --warning: #f39c12;
+      --hover-bg: rgba(108,92,231,0.06);
+    }
+    
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Inter', sans-serif; }
+    
+    body {
+      background-color: var(--bg-main);
+      color: var(--text-main);
+      padding: 16px;
+      font-size: 13px;
+      transition: background-color 0.3s, color 0.3s;
+    }
+
+    .panel {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin-bottom: 16px;
+      overflow: hidden;
+    }
+
+    .panel-head {
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+      font-size: 14px;
+    }
+
+    .panel-body { padding: 20px; }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .form-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-transform: uppercase;
+    }
+
+    input, select {
+      background: var(--bg-main);
+      border: 1px solid var(--border);
+      color: var(--text-main);
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-family: inherit;
+      font-size: 13px;
+      outline: none;
+    }
+
+    .btn {
+      padding: 8px 16px;
+      border-radius: 8px;
+      border: none;
+      font-weight: 600;
+      cursor: pointer;
+      transition: 0.2s;
+      font-size: 13px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .btn-primary { background: var(--brand); color: white; }
+    .btn-primary:hover { background: #5a4bcf; }
+    .btn-danger { background: var(--danger); color: white; }
+    .btn-danger:hover { background: #c95a41; }
+    .btn-sm { padding: 4px 10px; font-size: 11px; }
+
+    .table-wrap { overflow-x: auto; }
+
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+
+    th {
+      background: var(--bg-main);
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 12px;
+      text-transform: uppercase;
+      border-bottom: 1px solid var(--border);
+    }
+
+    td {
+      padding: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    tr:hover td { background: var(--hover-bg); }
+
+    .sym { font-weight: 700; }
+    .pos { color: var(--success); }
+    .neg { color: var(--danger); }
+    
+    .badge {
+      padding: 3px 8px;
+      border-radius: 12px;
+      font-size: 11px;
+      font-weight: 700;
+      display: inline-block;
+    }
+    .b-pending { background: rgba(243, 156, 18, 0.15); color: var(--warning); }
+    .b-executed { background: rgba(0, 184, 148, 0.15); color: var(--success); }
+    
+  </style>
+</head>
+<body>
+
+  <div class="panel">
+    <div class="panel-head">🎯 Manual Watchlist & Auto-Order</div>
+    <div class="panel-body">
+      <div class="form-grid">
+        <div class="form-group">
+          <label>Symbol (e.g. TCS-EQ)</label>
+          <input type="text" id="wSym" placeholder="TCS-EQ" />
+        </div>
+        <div class="form-group">
+          <label>Token</label>
+          <input type="text" id="wToken" placeholder="11536" />
+        </div>
+        <div class="form-group">
+          <label>Trigger Price (₹)</label>
+          <input type="number" id="wPrice" placeholder="3000" />
+        </div>
+        <div class="form-group">
+          <label>Quantity</label>
+          <input type="number" id="wQty" value="1" min="1" />
+        </div>
+        <div class="form-group">
+          <label>Order Type</label>
+          <select id="wType">
+            <option value="BUY">BUY</option>
+            <option value="SELL">SELL</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Product</label>
+          <select id="wProduct">
+            <option value="CNC">Delivery (CNC)</option>
+            <option value="MIS">Intraday (MIS)</option>
+            <option value="MTF">MTF</option>
+          </select>
+        </div>
+      </div>
+      <button class="btn btn-primary" id="addBtn">➕ Add to Watchlist</button>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">📋 Pending Orders</div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Symbol</th>
+            <th>Side</th>
+            <th>Target Price</th>
+            <th>Qty</th>
+            <th>Product</th>
+            <th>Status</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="wTbody">
+          <tr><td colspan="7" style="text-align:center; padding: 40px; color: var(--text-muted);">Loading watchlist...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <script src="watchlist.js"></script>
+</body>
+</html>

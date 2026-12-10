@@ -570,8 +570,8 @@ export function registerAdminRoutes(app, deps) {
       const fs = await import('fs');
       const path = await import('path');
       
-      const __dirname = path.dirname(new URL(import.meta.url).pathname);
-      const jsonPath = path.join(__dirname, 'brokers/angelone/Angel_nifty500.json');
+      // Use absolute path for PM2/VPS environment
+      const jsonPath = '/opt/app/backend/brokers/angelone/Angel_nifty500.json';
       
       console.log('🔄 Fetching NSE Nifty 500 list...');
       const nseUrl = 'https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv';

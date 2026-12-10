@@ -1,5 +1,11 @@
 /* ============================================================
    watchlistRoutes.js — Manual Watchlist & Execution Engine
+   ------------------------------------------------------------
+   FIX (2026-12-10): /margin now returns REAL Kotak RMS margin.
+   Response carries `source`:
+     'kotak'       -> real-time broker margin (MIS / MTF / CNC)
+     'estimated'   -> paper / non-Kotak broker, fixed leverage
+     'kotak_error' -> Kotak failed; success=false + estimate{}
    ============================================================ */
 
 import express from 'express';
@@ -57,40 +63,68 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
-  // ─── 2. CHECK EXACT MARGIN (With Auto-Login) ─────────────
-  // ─── 2. CHECK EXACT MARGIN (With Smart Fallback) ─────────────
+  // ─── 2. CHECK EXACT MARGIN (Real-time Kotak RMS) ─────────
   router.post('/margin', auth, async (req, res) => {
     try {
       const username = req.user?.username || req.user?.name || 'admin';
-      const { sym, qty, ltp, product } = req.body;
+      const { sym, qty, ltp, product, side, token } = req.body;
       
       const { rows } = await db.query('SELECT active_broker FROM users WHERE username = $1', [username]);
       const broker = rows[0]?.active_broker || 'paper';
       
       if (broker === 'kotak') {
         await ensureKotakSession(username, db);
-        const marginRes = await calculateOrderMargin(username, sym, qty, ltp, product);
+
+        // `token` is optional. If the frontend doesn't send it,
+        // Kotak_Portfolio resolves it from Kotak's OWN scrip master
+        // (symbol -> pSymbol). Do NOT reuse watchlist/feed tokens here —
+        // they may belong to another broker (e.g. AngelOne tokens differ).
+        const marginRes = await calculateOrderMargin(
+          username, sym, qty, ltp, product, side || 'B', token || null
+        );
         
         if (marginRes.success) {
           const totalValue = Number(ltp) * Number(qty);
           const lev = (totalValue / (marginRes.requiredMargin || 1)).toFixed(1);
           
-          return res.json({ 
-            success: true, 
+          return res.json({
+            success: true,
+            source: 'kotak',                 // ✅ REAL-TIME broker margin
             requiredMargin: marginRes.requiredMargin.toFixed(2),
             availableBalance: marginRes.availableBalance.toFixed(2),
-            leverage: lev + 'x'
+            leverage: lev + 'x',
+            rmsValidated: marginRes.rmsValidated,          // false = funds short
+            insufficientFunds: marginRes.insufficientFunds.toFixed(2),
+            token: marginRes.token
           });
         }
+
+        // Kotak failed → do NOT silently pass fixed margin off as real.
+        console.error(`❌ [Watchlist] Real margin failed for ${sym}: ${marginRes.error}`);
+        let lev = 1;
+        if (product === 'MIS') lev = 5;
+        if (product === 'MTF') lev = 3.3;
+
+        return res.json({
+          success: false,
+          source: 'kotak_error',
+          error: marginRes.error,
+          estimate: {                        // clearly-labelled approximation
+            requiredMargin: ((Number(ltp) * Number(qty)) / lev).toFixed(2),
+            availableBalance: '0.00',
+            leverage: lev + 'x'
+          }
+        });
       }
 
-      // SMART FALLBACK (If API fails or Paper Trading)
+      // Paper trading / non-Kotak broker → approximate, clearly flagged
       let lev = 1;
       if (product === 'MIS') lev = 5;
       if (product === 'MTF') lev = 3.3; // Approx standard MTF leverage
       
-      res.json({ 
-        success: true, 
+      res.json({
+        success: true,
+        source: 'estimated',                 // ⚠️ NOT real-time
         requiredMargin: ((Number(ltp) * Number(qty)) / lev).toFixed(2),
         availableBalance: "0.00",
         leverage: lev + 'x'

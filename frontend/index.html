@@ -390,10 +390,15 @@ body.impersonating .main-col { padding-top:42px; }
      SECTION 4.1 — MARKET TICKER (main-col ke andar, sidebar ke right)
      ============================================================ -->
 <div class="main-col">
-<div class="ticker-wrap">
+<div class="ticker-wrap" style="display: flex; justify-content: space-between; align-items: center;">
   <div class="ticker" id="tickerContent">
     <div class="ticker-item">Loading market data...</div>
   </div>
+  
+  <!-- NEW: GLOBAL BROKER STATUS -->
+  <button id="globalBrokerBtn" onclick="quickConnectBroker()" style="background: rgba(108,92,231,0.1); border: 1px solid var(--brand); color: var(--brand); padding: 6px 14px; border-radius: 20px; font-size: 12px; font-weight: 700; cursor: pointer; display: flex; align-items: center; gap: 6px; transition: 0.2s; margin-left: auto; flex-shrink: 0;">
+    <span id="globalBrokerDot">🔴</span> <span id="globalBrokerText">Connect Broker</span>
+  </button>
 </div>
 
 

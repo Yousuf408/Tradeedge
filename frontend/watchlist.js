@@ -61,7 +61,6 @@ async function loadWatchlist() {
 
     tbody.innerHTML = json.data.map(r => {
       const badgeClass = r.status === 'PENDING' ? 'b-pending' : 'b-executed';
-      // Get live price if available, otherwise show —
       const currentLtp = livePrices[r.token] || '—';
       
       return `<tr>
@@ -82,7 +81,7 @@ async function loadWatchlist() {
   }
 }
 
-// ─── 3. CALCULATE MARGIN ──────────────────────────────────
+// ─── 3. CALCULATE MARGIN (Dynamic from Kotak) ─────────────
 async function checkMargin() {
   const symInput = $('wSym').value.trim();
   const qty = $('wQty').value;
@@ -93,8 +92,8 @@ async function checkMargin() {
   const stock = allStocks.find(s => s.sym === symInput);
   if (!stock) { $('marginInfo').style.display = 'none'; return; }
 
-  // Use live LTP if we have it, otherwise fallback to 0 (backend will handle 0)
-  const currentLtp = livePrices[stock.token] || 0;
+  // Use live LTP if we have it, otherwise fallback to Target Price input
+  const currentLtp = livePrices[stock.token] || $('wPrice').value || 100;
 
   try {
     const res = await fetch(`${API}/api/watchlist/margin`, {
@@ -104,7 +103,7 @@ async function checkMargin() {
         Authorization: 'Bearer ' + getToken()
       },
       body: JSON.stringify({ 
-        sym: symInput, 
+        sym: stock.sym.includes('-') ? stock.sym : `${stock.sym}-EQ`, 
         qty: qty, 
         ltp: currentLtp, 
         product: product 
@@ -113,13 +112,13 @@ async function checkMargin() {
     
     const json = await res.json();
     if (json.success) {
-      $('marginInfo').style.display = 'flex';
-      $('mLev').innerText = json.leverage + 'x';
+      $('marginInfo').style.display = 'flex'; // Show flex container
+      $('mLev').innerText = json.leverage;
       $('mReq').innerText = '₹' + json.requiredMargin;
       $('mAvail').innerText = '₹' + json.availableBalance;
       
-      // Turn red if not enough balance
-      if (Number(json.availableBalance) < Number(json.requiredMargin)) {
+      // Turn red if available balance is less than required
+      if (Number(json.availableBalance) > 0 && Number(json.availableBalance) < Number(json.requiredMargin)) {
         $('mAvail').style.color = 'var(--danger)';
       } else {
         $('mAvail').style.color = 'var(--success)';
@@ -225,9 +224,7 @@ function connectSSE() {
           if (el) el.innerText = price;
         }
       }
-    } catch (e) {
-      // Ignore parsing errors
-    }
+    } catch (e) {}
   };
 }
 

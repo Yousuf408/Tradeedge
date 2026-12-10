@@ -639,11 +639,18 @@ export function registerAdminRoutes(app, deps) {
         await log(req.user.username, 'SYNC_NIFTY500', `Added ${missingStocks.length} stocks`, 'success');
       }
 
+           // Format as a JSON string for easy copy-paste
+      const jsonSnippet = `"NEW_STOCKS": [\n` + 
+        missingStocks.map(s => `  { "sym": "${s.sym}", "token": "${s.token}" }`).join(',\n') + 
+        `\n]`;
+
       res.json({
         success: true,
         message: `Sync complete. Added ${missingStocks.length} stocks to "NEW_STOCKS".`,
-        missing: missingStocks.map(s => s.sym)
+        missing: missingStocks.map(s => s.sym),
+        jsonText: jsonSnippet // Send the formatted JSON to frontend
       });
+       
 
     } catch (err) {
       console.error('Sync Nifty500 Error:', err);

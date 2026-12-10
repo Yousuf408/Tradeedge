@@ -534,5 +534,33 @@
 {"sym":"THELEELA","token":"757014"},
 {"sym":"TRAVELFOOD","token":"757545"},
 {"sym":"URBANCO","token":"759084"}
-]
+],
+
+    "NEW_Missing_STOCKS": [
+    { "sym": "AETHER", "token": "9810" },
+    { "sym": "AVANTIFEED", "token": "7936" },
+    { "sym": "AZAD", "token": "20905" },
+    { "sym": "BHARATCOAL", "token": "760726" },
+    { "sym": "CMPDI", "token": "761581" },
+    { "sym": "CLEANMAX", "token": "760183" },
+    { "sym": "CUPID", "token": "18520" },
+    { "sym": "FRACTAL", "token": "760961" },
+    { "sym": "HEGAM", "token": "1336" },
+    { "sym": "ICICILIFE", "token": "18652" },
+    { "sym": "INOXINDIA", "token": "20607" },
+    { "sym": "KSB", "token": "1949" },
+    { "sym": "KIRLOSBROS", "token": "18581" },
+    { "sym": "MTARTECH", "token": "2709" },
+    { "sym": "PRIVISCL", "token": "8825" },
+    { "sym": "RUBICON", "token": "759316" },
+    { "sym": "SHRIPISTON", "token": "17186" },
+    { "sym": "SANSERA", "token": "5751" },
+    { "sym": "TDPOWERSYS", "token": "25178" },
+    { "sym": "THANGAMAYL", "token": "18118" },
+    { "sym": "VAML", "token": "750174" },
+    { "sym": "VISL", "token": "750290" },
+    { "sym": "VOGL", "token": "750368" },
+    { "sym": "VEDPOWER", "token": "750518" },
+    { "sym": "IDEA", "token": "14366" }
+  ]
 }

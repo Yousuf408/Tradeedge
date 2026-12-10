@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -126,6 +127,9 @@
     .btn-primary:hover { background: #5a4bcf; }
     .btn-danger { background: var(--danger); color: white; }
     .btn-danger:hover { background: #c95a41; }
+    .btn-edit { background: var(--warning); color: white; }
+    .btn-edit:hover { background: #d68910; }
+    .btn-ghost { background: var(--bg-main); color: var(--text-main); border: 1px solid var(--border); }
     .btn-sm { padding: 4px 10px; font-size: 11px; }
 
     .table-wrap { overflow-x: auto; }
@@ -162,9 +166,53 @@
     }
     .b-pending { background: rgba(243, 156, 18, 0.15); color: var(--warning); }
     .b-executed { background: rgba(0, 184, 148, 0.15); color: var(--success); }
+    .b-open { background: rgba(108, 92, 231, 0.15); color: var(--brand); }
+    .b-rejected { background: rgba(225, 112, 85, 0.15); color: var(--danger); }
+
+    /* Budget strip */
+    .budget-strip {
+      display: flex; align-items: center; gap: 24px; flex-wrap: wrap;
+      padding: 12px 20px; font-weight: 500; color: var(--text-muted);
+    }
+    .budget-strip b { color: var(--text-main); font-weight: 700; }
+    .budget-strip.over { background: rgba(225,112,85,0.08); }
+    .budget-strip.over #bPending { color: var(--danger); }
+    #bWarn { color: var(--danger); font-weight: 700; display: none; }
+
+    /* Edit modal */
+    .modal-overlay {
+      display: none; position: fixed; inset: 0; z-index: 50;
+      background: rgba(0,0,0,0.55); align-items: center; justify-content: center;
+    }
+    .modal {
+      background: var(--bg-card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 20px; width: 420px; max-width: 92vw;
+    }
+    .modal h3 { font-size: 15px; margin-bottom: 14px; }
+    .modal .form-grid { grid-template-columns: 1fr 1fr; margin-bottom: 12px; }
+    .modal-margin {
+      background: var(--bg-main); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px 12px; display: flex; gap: 16px; flex-wrap: wrap;
+      color: var(--text-muted); font-weight: 500; margin-bottom: 14px;
+    }
+    .modal-margin b { color: var(--text-main); }
+    #eWarn { color: var(--danger); font-weight: 700; width: 100%; display: none; }
+    .modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
   </style>
 </head>
 <body>
+
+  <!-- Budget strip: pending user margin vs available cash -->
+  <div class="panel">
+    <div class="budget-strip" id="budgetStrip">
+      <div>💼 Pending Orders: <b id="bCount">0</b></div>
+      <div>Your Budget Needed: <b id="bPending">₹0</b></div>
+      <div>Broker Funding: <b id="bBroker">₹0</b></div>
+      <div>Total Value: <b id="bTotal">₹0</b></div>
+      <div>Available Cash: <b id="bCash">₹0</b></div>
+      <div id="bWarn">⚠️ Over budget — pending margin exceeds cash!</div>
+    </div>
+  </div>
 
   <div class="panel">
     <div class="panel-head">🎯 Manual Watchlist & Auto-Order</div>
@@ -202,15 +250,18 @@
         </div>
       </div>
       
-      <!-- NEW FLEXBOX LAYOUT: Button and Margin side-by-side -->
+      <!-- Button and Margin side-by-side -->
       <div style="display: flex; align-items: center; gap: 16px; margin-top: 16px; flex-wrap: wrap;">
         
         <button class="btn btn-primary" id="addBtn" style="margin: 0;">➕ Add to Watchlist</button>
         
-        <!-- Margin Details Box -->
-        <div id="marginInfo" style="display: none; background: var(--bg-main); padding: 10px 16px; border-radius: 8px; border: 1px solid var(--border); gap: 24px; color: var(--text-muted); font-weight: 500; box-shadow: 0 2px 4px rgba(0,0,0,0.02);">
+        <!-- Margin Details Box with budget bifurcation -->
+        <div id="marginInfo" style="display: none; background: var(--bg-main); padding: 10px 16px; border-radius: 8px; border: 1px solid var(--border); gap: 20px; color: var(--text-muted); font-weight: 500; box-shadow: 0 2px 4px rgba(0,0,0,0.02); flex-wrap: wrap;">
+          <div><span id="mSrc" class="badge b-executed" style="font-size:10px;">LIVE</span></div>
           <div>Leverage: <span id="mLev" style="color: var(--text-main); font-weight: 700;">—</span></div>
-          <div>Required Margin: <span id="mReq" style="color: var(--text-main); font-weight: 700;">—</span></div>
+          <div>Your Margin: <span id="mUser" style="color: var(--text-main); font-weight: 700;">—</span></div>
+          <div>Broker Fund: <span id="mBroker" style="color: var(--brand); font-weight: 700;">—</span></div>
+          <div>Total: <span id="mTotal" style="color: var(--text-main); font-weight: 700;">—</span></div>
           <div>Available Cash: <span id="mAvail" style="color: var(--text-main); font-weight: 700;">—</span></div>
         </div>
 
@@ -231,14 +282,59 @@
             <th>Target Price</th>
             <th>Qty</th>
             <th>Product</th>
+            <th>User ₹</th>
+            <th>Broker ₹</th>
+            <th>Total ₹</th>
             <th>Status</th>
             <th>Action</th>
           </tr>
         </thead>
         <tbody id="wTbody">
-          <tr><td colspan="8" style="text-align:center; padding: 40px; color: var(--text-muted);">Loading watchlist...</td></tr>
+          <tr><td colspan="11" style="text-align:center; padding: 40px; color: var(--text-muted);">Loading watchlist...</td></tr>
         </tbody>
       </table>
+    </div>
+  </div>
+
+  <!-- Edit / Modify modal -->
+  <div class="modal-overlay" id="editModal">
+    <div class="modal">
+      <h3>✏️ Modify Order — <span id="eSym">—</span></h3>
+      <div class="form-grid">
+        <div class="form-group">
+          <label>Trigger Price (₹)</label>
+          <input type="number" id="ePrice" />
+        </div>
+        <div class="form-group">
+          <label>Quantity</label>
+          <input type="number" id="eQty" min="1" />
+        </div>
+        <div class="form-group">
+          <label>Side</label>
+          <select id="eSide">
+            <option value="BUY">BUY</option>
+            <option value="SELL">SELL</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Product</label>
+          <select id="eProduct">
+            <option value="MTF">MTF</option>
+            <option value="MIS">Intraday (MIS)</option>
+            <option value="CNC">Delivery (CNC)</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-margin">
+        <div>User: <b id="eUser">—</b></div>
+        <div>Broker: <b id="eBroker">—</b></div>
+        <div>Total: <b id="eTotal">—</b></div>
+        <div id="eWarn">⚠️ Insufficient funds for this size</div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="closeEdit()">Cancel</button>
+        <button class="btn btn-primary" id="eSaveBtn" onclick="saveEdit()">💾 Save & Re-check Margin</button>
+      </div>
     </div>
   </div>
 

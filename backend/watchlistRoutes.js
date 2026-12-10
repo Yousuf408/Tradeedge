@@ -122,7 +122,23 @@ export function registerWatchlistRoutes(app, deps) {
       
       const pendingOrders = rows.filter(r => r.status === 'PENDING');
       activeWatchlist.set(username, pendingOrders);
-      
+
+      // One-time backfill: PENDING rows created before the budget columns (₹0)
+      const zeroRows = pendingOrders.filter(r => !Number(r.user_margin) && !Number(r.total_value));
+      if (zeroRows.length) {
+        const broker = await getBroker(username);
+        for (const r of zeroRows) {
+          try {
+            const b = await computeBudgets(username, broker, r.sym, r.qty, r.target_price, r.product, r.side);
+            await db.query(
+              `UPDATE manual_watchlist SET user_margin = $1, broker_margin = $2, total_value = $3 WHERE id = $4`,
+              [b.userMargin.toFixed(2), b.brokerMargin.toFixed(2), b.totalValue.toFixed(2), r.id]
+            );
+            r.user_margin = b.userMargin; r.broker_margin = b.brokerMargin; r.total_value = b.totalValue;
+          } catch (e) { /* leave as zero if broker unavailable */ }
+        }
+      }
+
       res.json({ success: true, data: rows });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });

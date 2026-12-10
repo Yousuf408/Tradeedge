@@ -1014,13 +1014,22 @@ async function log(actor, action, details = '', level = 'info') {
    ============================================================ */
 app.get('/api/stocks', auth, (req, res) => res.json(STOCKS));
 
-app.get('/api/broker/status', auth, (req, res) => {
-  res.json({
-    rest: getSessionStatusREST(),
-    quote: getSessionStatusQuote(),
-    bs: getSessionStatusBS(),
-    margins: getMarginStatus()
-  });
+app.get('/api/broker/status', auth, async (req, res) => {
+  try {
+    const username = req.user.username || req.user.name || 'admin';
+    // NEW: Fetch the active broker for this specific user from the DB
+    const { rows } = await db.query('SELECT active_broker FROM users WHERE username = $1', [username]);
+    
+    res.json({
+      rest: getSessionStatusREST(),
+      quote: getSessionStatusQuote(),
+      bs: getSessionStatusBS(),
+      margins: getMarginStatus(),
+      active_broker: rows[0]?.active_broker || null // <-- Sends the broker name (e.g., 'kotak')
+    });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.get('/api/ws/status', auth, (req, res) => res.json(getWSStatus()));

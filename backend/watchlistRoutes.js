@@ -7,11 +7,11 @@ import { placeOrder } from './brokers/kotak/Kotak_Orders.js';
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
 
-export function registerWatchlistRoutes(app, db) {
+export function registerWatchlistRoutes(app, deps) {   const { db, auth } = deps;
   const router = express.Router();
 
   // ─── 1. FETCH WATCHLIST ───────────────────────────────────
-  router.get('/list', async (req, res) => {
+  router.get('/list', auth, async (req, res) => {
     try {
             if (!req.user || (!req.user.username && !req.user.name)) {
         return res.status(401).json({ success: false, error: 'User not authenticated' });

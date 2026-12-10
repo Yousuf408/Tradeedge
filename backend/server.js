@@ -3,6 +3,7 @@
    Removed: VC, ORB, Rank, RSI, 1-Min Flush, REST Cache, Strategies
    ============================================================ */
 
+import './env.js';
 // === GLOBAL ERROR HANDLERS ===
 process.on('unhandledRejection', (reason) => {
   console.error('⚠️ Unhandled Rejection:', reason);
@@ -12,8 +13,8 @@ process.on('uncaughtException', (err) => {
   console.error('⚠️ Uncaught Exception:', err.message);
 });
 
-import dotenv from 'dotenv';
-dotenv.config({ path: '/opt/app/backend/.env' }); // <-- EXPLICIT PATH
+//import dotenv from 'dotenv';
+//dotenv.config({ path: '/opt/app/backend/.env' }); // <-- EXPLICIT PATH
 
 import express from 'express';
 import cors from 'cors';

@@ -5,14 +5,41 @@
 import express from 'express';
 import { placeOrder as placeKotakOrder } from './brokers/kotak/Kotak_Orders.js';
 import { calculateOrderMargin } from './brokers/kotak/Kotak_Portfolio.js';
+import { loginKotak, getKotakSession } from './brokers/kotak/Kotak_Auth.js'; // <-- Added import
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
+
+// Helper to auto-login if server restarted
+async function ensureKotakSession(userId, db) {
+  if (getKotakSession(userId)) return true; // Session is alive
+  
+  try {
+    const { rows } = await db.query(
+      `SELECT client_id, user_api_key, totp_secret, mpin FROM broker_credentials WHERE username = $1 AND broker = 'kotak'`,
+      [userId]
+    );
+    if (rows.length === 0) return false;
+    
+    const creds = rows[0];
+    const loginRes = await loginKotak(userId, {
+      apiKey: creds.user_api_key,
+      mobile: '+919241112146', // Fallback mobile (since it's not in DB)
+      ucc: creds.client_id,
+      totpSecret: creds.totp_secret,
+      mpin: creds.mpin
+    });
+    return loginRes.success;
+  } catch (e) {
+    console.error('Auto-login failed:', e.message);
+    return false;
+  }
+}
 
 export function registerWatchlistRoutes(app, deps) {
   const { db, auth } = deps;
   const router = express.Router();
 
-  // ─── 1. FETCH WATCHLIST (SHOW ALL, NOT JUST PENDING) ──────
+  // ─── 1. FETCH WATCHLIST ──────────────────────────────────
   router.get('/list', auth, async (req, res) => {
     try {
       const username = req.user?.username || req.user?.name || 'admin';
@@ -21,7 +48,6 @@ export function registerWatchlistRoutes(app, deps) {
         [username]
       );
       
-      // Update in-memory cache only for PENDING orders (for auto-execution)
       const pendingOrders = rows.filter(r => r.status === 'PENDING');
       activeWatchlist.set(username, pendingOrders);
       
@@ -31,7 +57,7 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
-  // ─── 2. CHECK EXACT MARGIN FROM KOTAK ──────────────────────
+  // ─── 2. CHECK EXACT MARGIN (With Auto-Login) ─────────────
   router.post('/margin', auth, async (req, res) => {
     try {
       const username = req.user?.username || req.user?.name || 'admin';
@@ -41,10 +67,11 @@ export function registerWatchlistRoutes(app, deps) {
       const broker = rows[0]?.active_broker || 'paper';
       
       if (broker === 'kotak') {
-        // Ask Kotak API for exact margin
+        // Try to auto-login if session is dead
+        await ensureKotakSession(username, db);
+        
         const marginRes = await calculateOrderMargin(username, sym, qty, ltp, product);
         if (marginRes.success) {
-          // Calculate leverage dynamically based on Kotak's response
           const totalValue = Number(ltp) * Number(qty);
           const lev = (totalValue / (marginRes.requiredMargin || 1)).toFixed(1);
           
@@ -57,7 +84,7 @@ export function registerWatchlistRoutes(app, deps) {
         }
       }
 
-      // Fallback for Paper trading (if broker is not Kotak)
+      // Fallback for Paper trading
       const leverage = product === 'MIS' ? 5 : 1; 
       res.json({ 
         success: true, 
@@ -87,7 +114,6 @@ export function registerWatchlistRoutes(app, deps) {
         [username, sym, token, target_price, qty, side || 'BUY', product || 'MTF']
       );
 
-      // Refresh memory cache
       const { rows: allRows } = await db.query(
         `SELECT * FROM manual_watchlist WHERE user_id = $1 AND status = 'PENDING'`,
         [username]
@@ -142,6 +168,8 @@ export function registerWatchlistRoutes(app, deps) {
             const broker = userRows[0]?.active_broker || 'paper';
 
             if (broker === 'kotak') {
+              await ensureKotakSession(userId, db); // <-- Auto-login before firing
+              
               console.log(`💸 [Watchlist] Firing REAL Kotak order for ${order.sym}...`);
               const result = await placeKotakOrder(userId, {
                 sym: order.sym,
@@ -164,7 +192,7 @@ export function registerWatchlistRoutes(app, deps) {
               }
             } 
             else {
-              console.log(`📝 [Watchlist] PAPER TRADE (No Broker): Bought ${order.qty} x ${order.sym} @ ₹${price}`);
+              console.log(`📝 [Watchlist] PAPER TRADE: Bought ${order.qty} x ${order.sym} @ ₹${price}`);
               await db.query(
                 `UPDATE manual_watchlist SET status = 'EXECUTED', executed_at = NOW(), order_id = 'PAPER' WHERE id = $1`,
                 [order.id]
@@ -175,7 +203,6 @@ export function registerWatchlistRoutes(app, deps) {
             order.status = 'PENDING';
           }
 
-          // Remove from active memory
           orders.splice(i, 1);
         }
       }
@@ -183,5 +210,5 @@ export function registerWatchlistRoutes(app, deps) {
   };
 
   app.use('/api/watchlist', router);
-  console.log('🎯 Watchlist routes mounted: /api/watchlist (Multi-Broker Enabled)');
+  console.log('🎯 Watchlist routes mounted: /api/watchlist (Auto-Login Enabled)');
 }

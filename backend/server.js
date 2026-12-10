@@ -12,7 +12,7 @@ process.on('uncaughtException', (err) => {
   console.error('⚠️ Uncaught Exception:', err.message);
 });
 
-import dotenv from 'dotenv';
+import 'dotenv/config'; // <--- THIS IS THE MAGIC LINE
 import express from 'express';
 import cors from 'cors';
 import jwt from 'jsonwebtoken';
@@ -71,6 +71,8 @@ import {
   loadCachedMargins,
   getMarginStatus
 } from './brokers/margin.js';
+
+dotenv.config(); 
 
 
 /* ============================================================

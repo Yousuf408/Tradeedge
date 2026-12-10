@@ -1242,7 +1242,10 @@ app.post('/api/broker/test-connection', auth, async (req, res) => {
         mpin: creds.mpin
       });
 
-      if (loginRes.success) {
+           if (loginRes.success) {
+        // NEW: Save the active broker to the database
+        await db.query('UPDATE users SET active_broker = $1 WHERE username = $2', [broker, username]);
+        
         return res.json({ success: true, message: 'Kotak Connected Successfully' });
       } else {
         // Return the exact error from Kotak (e.g., "MPIN Validation Failed")
@@ -1252,7 +1255,7 @@ app.post('/api/broker/test-connection', auth, async (req, res) => {
     else {
       return res.json({ success: false, error: `Testing for ${broker} is not implemented yet.` });
     }
-
+     
   } catch (err) {
     console.error('Broker Test Error:', err);
     res.status(500).json({ success: false, error: err.message });

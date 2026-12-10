@@ -1,11 +1,5 @@
 /* ============================================================
    Kotak_Portfolio.js — Margins, Positions & Holdings for Kotak
-   ============================================================
-   Features:
-   1. Fetch live account limits (Margins).
-   2. Fetch open intraday positions.
-   3. Fetch delivery holdings.
-   4. Multi-user safe: Uses userId to authenticate API calls.
    ============================================================ */
 
 import { getKotakSession } from './Kotak_Auth.js';
@@ -103,6 +97,45 @@ export async function getHoldings(userId) {
     return { success: true, holdings };
   } catch (error) {
     console.error(`❌ [Kotak] Fetch Holdings Failed for ${userId}:`, error.message);
+    return { success: false, error: error.message };
+  }
+}
+
+/* ============================================================
+   NEW: Calculate Exact Margin from Kotak for MTF / MIS
+   ============================================================ */
+export async function calculateOrderMargin(userId, sym, qty, price, product) {
+  try {
+    const session = getKotakSession(userId);
+    if (!session) throw new Error('Kotak session not found. Please login again.');
+
+    const payload = {
+      am: "NO", dq: "0", es: "nse_cm", mp: "0", pc: product, pf: "N",
+      pr: String(price), pt: "LMT", qt: String(qty), rt: "DAY",
+      tp: "0", ts: sym, tt: "B"
+    };
+
+    const res = await fetch(`${session.baseUrl}/quick/order/margin`, {
+      method: 'POST',
+      headers: {
+        'Auth': session.token, 'Sid': session.sid,
+        'neo-fin-key': 'neotradeapi', 'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: new URLSearchParams({ jData: JSON.stringify(payload) })
+    });
+    
+    const data = await res.json();
+    
+    if (data.stat === 'Ok' && data.data) {
+      return { 
+        success: true, 
+        requiredMargin: parseFloat(data.data.reqdMargin || 0),
+        availableBalance: parseFloat(data.data.availMargin || 0)
+      };
+    }
+    throw new Error(data.emsg || 'Margin calc failed from Kotak');
+  } catch (error) {
+    console.error(`❌ [Kotak] Margin Calc Failed for ${userId}:`, error.message);
     return { success: false, error: error.message };
   }
 }

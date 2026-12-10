@@ -4,6 +4,7 @@
 
 import express from 'express';
 import { placeOrder as placeKotakOrder } from './brokers/kotak/Kotak_Orders.js';
+import { getMargins } from './brokers/kotak/Kotak_Portfolio.js';
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
 
@@ -11,17 +12,19 @@ export function registerWatchlistRoutes(app, deps) {
   const { db, auth } = deps;
   const router = express.Router();
 
-  // ─── 1. FETCH WATCHLIST ───────────────────────────────────
+  // ─── 1. FETCH WATCHLIST (SHOW ALL, NOT JUST PENDING) ──────
   router.get('/list', auth, async (req, res) => {
     try {
       const username = req.user?.username || req.user?.name || 'admin';
+      // REMOVED status = 'PENDING' so they stay on screen
       const { rows } = await db.query(
-        `SELECT * FROM manual_watchlist WHERE user_id = $1 AND status = 'PENDING' ORDER BY created_at DESC`,
+        `SELECT * FROM manual_watchlist WHERE user_id = $1 ORDER BY created_at DESC`,
         [username]
       );
       
-      // Update in-memory cache for the WebSocket engine
-      activeWatchlist.set(username, rows);
+      // Update in-memory cache only for PENDING orders (for auto-execution)
+      const pendingOrders = rows.filter(r => r.status === 'PENDING');
+      activeWatchlist.set(username, pendingOrders);
       
       res.json({ success: true, data: rows });
     } catch (err) {
@@ -29,7 +32,38 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
-  // ─── 2. ADD TO WATCHLIST ──────────────────────────────────
+  // ─── 2. CHECK MARGIN & BALANCE (NEW) ──────────────────────
+  router.post('/margin', auth, async (req, res) => {
+    try {
+      const username = req.user?.username || req.user?.name || 'admin';
+      const { sym, qty, ltp, product } = req.body;
+      
+      const { rows } = await db.query('SELECT active_broker FROM users WHERE username = $1', [username]);
+      const broker = rows[0]?.active_broker || 'paper';
+      
+      let availableBalance = 0;
+      if (broker === 'kotak') {
+        const marginData = await getMargins(username);
+        if (marginData.success) availableBalance = marginData.availableCash;
+      }
+
+      // Approximate Leverage (Kotak MIS is usually ~5x, CNC is 1x)
+      const leverage = product === 'MIS' ? 5 : 1; 
+      const requiredMargin = (Number(ltp) * Number(qty)) / leverage;
+
+      res.json({ 
+        success: true, 
+        broker,
+        requiredMargin: requiredMargin.toFixed(2),
+        availableBalance: availableBalance.toFixed(2),
+        leverage: leverage
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ─── 3. ADD TO WATCHLIST ──────────────────────────────────
   router.post('/add', auth, async (req, res) => {
     try {
       const username = req.user?.username || req.user?.name || 'admin';
@@ -37,12 +71,6 @@ export function registerWatchlistRoutes(app, deps) {
 
       if (!sym || !token || !target_price || !qty) {
         return res.status(400).json({ success: false, error: 'Missing fields' });
-      }
-
-      // Check if user has an active broker connected
-      const { rows: userRows } = await db.query('SELECT active_broker FROM users WHERE username = $1', [username]);
-      if (!userRows.length || !userRows[0].active_broker) {
-         return res.status(400).json({ success: false, error: 'Please connect your broker in Settings first.' });
       }
 
       const { rows } = await db.query(
@@ -65,7 +93,7 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
-  // ─── 3. REMOVE FROM WATCHLIST ─────────────────────────────
+  // ─── 4. REMOVE FROM WATCHLIST ─────────────────────────────
   router.post('/remove', auth, async (req, res) => {
     try {
       const username = req.user?.username || req.user?.name || 'admin';
@@ -73,7 +101,6 @@ export function registerWatchlistRoutes(app, deps) {
       
       await db.query(`DELETE FROM manual_watchlist WHERE id = $1 AND user_id = $2`, [id, username]);
       
-      // Refresh memory cache
       const { rows: allRows } = await db.query(
         `SELECT * FROM manual_watchlist WHERE user_id = $1 AND status = 'PENDING'`,
         [username]
@@ -86,7 +113,7 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
-  // ─── 4. LIVE TICK PROCESSOR (Multi-Broker) ────────────────
+  // ─── 5. LIVE TICK PROCESSOR (AUTO-EXECUTION) ──────────────
   app.processWatchlistTick = async (token, price) => {
     const tk = String(token);
     
@@ -104,12 +131,10 @@ export function registerWatchlistRoutes(app, deps) {
           console.log(`🎯 [Watchlist] TRIGGERED: ${order.sym} ${order.side} @ ₹${price} (Target: ₹${target}) for ${userId}`);
 
           try {
-            // 1. Fetch the user's active broker
             const { rows: userRows } = await db.query('SELECT active_broker FROM users WHERE username = $1', [userId]);
             const broker = userRows[0]?.active_broker || 'paper';
 
             if (broker === 'kotak') {
-              // Fire Kotak Order
               console.log(`💸 [Watchlist] Firing REAL Kotak order for ${order.sym}...`);
               const result = await placeKotakOrder(userId, {
                 sym: order.sym,
@@ -132,7 +157,6 @@ export function registerWatchlistRoutes(app, deps) {
               }
             } 
             else {
-              // Placeholder for Paper Trade / Other Brokers
               console.log(`📝 [Watchlist] PAPER TRADE (No Broker): Bought ${order.qty} x ${order.sym} @ ₹${price}`);
               await db.query(
                 `UPDATE manual_watchlist SET status = 'EXECUTED', executed_at = NOW(), order_id = 'PAPER' WHERE id = $1`,

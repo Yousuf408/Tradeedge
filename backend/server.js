@@ -12,12 +12,13 @@ process.on('uncaughtException', (err) => {
   console.error('⚠️ Uncaught Exception:', err.message);
 });
 
+import dotenv from 'dotenv';
 import express from 'express';
 import cors from 'cors';
 import jwt from 'jsonwebtoken';
 import pg from 'pg';
 import crypto from 'crypto';
-import dotenv from 'dotenv';
+
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
@@ -71,7 +72,6 @@ import {
   getMarginStatus
 } from './brokers/margin.js';
 
-dotenv.config();
 
 /* ============================================================
    SECTION 2 — CONFIG

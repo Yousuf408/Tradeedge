@@ -2487,7 +2487,7 @@ registerBtstRoutes(app, db, () => {
   return rankMap;
 });
 
-registerWatchlistRoutes(app, db); // <-- ADD THIS related to watclist
+registerWatchlistRoutes(app, { db, auth });// <-- ADD THIS related to watclist
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, async () => {

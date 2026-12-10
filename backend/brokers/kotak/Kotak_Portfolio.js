@@ -94,7 +94,11 @@ export async function calculateOrderMargin(userId, sym, qty, price, product) {
       tp: "0", ts: sym, tt: "B"
     };
 
-    const res = await fetch(`${session.baseUrl}/quick/order/margin`, {
+    // FIX: Remove trailing slash from baseUrl to prevent 404
+    const cleanBaseUrl = session.baseUrl.replace(/\/$/, '');
+    const url = `${cleanBaseUrl}/quick/order/margin`;
+
+    const res = await fetch(url, {
       method: 'POST',
       headers: {
         'Auth': session.token, 'Sid': session.sid,
@@ -105,13 +109,16 @@ export async function calculateOrderMargin(userId, sym, qty, price, product) {
     
     const rawText = await res.text();
     
-    // Kotak sometimes returns dirty data like "null{...}" or HTML. 
-    // We extract only the JSON part.
+    // Check if Kotak returned a 404 HTML page
+    if (rawText.includes('404 page not found')) {
+      throw new Error('Kotak API 404: Endpoint not found');
+    }
+    
     const jsonStart = rawText.indexOf('{');
     const jsonEnd = rawText.lastIndexOf('}');
     
     if (jsonStart === -1 || jsonEnd === -1) {
-      throw new Error(`Invalid response from Kotak: ${rawText.substring(0, 50)}`);
+      throw new Error(`Invalid response: ${rawText.substring(0, 50)}`);
     }
     
     const cleanJson = rawText.substring(jsonStart, jsonEnd + 1);

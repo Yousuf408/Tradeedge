@@ -1,5 +1,5 @@
 /* ============================================================
-   watchlist.js — Manual Watchlist Frontend Logic (Auto-Search)
+   watchlist.js — Manual Watchlist Frontend Logic
    ============================================================ */
 
 const API = '';
@@ -11,7 +11,6 @@ const getToken = () => {
     }
   } catch (e) {}
   
-  // Wildcard search for the token in localStorage
   const keys = ['ta_token', 'token', 'jwt', 'auth_token', 'access_token', 'ta_auth', 'ta_auth_token'];
   for (let k of keys) {
     const val = localStorage.getItem(k);
@@ -22,7 +21,8 @@ const getToken = () => {
 
 const $ = id => document.getElementById(id);
 
-let allStocks = []; // To hold the JSON data
+let allStocks = []; 
+let livePrices = {}; // Stores latest LTPs from WebSocket
 
 // ─── 1. LOAD STOCK LIST (For Autocomplete) ────────────────
 async function loadStockList() {
@@ -33,7 +33,6 @@ async function loadStockList() {
     if (res.ok) {
       allStocks = await res.json();
       
-      // Populate the datalist
       const datalist = $('stockList');
       datalist.innerHTML = allStocks.map(s => 
         `<option value="${s.sym}">${s.sym}</option>`
@@ -56,21 +55,25 @@ async function loadWatchlist() {
 
     const tbody = $('wTbody');
     if (json.data.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; padding: 40px; color: var(--text-muted);">No pending orders in watchlist.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding: 40px; color: var(--text-muted);">No orders in watchlist.</td></tr>`;
       return;
     }
 
     tbody.innerHTML = json.data.map(r => {
       const badgeClass = r.status === 'PENDING' ? 'b-pending' : 'b-executed';
+      // Get live price if available, otherwise show —
+      const currentLtp = livePrices[r.token] || '—';
+      
       return `<tr>
         <td><span class="sym">${r.sym}</span></td>
+        <td id="ltp-${r.token}" style="font-weight:700">${currentLtp}</td>
         <td class="${r.side === 'BUY' ? 'pos' : 'neg'}" style="font-weight:700">${r.side}</td>
         <td>₹${r.target_price}</td>
         <td>${r.qty}</td>
         <td>${r.product}</td>
         <td><span class="badge ${badgeClass}">${r.status}</span></td>
         <td>
-          <button class="btn btn-danger btn-sm" onclick="deleteOrder(${r.id})">❌ Cancel</button>
+          ${r.status === 'PENDING' ? `<button class="btn btn-danger btn-sm" onclick="deleteOrder(${r.id})">❌ Cancel</button>` : '—'}
         </td>
       </tr>`;
     }).join('');
@@ -79,7 +82,60 @@ async function loadWatchlist() {
   }
 }
 
-// ─── 3. ADD NEW ORDER ─────────────────────────────────────
+// ─── 3. CALCULATE MARGIN ──────────────────────────────────
+async function checkMargin() {
+  const symInput = $('wSym').value.trim();
+  const qty = $('wQty').value;
+  const product = $('wProduct').value;
+  
+  if (!symInput || !qty) { $('marginInfo').style.display = 'none'; return; }
+  
+  const stock = allStocks.find(s => s.sym === symInput);
+  if (!stock) { $('marginInfo').style.display = 'none'; return; }
+
+  // Use live LTP if we have it, otherwise fallback to 0 (backend will handle 0)
+  const currentLtp = livePrices[stock.token] || 0;
+
+  try {
+    const res = await fetch(`${API}/api/watchlist/margin`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + getToken()
+      },
+      body: JSON.stringify({ 
+        sym: symInput, 
+        qty: qty, 
+        ltp: currentLtp, 
+        product: product 
+      })
+    });
+    
+    const json = await res.json();
+    if (json.success) {
+      $('marginInfo').style.display = 'flex';
+      $('mLev').innerText = json.leverage + 'x';
+      $('mReq').innerText = '₹' + json.requiredMargin;
+      $('mAvail').innerText = '₹' + json.availableBalance;
+      
+      // Turn red if not enough balance
+      if (Number(json.availableBalance) < Number(json.requiredMargin)) {
+        $('mAvail').style.color = 'var(--danger)';
+      } else {
+        $('mAvail').style.color = 'var(--success)';
+      }
+    }
+  } catch (err) {
+    console.error('Margin check failed:', err);
+  }
+}
+
+// Attach listeners to recalculate margin when you change inputs
+$('wSym').addEventListener('change', checkMargin);
+$('wQty').addEventListener('input', checkMargin);
+$('wProduct').addEventListener('change', checkMargin);
+
+// ─── 4. ADD NEW ORDER ─────────────────────────────────────
 async function addOrder() {
   const symInput = $('wSym').value.trim();
   const target_price = $('wPrice').value;
@@ -92,16 +148,12 @@ async function addOrder() {
     return;
   }
 
-  // Find the stock in our JSON list to get the correct Token & Trading Symbol
   const stock = allStocks.find(s => s.sym === symInput);
-  
   if (!stock) {
     alert('Invalid Symbol. Please select a stock from the dropdown list.');
     return;
   }
 
-  // For Kotak, we need the symbol with -EQ (e.g., TCS-EQ)
-  // If it already has -EQ, use it, otherwise add it.
   const kotakSym = stock.sym.includes('-') ? stock.sym : `${stock.sym}-EQ`;
   const angelToken = String(stock.token);
 
@@ -112,14 +164,7 @@ async function addOrder() {
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + getToken()
       },
-      body: JSON.stringify({ 
-        sym: kotakSym, 
-        token: angelToken, 
-        target_price, 
-        qty, 
-        side, 
-        product 
-      })
+      body: JSON.stringify({ sym: kotakSym, token: angelToken, target_price, qty, side, product })
     });
     const json = await res.json();
     
@@ -127,6 +172,7 @@ async function addOrder() {
       $('wSym').value = '';
       $('wPrice').value = '';
       $('wQty').value = '1';
+      $('marginInfo').style.display = 'none'; // Hide margin box
       loadWatchlist();
     } else {
       alert('Error: ' + json.error);
@@ -136,7 +182,7 @@ async function addOrder() {
   }
 }
 
-// ─── 4. DELETE ORDER ──────────────────────────────────────
+// ─── 5. DELETE ORDER ──────────────────────────────────────
 async function deleteOrder(id) {
   if (!confirm('Remove this order from watchlist?')) return;
   
@@ -158,9 +204,37 @@ async function deleteOrder(id) {
   }
 }
 
-// ─── 5. INIT ──────────────────────────────────────────────
+// ─── 6. LIVE PRICE STREAM (SSE) ───────────────────────────
+function connectSSE() {
+  const token = getToken();
+  if (!token) return;
+
+  const es = new EventSource(`${API}/api/screener/stream?token=${token}`);
+  
+  es.onmessage = (event) => {
+    try {
+      const data = JSON.parse(event.data);
+      
+      if (data.type === 'ltp' && data.ticks) {
+        // Update our local map of prices
+        Object.assign(livePrices, data.ticks);
+        
+        // Instantly update the LTP column for any matching rows
+        for (const [tk, price] of Object.entries(data.ticks)) {
+          const el = $(`ltp-${tk}`);
+          if (el) el.innerText = price;
+        }
+      }
+    } catch (e) {
+      // Ignore parsing errors
+    }
+  };
+}
+
+// ─── 7. INIT ──────────────────────────────────────────────
 $('addBtn').addEventListener('click', addOrder);
 window.addEventListener('load', () => {
-  loadStockList();  // Load autocomplete data
-  loadWatchlist();  // Load pending orders
+  loadStockList();
+  loadWatchlist();
+  connectSSE();
 });

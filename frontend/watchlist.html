@@ -169,16 +169,6 @@
     .b-open { background: rgba(108, 92, 231, 0.15); color: var(--brand); }
     .b-rejected { background: rgba(225, 112, 85, 0.15); color: var(--danger); }
 
-    /* Budget strip */
-    .budget-strip {
-      display: flex; align-items: center; gap: 24px; flex-wrap: wrap;
-      padding: 12px 20px; font-weight: 500; color: var(--text-muted);
-    }
-    .budget-strip b { color: var(--text-main); font-weight: 700; }
-    .budget-strip.over { background: rgba(225,112,85,0.08); }
-    .budget-strip.over #bPending { color: var(--danger); }
-    #bWarn { color: var(--danger); font-weight: 700; display: none; }
-
     /* Edit modal */
     .modal-overlay {
       display: none; position: fixed; inset: 0; z-index: 50;
@@ -201,18 +191,6 @@
   </style>
 </head>
 <body>
-
-  <!-- Budget strip: pending user margin vs available cash -->
-  <div class="panel">
-    <div class="budget-strip" id="budgetStrip">
-      <div>💼 Pending Orders: <b id="bCount">0</b></div>
-      <div>Your Budget Needed: <b id="bPending">₹0</b></div>
-      <div>Broker Funding: <b id="bBroker">₹0</b></div>
-      <div>Total Value: <b id="bTotal">₹0</b></div>
-      <div>Available Cash: <b id="bCash">₹0</b></div>
-      <div id="bWarn">⚠️ Over budget — pending margin exceeds cash!</div>
-    </div>
-  </div>
 
   <div class="panel">
     <div class="panel-head">🎯 Manual Watchlist & Auto-Order</div>

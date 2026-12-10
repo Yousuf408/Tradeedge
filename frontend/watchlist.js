@@ -10,6 +10,8 @@ const getToken = () => {
       if (pToken && pToken !== 'undefined') return pToken;
     }
   } catch (e) {}
+  
+  // Wildcard search for the token in localStorage
   const keys = ['ta_token', 'token', 'jwt', 'auth_token', 'access_token', 'ta_auth', 'ta_auth_token'];
   for (let k of keys) {
     const val = localStorage.getItem(k);

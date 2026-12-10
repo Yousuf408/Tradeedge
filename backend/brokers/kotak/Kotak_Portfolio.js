@@ -28,14 +28,9 @@ async function kotakGet(userId, endpoint) {
   return data;
 }
 
-/**
- * Get Account Margins (Limits)
- * Useful to check if the user has enough balance before placing an order.
- */
 export async function getMargins(userId) {
   try {
     const data = await kotakGet(userId, '/quick/user/limits');
-    // Kotak returns an array or object depending on the API version
     const limits = Array.isArray(data.data) ? data.data[0] : data.data;
     
     return {
@@ -50,41 +45,27 @@ export async function getMargins(userId) {
   }
 }
 
-/**
- * Get Intraday Positions
- * Used to track open trades for MIS (Intraday) or MTF.
- */
 export async function getPositions(userId) {
   try {
     const data = await kotakGet(userId, '/quick/user/positions');
-    
-    // Map Kotak's format to a cleaner format for our app
     const positions = (data.data || []).map(p => ({
       sym: p.trdSym,
       qty: parseInt(p.netQty),
       avgPrice: parseFloat(p.avgPrc),
       ltp: parseFloat(p.ltp),
       pnl: parseFloat(p.upl || 0),
-      product: p.prod, // CNC, MIS, MTF
+      product: p.prod,
       raw: p
     }));
-
     return { success: true, positions };
   } catch (error) {
-    console.error(`❌ [Kotak] Fetch Positions Failed for ${userId}:`, error.message);
     return { success: false, error: error.message };
   }
 }
 
-/**
- * Get Delivery Holdings (Portfolio)
- * Used for CNC (Delivery) trades.
- */
 export async function getHoldings(userId) {
   try {
     const data = await kotakGet(userId, '/quick/user/holdings');
-    
-    // Map Kotak's format to a cleaner format for our app
     const holdings = (data.data || []).map(h => ({
       sym: h.trdSym,
       qty: parseInt(h.qty),
@@ -93,16 +74,14 @@ export async function getHoldings(userId) {
       pnl: parseFloat(h.upl || 0),
       raw: h
     }));
-
     return { success: true, holdings };
   } catch (error) {
-    console.error(`❌ [Kotak] Fetch Holdings Failed for ${userId}:`, error.message);
     return { success: false, error: error.message };
   }
 }
 
 /* ============================================================
-   NEW: Calculate Exact Margin from Kotak for MTF / MIS
+   Calculate Exact Margin from Kotak (Fixed JSON parsing)
    ============================================================ */
 export async function calculateOrderMargin(userId, sym, qty, price, product) {
   try {
@@ -124,7 +103,19 @@ export async function calculateOrderMargin(userId, sym, qty, price, product) {
       body: new URLSearchParams({ jData: JSON.stringify(payload) })
     });
     
-    const data = await res.json();
+    const rawText = await res.text();
+    
+    // Kotak sometimes returns dirty data like "null{...}" or HTML. 
+    // We extract only the JSON part.
+    const jsonStart = rawText.indexOf('{');
+    const jsonEnd = rawText.lastIndexOf('}');
+    
+    if (jsonStart === -1 || jsonEnd === -1) {
+      throw new Error(`Invalid response from Kotak: ${rawText.substring(0, 50)}`);
+    }
+    
+    const cleanJson = rawText.substring(jsonStart, jsonEnd + 1);
+    const data = JSON.parse(cleanJson);
     
     if (data.stat === 'Ok' && data.data) {
       return { 

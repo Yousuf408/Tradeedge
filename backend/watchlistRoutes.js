@@ -58,6 +58,7 @@ export function registerWatchlistRoutes(app, deps) {
   });
 
   // ─── 2. CHECK EXACT MARGIN (With Auto-Login) ─────────────
+  // ─── 2. CHECK EXACT MARGIN (With Smart Fallback) ─────────────
   router.post('/margin', auth, async (req, res) => {
     try {
       const username = req.user?.username || req.user?.name || 'admin';
@@ -67,10 +68,9 @@ export function registerWatchlistRoutes(app, deps) {
       const broker = rows[0]?.active_broker || 'paper';
       
       if (broker === 'kotak') {
-        // Try to auto-login if session is dead
         await ensureKotakSession(username, db);
-        
         const marginRes = await calculateOrderMargin(username, sym, qty, ltp, product);
+        
         if (marginRes.success) {
           const totalValue = Number(ltp) * Number(qty);
           const lev = (totalValue / (marginRes.requiredMargin || 1)).toFixed(1);
@@ -84,13 +84,16 @@ export function registerWatchlistRoutes(app, deps) {
         }
       }
 
-      // Fallback for Paper trading
-      const leverage = product === 'MIS' ? 5 : 1; 
+      // SMART FALLBACK (If API fails or Paper Trading)
+      let lev = 1;
+      if (product === 'MIS') lev = 5;
+      if (product === 'MTF') lev = 3.3; // Approx standard MTF leverage
+      
       res.json({ 
         success: true, 
-        requiredMargin: ((Number(ltp) * Number(qty)) / leverage).toFixed(2),
+        requiredMargin: ((Number(ltp) * Number(qty)) / lev).toFixed(2),
         availableBalance: "0.00",
-        leverage: leverage + 'x'
+        leverage: lev + 'x'
       });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });

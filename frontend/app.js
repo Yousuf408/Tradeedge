@@ -155,3 +155,86 @@ async function testBrokerConnection() {
    SECTION 5 — INIT
    ============================================================ */
 toggleBrokerFields();
+
+/* ============================================================
+   SECTION 6 — GLOBAL BROKER STATUS (Ticker Bar)
+   ============================================================ */
+async function updateBrokerStatus() {
+  const btn = document.getElementById('globalBrokerBtn');
+  const dot = document.getElementById('globalBrokerDot');
+  const text = document.getElementById('globalBrokerText');
+  if (!btn) return;
+
+  try {
+    const res = await fetch(API + '/api/broker/status', {
+      headers: { Authorization: 'Bearer ' + getToken() }
+    });
+    const data = await res.json();
+    
+    if (data.active_broker) {
+      dot.textContent = '🟢';
+      text.textContent = data.active_broker.toUpperCase();
+      btn.style.color = 'var(--success)';
+      btn.style.borderColor = 'var(--success)';
+      btn.style.background = 'rgba(0, 184, 148, 0.1)';
+    } else {
+      dot.textContent = '🔴';
+      text.textContent = 'Connect Broker';
+      btn.style.color = 'var(--danger)';
+      btn.style.borderColor = 'var(--danger)';
+      btn.style.background = 'rgba(225, 112, 85, 0.1)';
+    }
+  } catch (e) {
+    console.error('Failed to get broker status');
+  }
+}
+
+async function quickConnectBroker() {
+  const btn = document.getElementById('globalBrokerBtn');
+  const dot = document.getElementById('globalBrokerDot');
+  const text = document.getElementById('globalBrokerText');
+  
+  if (text.textContent !== 'Connect Broker') {
+    if (typeof showToast === 'function') showToast('ℹ️ Status', 'Broker is already connected.');
+    return;
+  }
+
+  // We need to know which broker to connect. Defaulting to Kotak for this button.
+  const brokerToConnect = 'kotak'; 
+
+  btn.disabled = true;
+  text.textContent = 'Connecting...';
+  dot.textContent = '⏳';
+
+  try {
+    const res = await fetch(API + '/api/broker/test-connection', {
+      method: 'POST',
+      headers: { 
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + getToken() 
+      },
+      body: JSON.stringify({ broker: brokerToConnect }) 
+    });
+    const data = await res.json();
+
+    if (data.success) {
+      if (typeof showToast === 'function') showToast('✅ Connected', 'Broker reconnected successfully!');
+      updateBrokerStatus(); // Refresh the badge
+    } else {
+      if (typeof showToast === 'function') showToast('❌ Failed', data.error || 'Could not connect.');
+      dot.textContent = '🔴';
+      text.textContent = 'Connect Broker';
+    }
+  } catch (e) {
+    if (typeof showToast === 'function') showToast('❌ Error', 'Network error while connecting.');
+    dot.textContent = '🔴';
+    text.textContent = 'Connect Broker';
+  }
+
+  btn.disabled = false;
+}
+
+// Run status check on load
+window.addEventListener('load', () => {
+    setTimeout(updateBrokerStatus, 1000);
+});

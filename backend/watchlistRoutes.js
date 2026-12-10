@@ -1,17 +1,21 @@
 /* ============================================================
    watchlistRoutes.js — Manual Watchlist & Execution Engine
    ------------------------------------------------------------
-   FIX (2026-12-10): /margin now returns REAL Kotak RMS margin.
-   Response carries `source`:
-     'kotak'       -> real-time broker margin (MIS / MTF / CNC)
-     'estimated'   -> paper / non-Kotak broker, fixed leverage
-     'kotak_error' -> Kotak failed; success=false + estimate{}
+   v3 (2026-12-10):
+   - Real-time Kotak margin (/quick/user/check-margin)
+   - Budget bifurcation: user_margin / broker_margin / total_value
+   - /modify  : edit PENDING orders (margin re-check) + broker modify
+   - /sync-status   : live FILLED/REJECTED/OPEN from Kotak order book
+   - /budget-summary: pending user margin vs available cash
+   - Pre-fire margin check + auto-fit qty at trigger
+   - Duplicate pending-order guard
+   - ⏱️ timing logs
    ============================================================ */
 
 import express from 'express';
-import { placeOrder as placeKotakOrder } from './brokers/kotak/Kotak_Orders.js';
-import { calculateOrderMargin } from './brokers/kotak/Kotak_Portfolio.js';
-import { loginKotak, getKotakSession } from './brokers/kotak/Kotak_Auth.js'; // <-- Added import
+import { placeOrder as placeKotakOrder, modifyOrder as modifyKotakOrder, getOrderBook as getKotakOrderBook } from './brokers/kotak/Kotak_Orders.js';
+import { calculateOrderMargin, getMargins } from './brokers/kotak/Kotak_Portfolio.js';
+import { loginKotak, getKotakSession } from './brokers/kotak/Kotak_Auth.js';
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
 
@@ -45,10 +49,72 @@ export function registerWatchlistRoutes(app, deps) {
   const { db, auth } = deps;
   const router = express.Router();
 
+  // ─── 0. DB MIGRATION (safe, runs once at boot) ───────────
+  (async () => {
+    try {
+      await db.query(`
+        ALTER TABLE manual_watchlist
+          ADD COLUMN IF NOT EXISTS user_margin   NUMERIC DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS broker_margin NUMERIC DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS total_value   NUMERIC DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS modified_at   TIMESTAMPTZ,
+          ADD COLUMN IF NOT EXISTS fill_price    NUMERIC,
+          ADD COLUMN IF NOT EXISTS broker_status TEXT,
+          ADD COLUMN IF NOT EXISTS rej_reason    TEXT
+      `);
+      console.log('🧱 [Watchlist] Budget columns ready (user_margin, broker_margin, total_value, ...)');
+    } catch (e) {
+      console.error('🧱 [Watchlist] Migration failed:', e.message);
+    }
+  })();
+
+  // ─── HELPERS ─────────────────────────────────────────────
+  const getUser = (req) => req.user?.username || req.user?.name || 'admin';
+
+  async function getBroker(username) {
+    const { rows } = await db.query('SELECT active_broker FROM users WHERE username = $1', [username]);
+    return rows[0]?.active_broker || 'paper';
+  }
+
+  async function refreshPending(username) {
+    const { rows } = await db.query(
+      `SELECT * FROM manual_watchlist WHERE user_id = $1 AND status = 'PENDING'`,
+      [username]
+    );
+    activeWatchlist.set(username, rows);
+    return rows;
+  }
+
+  // Budget bifurcation: User = own funds (real RMS), Broker = extra funding
+  async function computeBudgets(username, broker, sym, qty, price, product, side) {
+    const totalValue = Number(price) * Number(qty);
+    let userMargin = 0;
+    let marginSource = 'estimated';
+
+    if (broker === 'kotak') {
+      await ensureKotakSession(username, db);
+      const m = await calculateOrderMargin(username, sym, qty, price, product, side || 'B');
+      if (m.success) {
+        userMargin = m.requiredMargin;
+        marginSource = 'kotak';
+      } else {
+        console.error(`❌ [Watchlist] Budget calc fell back to estimate for ${sym}: ${m.error}`);
+      }
+    }
+    if (marginSource !== 'kotak') {
+      let lev = 1;
+      if (product === 'MIS') lev = 5;
+      if (product === 'MTF') lev = 3.3;
+      userMargin = totalValue / lev;
+    }
+    const brokerMargin = Math.max(0, totalValue - userMargin);
+    return { userMargin, brokerMargin, totalValue, marginSource };
+  }
+
   // ─── 1. FETCH WATCHLIST ──────────────────────────────────
   router.get('/list', auth, async (req, res) => {
     try {
-      const username = req.user?.username || req.user?.name || 'admin';
+      const username = getUser(req);
       const { rows } = await db.query(
         `SELECT * FROM manual_watchlist WHERE user_id = $1 ORDER BY created_at DESC`,
         [username]
@@ -66,98 +132,196 @@ export function registerWatchlistRoutes(app, deps) {
   // ─── 2. CHECK EXACT MARGIN (Real-time Kotak RMS) ─────────
   router.post('/margin', auth, async (req, res) => {
     try {
-      const username = req.user?.username || req.user?.name || 'admin';
+      const username = getUser(req);
       const { sym, qty, ltp, product, side, token } = req.body;
-      
-      const { rows } = await db.query('SELECT active_broker FROM users WHERE username = $1', [username]);
-      const broker = rows[0]?.active_broker || 'paper';
-      
-      if (broker === 'kotak') {
-        await ensureKotakSession(username, db);
+      const broker = await getBroker(username);
+      const totalValue = Number(ltp) * Number(qty);
 
-        // `token` is optional. If the frontend doesn't send it,
-        // Kotak_Portfolio resolves it from Kotak's OWN scrip master
-        // (symbol -> pSymbol). Do NOT reuse watchlist/feed tokens here —
-        // they may belong to another broker (e.g. AngelOne tokens differ).
+      if (broker === 'kotak') {
+        const t0 = Date.now();
+        await ensureKotakSession(username, db);
+        const t1 = Date.now();
+
+        // `token` optional — Kotak_Portfolio resolves from Kotak's own
+        // scrip master when missing (feed tokens may be AngelOne's).
         const marginRes = await calculateOrderMargin(
           username, sym, qty, ltp, product, side || 'B', token || null
         );
-        
+        console.log(`⏱️ [Margin] ${sym} ${product}: total=${Date.now() - t0}ms (session=${t1 - t0}ms, token+api=${Date.now() - t1}ms)`);
+
         if (marginRes.success) {
-          const totalValue = Number(ltp) * Number(qty);
           const lev = (totalValue / (marginRes.requiredMargin || 1)).toFixed(1);
-          
+          const brokerMargin = Math.max(0, totalValue - marginRes.requiredMargin);
+
           return res.json({
             success: true,
             source: 'kotak',                 // ✅ REAL-TIME broker margin
             requiredMargin: marginRes.requiredMargin.toFixed(2),
             availableBalance: marginRes.availableBalance.toFixed(2),
             leverage: lev + 'x',
-            rmsValidated: marginRes.rmsValidated,          // false = funds short
+            userMargin: marginRes.requiredMargin.toFixed(2),
+            brokerMargin: brokerMargin.toFixed(2),
+            totalValue: totalValue.toFixed(2),
+            rmsValidated: marginRes.rmsValidated,
             insufficientFunds: marginRes.insufficientFunds.toFixed(2),
             token: marginRes.token
           });
         }
 
-        // Kotak failed → do NOT silently pass fixed margin off as real.
+        // Kotak failed → never pass fixed margin off as real
         console.error(`❌ [Watchlist] Real margin failed for ${sym}: ${marginRes.error}`);
         let lev = 1;
         if (product === 'MIS') lev = 5;
         if (product === 'MTF') lev = 3.3;
+        const estUser = totalValue / lev;
 
         return res.json({
           success: false,
           source: 'kotak_error',
           error: marginRes.error,
-          estimate: {                        // clearly-labelled approximation
-            requiredMargin: ((Number(ltp) * Number(qty)) / lev).toFixed(2),
+          estimate: {
+            requiredMargin: estUser.toFixed(2),
             availableBalance: '0.00',
-            leverage: lev + 'x'
+            leverage: lev + 'x',
+            userMargin: estUser.toFixed(2),
+            brokerMargin: Math.max(0, totalValue - estUser).toFixed(2),
+            totalValue: totalValue.toFixed(2)
           }
         });
       }
 
-      // Paper trading / non-Kotak broker → approximate, clearly flagged
+      // Paper / non-Kotak broker → approximate, clearly flagged
       let lev = 1;
       if (product === 'MIS') lev = 5;
-      if (product === 'MTF') lev = 3.3; // Approx standard MTF leverage
-      
+      if (product === 'MTF') lev = 3.3;
+      const userMargin = totalValue / lev;
+
       res.json({
         success: true,
         source: 'estimated',                 // ⚠️ NOT real-time
-        requiredMargin: ((Number(ltp) * Number(qty)) / lev).toFixed(2),
+        requiredMargin: userMargin.toFixed(2),
         availableBalance: "0.00",
-        leverage: lev + 'x'
+        leverage: lev + 'x',
+        userMargin: userMargin.toFixed(2),
+        brokerMargin: Math.max(0, totalValue - userMargin).toFixed(2),
+        totalValue: totalValue.toFixed(2)
       });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
 
-  // ─── 3. ADD TO WATCHLIST ──────────────────────────────────
+  // ─── 3. ADD TO WATCHLIST (with budget snapshot + dup guard) ──
   router.post('/add', auth, async (req, res) => {
     try {
-      const username = req.user?.username || req.user?.name || 'admin';
+      const username = getUser(req);
       const { sym, token, target_price, qty, side, product } = req.body;
 
       if (!sym || !token || !target_price || !qty) {
         return res.status(400).json({ success: false, error: 'Missing fields' });
       }
 
+      const finalSide = side || 'BUY';
+      const finalProduct = product || 'MTF';
+
+      // Duplicate guard: same sym + side + trigger already pending
+      const { rows: dup } = await db.query(
+        `SELECT id FROM manual_watchlist
+         WHERE user_id = $1 AND UPPER(sym) = UPPER($2) AND side = $3
+           AND target_price = $4 AND status = 'PENDING'`,
+        [username, sym, finalSide, target_price]
+      );
+      if (dup.length > 0) {
+        return res.status(409).json({ success: false, error: 'Duplicate pending order already exists for this symbol / side / trigger price.' });
+      }
+
+      const broker = await getBroker(username);
+      const b = await computeBudgets(username, broker, sym, qty, target_price, finalProduct, finalSide);
+
       const { rows } = await db.query(
-        `INSERT INTO manual_watchlist (user_id, sym, token, target_price, qty, side, product)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `INSERT INTO manual_watchlist
+           (user_id, sym, token, target_price, qty, side, product, user_margin, broker_margin, total_value)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING *`,
-        [username, sym, token, target_price, qty, side || 'BUY', product || 'MTF']
+        [username, sym, token, target_price, qty, finalSide, finalProduct,
+         b.userMargin.toFixed(2), b.brokerMargin.toFixed(2), b.totalValue.toFixed(2)]
       );
 
-      const { rows: allRows } = await db.query(
-        `SELECT * FROM manual_watchlist WHERE user_id = $1 AND status = 'PENDING'`,
-        [username]
-      );
-      activeWatchlist.set(username, allRows);
+      await refreshPending(username);
+      console.log(`💰 [Watchlist] Added ${sym}: User ₹${b.userMargin.toFixed(0)} | Broker ₹${b.brokerMargin.toFixed(0)} | Total ₹${b.totalValue.toFixed(0)} (${b.marginSource})`);
 
       res.json({ success: true, data: rows[0] });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ─── 3b. MODIFY ORDER (pending edit + broker-side modify) ──
+  router.post('/modify', auth, async (req, res) => {
+    try {
+      const username = getUser(req);
+      const { id, target_price, qty, side, product } = req.body;
+      if (!id) return res.status(400).json({ success: false, error: 'Missing order id' });
+
+      const { rows } = await db.query(
+        `SELECT * FROM manual_watchlist WHERE id = $1 AND user_id = $2`,
+        [id, username]
+      );
+      const row = rows[0];
+      if (!row) return res.status(404).json({ success: false, error: 'Order not found' });
+
+      const newPrice = target_price ?? row.target_price;
+      const newQty = qty ?? row.qty;
+      const newSide = side ?? row.side;
+      const newProduct = product ?? row.product;
+      const broker = await getBroker(username);
+
+      // Re-check margin against the NEW price/qty BEFORE saving
+      const b = await computeBudgets(username, broker, row.sym, newQty, newPrice, newProduct, newSide);
+
+      if (row.status === 'PENDING') {
+        const { rows: upd } = await db.query(
+          `UPDATE manual_watchlist
+           SET target_price = $1, qty = $2, side = $3, product = $4,
+               user_margin = $5, broker_margin = $6, total_value = $7, modified_at = NOW()
+           WHERE id = $8 AND user_id = $9 RETURNING *`,
+          [newPrice, newQty, newSide, newProduct,
+           b.userMargin.toFixed(2), b.brokerMargin.toFixed(2), b.totalValue.toFixed(2), id, username]
+        );
+        await refreshPending(username);
+        console.log(`✏️ [Watchlist] Modified #${id}: User ₹${b.userMargin.toFixed(0)} | Broker ₹${b.brokerMargin.toFixed(0)} | Total ₹${b.totalValue.toFixed(0)}`);
+        return res.json({ success: true, data: upd[0], marginSource: b.marginSource });
+      }
+
+      // Executed REAL Kotak order → broker-side modify (only OPEN orders succeed;
+      // filled MKT orders will be rejected by the exchange — error is surfaced)
+      if (row.order_id && row.order_id !== 'PAPER' && broker === 'kotak') {
+        await ensureKotakSession(username, db);
+        const result = await modifyKotakOrder(username, {
+          orderId: row.order_id,
+          sym: row.sym,
+          qty: newQty,
+          price: 0,
+          type: 'MKT',
+          triggerPrice: 0,
+          side: newSide,
+          product: newProduct
+        });
+        if (!result.success) {
+          return res.json({ success: false, error: `Broker modify failed: ${result.error}` });
+        }
+        const { rows: upd } = await db.query(
+          `UPDATE manual_watchlist
+           SET target_price = $1, qty = $2, side = $3, product = $4,
+               user_margin = $5, broker_margin = $6, total_value = $7, modified_at = NOW()
+           WHERE id = $8 AND user_id = $9 RETURNING *`,
+          [newPrice, newQty, newSide, newProduct,
+           b.userMargin.toFixed(2), b.brokerMargin.toFixed(2), b.totalValue.toFixed(2), id, username]
+        );
+        return res.json({ success: true, data: upd[0], marginSource: b.marginSource });
+      }
+
+      res.json({ success: false, error: 'Only PENDING or live Kotak orders can be modified (paper executed orders are final).' });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -166,18 +330,93 @@ export function registerWatchlistRoutes(app, deps) {
   // ─── 4. REMOVE FROM WATCHLIST ─────────────────────────────
   router.post('/remove', auth, async (req, res) => {
     try {
-      const username = req.user?.username || req.user?.name || 'admin';
+      const username = getUser(req);
       const { id } = req.body;
       
       await db.query(`DELETE FROM manual_watchlist WHERE id = $1 AND user_id = $2`, [id, username]);
-      
-      const { rows: allRows } = await db.query(
-        `SELECT * FROM manual_watchlist WHERE user_id = $1 AND status = 'PENDING'`,
-        [username]
-      );
-      activeWatchlist.set(username, allRows);
+      await refreshPending(username);
 
       res.json({ success: true });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ─── 4b. BUDGET SUMMARY (pending user margin vs cash) ─────
+  router.get('/budget-summary', auth, async (req, res) => {
+    try {
+      const username = getUser(req);
+      const { rows } = await db.query(
+        `SELECT COALESCE(SUM(user_margin), 0)   AS pending_user,
+                COALESCE(SUM(broker_margin), 0) AS pending_broker,
+                COALESCE(SUM(total_value), 0)   AS pending_total,
+                COUNT(*)::int                   AS pending_count
+         FROM manual_watchlist WHERE user_id = $1 AND status = 'PENDING'`,
+        [username]
+      );
+      const broker = await getBroker(username);
+      let availableCash = 0, source = 'none';
+      if (broker === 'kotak') {
+        await ensureKotakSession(username, db);
+        const m = await getMargins(username);
+        if (m.success) { availableCash = m.availableCash; source = 'kotak'; }
+      }
+      const pendingUser = Number(rows[0].pending_user);
+      res.json({
+        success: true,
+        pendingUserMargin: pendingUser,
+        pendingBrokerMargin: Number(rows[0].pending_broker),
+        pendingTotalValue: Number(rows[0].pending_total),
+        pendingCount: rows[0].pending_count,
+        availableCash,
+        source,
+        overBudget: availableCash > 0 && pendingUser > availableCash
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ─── 4c. LIVE STATUS SYNC (Kotak order book) ──────────────
+  router.get('/sync-status', auth, async (req, res) => {
+    try {
+      const username = getUser(req);
+      const broker = await getBroker(username);
+      if (broker !== 'kotak') return res.json({ success: true, updated: 0, source: 'none' });
+
+      await ensureKotakSession(username, db);
+      const book = await getKotakOrderBook(username);
+      if (!book.success) return res.json({ success: false, error: book.error });
+
+      const byId = new Map(book.orders.map(o => [o.orderId, o]));
+      const { rows } = await db.query(
+        `SELECT * FROM manual_watchlist
+         WHERE user_id = $1 AND order_id IS NOT NULL AND order_id <> 'PAPER'
+           AND status NOT IN ('FILLED', 'REJECTED', 'CANCELLED')`,
+        [username]
+      );
+
+      let updated = 0;
+      for (const row of rows) {
+        const o = byId.get(String(row.order_id));
+        if (!o) continue;
+        const s = o.status;
+        let newStatus = 'EXECUTED';
+        if (s.includes('reject')) newStatus = 'REJECTED';
+        else if (s.includes('cancel')) newStatus = 'CANCELLED';
+        else if (s.includes('complete') || s.includes('traded') || s.includes('filled')) newStatus = 'FILLED';
+        else newStatus = 'OPEN';
+
+        await db.query(
+          `UPDATE manual_watchlist
+           SET status = $1, broker_status = $2, fill_price = $3, rej_reason = $4
+           WHERE id = $5`,
+          [newStatus, s, o.avgPrice > 0 ? o.avgPrice : null, o.rejReason, row.id]
+        );
+        updated++;
+      }
+      if (updated) console.log(`🔄 [Watchlist] Status sync: ${updated} order(s) updated from Kotak`);
+      res.json({ success: true, updated });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }
@@ -195,57 +434,87 @@ export function registerWatchlistRoutes(app, deps) {
         const target = Number(order.target_price);
         const isBuy = order.side === 'BUY';
         const triggered = isBuy ? (price <= target) : (price >= target);
+        if (!triggered) continue;
 
-        if (triggered) {
-          order.status = 'EXECUTED';
-          console.log(`🎯 [Watchlist] TRIGGERED: ${order.sym} ${order.side} @ ₹${price} (Target: ₹${target}) for ${userId}`);
+        console.log(`🎯 [Watchlist] TRIGGERED: ${order.sym} ${order.side} @ ₹${price} (Target: ₹${target}) for ${userId}`);
 
-          try {
-            const { rows: userRows } = await db.query('SELECT active_broker FROM users WHERE username = $1', [userId]);
-            const broker = userRows[0]?.active_broker || 'paper';
+        try {
+          const broker = await getBroker(userId);
 
-            if (broker === 'kotak') {
-              await ensureKotakSession(userId, db); // <-- Auto-login before firing
-              
-              console.log(`💸 [Watchlist] Firing REAL Kotak order for ${order.sym}...`);
-              const result = await placeKotakOrder(userId, {
-                sym: order.sym,
-                qty: order.qty,
-                side: order.side,
-                price: 0, // Market execution
-                type: 'MKT',
-                product: order.product
-              });
+          if (broker === 'kotak') {
+            // Cooldown after a funds/margin failure (retry after 60s)
+            if (order._fundsRetryAt && Date.now() < order._fundsRetryAt) continue;
 
-              if (result.success) {
-                console.log(`✅ [Watchlist] Kotak Order Placed: ${result.orderId}`);
-                await db.query(
-                  `UPDATE manual_watchlist SET status = 'EXECUTED', executed_at = NOW(), order_id = $1 WHERE id = $2`,
-                  [result.orderId, order.id]
-                );
-              } else {
-                console.error(`❌ [Watchlist] Kotak Order Failed: ${result.error}`);
-                order.status = 'PENDING'; // Revert on failure
-              }
-            } 
-            else {
-              console.log(`📝 [Watchlist] PAPER TRADE: Bought ${order.qty} x ${order.sym} @ ₹${price}`);
-              await db.query(
-                `UPDATE manual_watchlist SET status = 'EXECUTED', executed_at = NOW(), order_id = 'PAPER' WHERE id = $1`,
-                [order.id]
-              );
+            await ensureKotakSession(userId, db);
+
+            // ── PRE-FIRE MARGIN CHECK + AUTO-FIT QTY ──
+            const m = await calculateOrderMargin(userId, order.sym, order.qty, price, order.product, order.side);
+            let fireQty = Number(order.qty);
+
+            if (!m.success) {
+              order._fundsRetryAt = Date.now() + 60000;
+              console.error(`⛔ [Watchlist] Margin check failed (${m.error}) — holding ${order.sym}, retry in 60s`);
+              continue;
             }
-          } catch (e) {
-            console.error(`❌ [Watchlist] Error:`, e.message);
-            order.status = 'PENDING';
-          }
+            if (!m.rmsValidated || m.insufficientFunds > 0) {
+              const perQty = m.requiredMargin / Math.max(1, Number(order.qty));
+              const fit = perQty > 0 ? Math.floor(m.availableBalance / perQty) : 0;
+              if (fit >= 1 && fit < fireQty) {
+                console.log(`✂️ [Watchlist] Auto-fit qty ${order.qty} → ${fit} for ${order.sym} (cash ₹${m.availableBalance.toFixed(0)})`);
+                fireQty = fit;
+              } else {
+                order._fundsRetryAt = Date.now() + 60000;
+                console.error(`⛔ [Watchlist] Insufficient funds for ${order.sym} (short ₹${m.insufficientFunds.toFixed(0)}) — retry in 60s`);
+                continue;
+              }
+            }
 
-          orders.splice(i, 1);
+            console.log(`💸 [Watchlist] Firing REAL Kotak order for ${order.sym} qty=${fireQty}...`);
+            const result = await placeKotakOrder(userId, {
+              sym: order.sym,
+              qty: fireQty,
+              side: order.side,
+              price: 0, // Market execution
+              type: 'MKT',
+              product: order.product
+            });
+
+            if (result.success) {
+              order.status = 'EXECUTED';
+              const scaledUser = m.requiredMargin * (fireQty / Math.max(1, Number(order.qty)));
+              const totalVal = fireQty * price;
+              console.log(`✅ [Watchlist] Kotak Order Placed: ${result.orderId}`);
+              await db.query(
+                `UPDATE manual_watchlist
+                 SET status = 'EXECUTED', executed_at = NOW(), order_id = $1,
+                     qty = $2, user_margin = $3, broker_margin = $4, total_value = $5
+                 WHERE id = $6`,
+                [result.orderId, fireQty, scaledUser.toFixed(2),
+                 Math.max(0, totalVal - scaledUser).toFixed(2), totalVal.toFixed(2), order.id]
+              );
+            } else {
+              console.error(`❌ [Watchlist] Kotak Order Failed: ${result.error}`);
+              order.status = 'PENDING'; // Revert on failure
+            }
+          }
+          else {
+            order.status = 'EXECUTED';
+            console.log(`📝 [Watchlist] PAPER TRADE: Bought ${order.qty} x ${order.sym} @ ₹${price}`);
+            await db.query(
+              `UPDATE manual_watchlist SET status = 'EXECUTED', executed_at = NOW(), order_id = 'PAPER' WHERE id = $1`,
+              [order.id]
+            );
+          }
+        } catch (e) {
+          console.error(`❌ [Watchlist] Error:`, e.message);
+          order.status = 'PENDING';
         }
+
+        orders.splice(i, 1);
       }
     }
   };
 
   app.use('/api/watchlist', router);
-  console.log('🎯 Watchlist routes mounted: /api/watchlist (Auto-Login Enabled)');
+  console.log('🎯 Watchlist routes mounted: /api/watchlist (Budgets + Modify + Status Sync + Pre-fire Check)');
 }

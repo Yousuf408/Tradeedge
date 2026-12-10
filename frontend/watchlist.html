@@ -162,6 +162,14 @@
     }
     .b-pending { background: rgba(243, 156, 18, 0.15); color: var(--warning); }
     .b-executed { background: rgba(0, 184, 148, 0.15); color: var(--success); }
+
+    /* NEW: Margin Info Box CSS */
+    #marginInfo {
+      display: none; margin-top: 16px; padding: 12px 16px; border-radius: 8px;
+      background: var(--bg-main); border: 1px solid var(--border); font-weight: 500;
+      display: flex; gap: 24px; color: var(--text-muted);
+    }
+    #marginInfo span { color: var(--text-main); font-weight: 700; }
   </style>
 </head>
 <body>
@@ -171,7 +179,6 @@
     <div class="panel-body">
       <div class="form-grid">
         
-        <!-- REMOVED TOKEN FIELD, ADDED DATALIST -->
         <div class="form-group">
           <label>Symbol (e.g. TCS-EQ)</label>
           <input type="text" id="wSym" list="stockList" placeholder="Type to search..." autocomplete="off" />
@@ -193,26 +200,36 @@
             <option value="SELL">SELL</option>
           </select>
         </div>
-        <div class="form-group">
-          <label>Product</label>
-          <select id="wProduct">
-            <option value="CNC">Delivery (CNC)</option>
-            <option value="MIS">Intraday (MIS)</option>
-            <option value="MTF">MTF</option>
-          </select>
-        </div>
+       <div class="form-group">
+  <label>Product</label>
+  <select id="wProduct">
+    <option value="MTF" selected>MTF</option>
+    <option value="MIS">Intraday (MIS)</option>
+    <option value="CNC">Delivery (CNC)</option>
+  </select>
+</div>
       </div>
+      
       <button class="btn btn-primary" id="addBtn">➕ Add to Watchlist</button>
+      
+      <!-- NEW: Margin Details Box -->
+      <div id="marginInfo">
+        <div>Leverage: <span id="mLev">—</span></div>
+        <div>Required Margin: <span id="mReq">—</span></div>
+        <div>Available Cash: <span id="mAvail">—</span></div>
+      </div>
+
     </div>
   </div>
 
   <div class="panel">
-    <div class="panel-head">📋 Pending Orders</div>
+    <div class="panel-head">📋 Orders (Auto-Execute)</div>
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
             <th>Symbol</th>
+            <th>LTP</th> <!-- NEW COLUMN ADDED HERE -->
             <th>Side</th>
             <th>Target Price</th>
             <th>Qty</th>
@@ -222,7 +239,8 @@
           </tr>
         </thead>
         <tbody id="wTbody">
-          <tr><td colspan="7" style="text-align:center; padding: 40px; color: var(--text-muted);">Loading watchlist...</td></tr>
+          <!-- Changed colspan to 8 to match new columns -->
+          <tr><td colspan="8" style="text-align:center; padding: 40px; color: var(--text-muted);">Loading watchlist...</td></tr>
         </tbody>
       </table>
     </div>

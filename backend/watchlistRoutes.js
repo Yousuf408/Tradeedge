@@ -4,7 +4,7 @@
 
 import express from 'express';
 import { placeOrder as placeKotakOrder } from './brokers/kotak/Kotak_Orders.js';
-import { getMargins } from './brokers/kotak/Kotak_Portfolio.js';
+import { calculateOrderMargin } from './brokers/kotak/Kotak_Portfolio.js';
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
 
@@ -16,7 +16,6 @@ export function registerWatchlistRoutes(app, deps) {
   router.get('/list', auth, async (req, res) => {
     try {
       const username = req.user?.username || req.user?.name || 'admin';
-      // REMOVED status = 'PENDING' so they stay on screen
       const { rows } = await db.query(
         `SELECT * FROM manual_watchlist WHERE user_id = $1 ORDER BY created_at DESC`,
         [username]
@@ -32,7 +31,7 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
-  // ─── 2. CHECK MARGIN & BALANCE (NEW) ──────────────────────
+  // ─── 2. CHECK EXACT MARGIN FROM KOTAK ──────────────────────
   router.post('/margin', auth, async (req, res) => {
     try {
       const username = req.user?.username || req.user?.name || 'admin';
@@ -41,22 +40,30 @@ export function registerWatchlistRoutes(app, deps) {
       const { rows } = await db.query('SELECT active_broker FROM users WHERE username = $1', [username]);
       const broker = rows[0]?.active_broker || 'paper';
       
-      let availableBalance = 0;
       if (broker === 'kotak') {
-        const marginData = await getMargins(username);
-        if (marginData.success) availableBalance = marginData.availableCash;
+        // Ask Kotak API for exact margin
+        const marginRes = await calculateOrderMargin(username, sym, qty, ltp, product);
+        if (marginRes.success) {
+          // Calculate leverage dynamically based on Kotak's response
+          const totalValue = Number(ltp) * Number(qty);
+          const lev = (totalValue / (marginRes.requiredMargin || 1)).toFixed(1);
+          
+          return res.json({ 
+            success: true, 
+            requiredMargin: marginRes.requiredMargin.toFixed(2),
+            availableBalance: marginRes.availableBalance.toFixed(2),
+            leverage: lev + 'x'
+          });
+        }
       }
 
-      // Approximate Leverage (Kotak MIS is usually ~5x, CNC is 1x)
+      // Fallback for Paper trading (if broker is not Kotak)
       const leverage = product === 'MIS' ? 5 : 1; 
-      const requiredMargin = (Number(ltp) * Number(qty)) / leverage;
-
       res.json({ 
         success: true, 
-        broker,
-        requiredMargin: requiredMargin.toFixed(2),
-        availableBalance: availableBalance.toFixed(2),
-        leverage: leverage
+        requiredMargin: ((Number(ltp) * Number(qty)) / leverage).toFixed(2),
+        availableBalance: "0.00",
+        leverage: leverage + 'x'
       });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
@@ -77,7 +84,7 @@ export function registerWatchlistRoutes(app, deps) {
         `INSERT INTO manual_watchlist (user_id, sym, token, target_price, qty, side, product)
          VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING *`,
-        [username, sym, token, target_price, qty, side || 'BUY', product || 'CNC']
+        [username, sym, token, target_price, qty, side || 'BUY', product || 'MTF']
       );
 
       // Refresh memory cache

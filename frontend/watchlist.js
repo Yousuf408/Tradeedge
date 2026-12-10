@@ -205,7 +205,6 @@ async function addOrder() {
       $('wQty').value = '1';
       $('marginInfo').style.display = 'none'; // Hide margin box
       loadWatchlist();
-      loadBudgetSummary();
     } else {
       alert('Error: ' + json.error);
     }
@@ -230,7 +229,6 @@ async function deleteOrder(id) {
     
     if (res.ok) {
       loadWatchlist();
-      loadBudgetSummary();
     }
   } catch (err) {
     alert('Failed to remove order: ' + err.message);
@@ -306,7 +304,6 @@ async function saveEdit() {
     if (json.success) {
       closeEdit();
       loadWatchlist();
-      loadBudgetSummary();
     } else {
       alert('Modify failed: ' + json.error);
     }
@@ -320,25 +317,7 @@ async function saveEdit() {
 ['ePrice', 'eQty', 'eSide', 'eProduct'].forEach(id =>
   $(id).addEventListener('input', previewEditMargin));
 
-// ─── 5c. BUDGET STRIP ─────────────────────────────────────
-async function loadBudgetSummary() {
-  try {
-    const res = await fetch(`${API}/api/watchlist/budget-summary`, {
-      headers: { Authorization: 'Bearer ' + getToken() }
-    });
-    const json = await res.json();
-    if (!json.success) return;
-    $('bCount').innerText = json.pendingCount;
-    $('bPending').innerText = inr(json.pendingUserMargin);
-    $('bBroker').innerText = inr(json.pendingBrokerMargin);
-    $('bTotal').innerText = inr(json.pendingTotalValue);
-    $('bCash').innerText = json.source === 'kotak' ? inr(json.availableCash) : '—';
-    $('budgetStrip').classList.toggle('over', !!json.overBudget);
-    $('bWarn').style.display = json.overBudget ? 'block' : 'none';
-  } catch (e) { console.error('Budget summary failed:', e); }
-}
-
-// ─── 5d. LIVE STATUS SYNC ─────────────────────────────────
+// ─── 5c. LIVE STATUS SYNC ─────────────────────────────────
 async function syncStatus() {
   try {
     const res = await fetch(`${API}/api/watchlist/sync-status`, {
@@ -379,9 +358,7 @@ $('addBtn').addEventListener('click', addOrder);
 window.addEventListener('load', () => {
   loadStockList();
   loadWatchlist();
-  loadBudgetSummary();
   syncStatus();
   connectSSE();
-  setInterval(loadBudgetSummary, 60000); // budget strip refresh
   setInterval(syncStatus, 30000);        // Kotak order status sync
 });

@@ -259,7 +259,9 @@ export async function calculateOrderMargin(userId, sym, qty, price, product, sid
 
     // check-margin requires the instrument TOKEN, not the trading symbol.
     // If caller has no token, resolve from Kotak's own scrip master.
+    const tTok0 = Date.now();
     const tok = token ? String(token) : await resolveKotakToken(sym, es);
+    const tTok1 = Date.now();
 
     const px = Number(price) > 0 ? String(price) : '0';
     const payload = {
@@ -290,6 +292,7 @@ export async function calculateOrderMargin(userId, sym, qty, price, product, sid
     });
 
     const rawText = await res.text();
+    console.log(`⏱️ [Kotak] check-margin ${sym}: token=${tTok1 - tTok0}ms api=${Date.now() - tTok1}ms`);
 
     // Guard: Kotak gateway sometimes returns an HTML 404 page
     if (rawText.includes('404 page not found')) {

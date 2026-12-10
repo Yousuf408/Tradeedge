@@ -2066,13 +2066,17 @@ async function autoFetchBS({ volumeOnly = false, silent = false } = {}) {
       return;
     }
 
+    // This line removes duplicate stocks so PostgreSQL doesn't crash
+    const uniqueResults = Array.from(new Map(results.map(r => [String(r.token), r])).values());
+
     const dbErrors = [];
 
     const bTokens = [], bSyms = [], bBuy = [], bSell = [], bLtp = [], bVol = [], bOpen = [];
     const bHigh = [], bLow = [], bClose = [], bPivot = [], bPrevClose = [];
     const vTokens = [], vVols = [];
 
-    for (const r of results) {
+    for (const r of uniqueResults) {
+       
       if (volumeOnly) {
         if (!Number.isFinite(r.volume) || r.volume <= 0) continue;
         vTokens.push(String(r.token));

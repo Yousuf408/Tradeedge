@@ -2065,6 +2065,7 @@ async function autoFetchBS({ volumeOnly = false, silent = false } = {}) {
       if (!silent) console.log('❌ [BS] Angel returned 0');
       return;
     }
+   
 
     // This line removes duplicate stocks so PostgreSQL doesn't crash
     const uniqueResults = Array.from(new Map(results.map(r => [String(r.token), r])).values());

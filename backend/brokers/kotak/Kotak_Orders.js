@@ -1,8 +1,15 @@
 /* ============================================================
    Kotak_Orders.js — Order Execution for Kotak Neo
+   ------------------------------------------------------------
+   FIX (2026-12-10):
+   - modify : /quick/order/vr/modify  (was wrong rule/ms/modify)
+   - cancel : /quick/order/cancel     (was wrong rule/ms/cancel)
+   - NEW    : getOrderBook() for live status sync
+   Docs: github.com/Kotak-Neo/Kotak-Neo -> docs/trading-apis.md
    ============================================================ */
 
 import { getKotakSession } from './Kotak_Auth.js';
+import { resolveKotakToken } from './Kotak_Portfolio.js';
 
 // Helper to make Kotak API requests
 async function kotakRequest(userId, endpoint, method, payloadJson) {
@@ -73,23 +80,43 @@ export async function placeOrder(userId, order) {
   }
 }
 
+/* ============================================================
+   MODIFY — official endpoint /quick/order/vr/modify
+   Needs: tk(token), es, ts, tt, pc, pr, pt, qt, tp, vd, dd,
+          dq, mp, no(orderNo). Only OPEN orders can be modified.
+   ============================================================ */
 export async function modifyOrder(userId, order) {
   try {
+    const isBuy = String(order.side || 'BUY').toUpperCase() === 'BUY';
+    const validProducts = ['CNC', 'MIS', 'MTF'];
+    const product = validProducts.includes(order.product?.toUpperCase())
+                    ? order.product.toUpperCase()
+                    : 'MIS';
+
+    const tok = order.token ? String(order.token) : await resolveKotakToken(order.sym);
+
     const payload = {
-      am: "NO",
-      no: String(order.orderId),               
-      pr: String(order.price || "0"),          
-      pt: order.type?.toUpperCase() || "MKT",  
-      qt: String(order.qty),                   
-      rt: "DAY",                               
-      tp: String(order.triggerPrice || "0"),   
-      vd: "DAY"                                
+      tk: tok,
+      es: 'nse_cm',
+      ts: order.sym,
+      tt: isBuy ? 'B' : 'S',
+      pc: product,
+      pr: String(order.price || '0'),
+      pt: order.type?.toUpperCase() || 'MKT',
+      qt: String(order.qty),
+      tp: String(order.triggerPrice || '0'),
+      vd: 'DAY',
+      dd: 'NA',
+      dq: '0',
+      mp: '0',
+      am: 'NO',
+      no: String(order.orderId)
     };
 
-    const res = await kotakRequest(userId, '/quick/order/rule/ms/modify', 'POST', payload);
+    const res = await kotakRequest(userId, '/quick/order/vr/modify', 'POST', payload);
     console.log(`✅ [Kotak] Order Modified for ${userId}: ${order.orderId}`);
     
-    return { success: true, raw: res };
+    return { success: true, orderId: res.nOrdNo || String(order.orderId), raw: res };
 
   } catch (error) {
     console.error(`❌ [Kotak] Modify Order Failed for ${userId}:`, error.message);
@@ -97,20 +124,47 @@ export async function modifyOrder(userId, order) {
   }
 }
 
+/* ============================================================
+   CANCEL — official endpoint /quick/order/cancel  { on, am }
+   ============================================================ */
 export async function cancelOrder(userId, orderId) {
   try {
     const payload = {
       am: "NO",
-      no: String(orderId)
+      on: String(orderId)
     };
 
-    const res = await kotakRequest(userId, '/quick/order/rule/ms/cancel', 'POST', payload);
+    const res = await kotakRequest(userId, '/quick/order/cancel', 'POST', payload);
     console.log(`✅ [Kotak] Order Cancelled for ${userId}: ${orderId}`);
     
     return { success: true, raw: res };
 
   } catch (error) {
     console.error(`❌ [Kotak] Cancel Order Failed for ${userId}:`, error.message);
+    return { success: false, error: error.message };
+  }
+}
+
+/* ============================================================
+   ORDER BOOK — GET /quick/user/orders (live status sync)
+   ============================================================ */
+export async function getOrderBook(userId) {
+  try {
+    const data = await kotakRequest(userId, '/quick/user/orders', 'GET');
+    const orders = (data.data || []).map(o => ({
+      orderId: String(o.nOrdNo),
+      status: String(o.ordSt || o.stat || '').toLowerCase(),
+      sym: o.trdSym,
+      qty: parseInt(o.qty || 0),
+      price: parseFloat(o.prc || 0),
+      avgPrice: parseFloat(o.avgPrc || 0),
+      side: o.trnsTp === 'S' ? 'SELL' : 'BUY',
+      rejReason: o.rejRsn || null,
+      raw: o
+    }));
+    return { success: true, orders };
+  } catch (error) {
+    console.error(`❌ [Kotak] Order Book Failed for ${userId}:`, error.message);
     return { success: false, error: error.message };
   }
 }

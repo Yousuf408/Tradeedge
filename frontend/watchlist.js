@@ -1,5 +1,6 @@
 /* ============================================================
    watchlist.js — Manual Watchlist Frontend Logic
+   v3: budget bifurcation, modify modal, budget strip, status sync
    ============================================================ */
 
 const API = '';
@@ -20,9 +21,12 @@ const getToken = () => {
 };
 
 const $ = id => document.getElementById(id);
+const inr = n => '₹' + Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 });
 
 let allStocks = []; 
 let livePrices = {}; // Stores latest LTPs from WebSocket
+let lastRows = [];   // Last loaded watchlist rows (for edit modal)
+let editingId = null;
 
 // ─── 1. LOAD STOCK LIST (For Autocomplete) ────────────────
 async function loadStockList() {
@@ -44,6 +48,13 @@ async function loadStockList() {
 }
 
 // ─── 2. FETCH & RENDER WATCHLIST ──────────────────────────
+function badgeFor(status) {
+  if (status === 'PENDING') return 'b-pending';
+  if (status === 'REJECTED' || status === 'CANCELLED') return 'b-rejected';
+  if (status === 'OPEN') return 'b-open';
+  return 'b-executed'; // EXECUTED / FILLED
+}
+
 async function loadWatchlist() {
   try {
     const res = await fetch(`${API}/api/watchlist/list`, {
@@ -52,16 +63,17 @@ async function loadWatchlist() {
     const json = await res.json();
     
     if (!json.success) throw new Error(json.error);
+    lastRows = json.data;
 
     const tbody = $('wTbody');
     if (json.data.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding: 40px; color: var(--text-muted);">No orders in watchlist.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="11" style="text-align:center; padding: 40px; color: var(--text-muted);">No orders in watchlist.</td></tr>`;
       return;
     }
 
     tbody.innerHTML = json.data.map(r => {
-      const badgeClass = r.status === 'PENDING' ? 'b-pending' : 'b-executed';
       const currentLtp = livePrices[r.token] || '—';
+      const title = r.rej_reason ? ` title="${r.rej_reason}"` : (r.fill_price ? ` title="Filled @ ₹${r.fill_price}"` : '');
       
       return `<tr>
         <td><span class="sym">${r.sym}</span></td>
@@ -70,9 +82,15 @@ async function loadWatchlist() {
         <td>₹${r.target_price}</td>
         <td>${r.qty}</td>
         <td>${r.product}</td>
-        <td><span class="badge ${badgeClass}">${r.status}</span></td>
-        <td>
-          ${r.status === 'PENDING' ? `<button class="btn btn-danger btn-sm" onclick="deleteOrder(${r.id})">❌ Cancel</button>` : '—'}
+        <td style="font-weight:600">${inr(r.user_margin)}</td>
+        <td style="font-weight:600; color: var(--brand)">${inr(r.broker_margin)}</td>
+        <td style="font-weight:600">${inr(r.total_value)}</td>
+        <td><span class="badge ${badgeFor(r.status)}"${title}>${r.status}</span></td>
+        <td style="white-space:nowrap">
+          ${r.status === 'PENDING'
+            ? `<button class="btn btn-edit btn-sm" onclick="openEdit(${r.id})">✏️ Edit</button>
+               <button class="btn btn-danger btn-sm" onclick="deleteOrder(${r.id})">❌</button>`
+            : '—'}
         </td>
       </tr>`;
     }).join('');
@@ -82,6 +100,28 @@ async function loadWatchlist() {
 }
 
 // ─── 3. CALCULATE MARGIN (Dynamic from Kotak) ─────────────
+function renderMarginBox(json) {
+  const d = json.success ? json : (json.estimate || null);
+  if (!d) { $('marginInfo').style.display = 'none'; return; }
+
+  $('marginInfo').style.display = 'flex';
+  $('mLev').innerText = d.leverage;
+  $('mUser').innerText = '₹' + d.userMargin;
+  $('mBroker').innerText = '₹' + d.brokerMargin;
+  $('mTotal').innerText = '₹' + d.totalValue;
+  $('mAvail').innerText = '₹' + d.availableBalance;
+
+  const src = $('mSrc');
+  if (json.source === 'kotak') { src.innerText = 'LIVE'; src.className = 'badge b-executed'; }
+  else { src.innerText = 'EST'; src.className = 'badge b-pending'; }
+
+  if (Number(d.availableBalance) > 0 && Number(d.availableBalance) < Number(d.userMargin)) {
+    $('mAvail').style.color = 'var(--danger)';
+  } else {
+    $('mAvail').style.color = 'var(--success)';
+  }
+}
+
 async function checkMargin() {
   const symInput = $('wSym').value.trim();
   const qty = $('wQty').value;
@@ -106,24 +146,14 @@ async function checkMargin() {
         sym: stock.sym.includes('-') ? stock.sym : `${stock.sym}-EQ`, 
         qty: qty, 
         ltp: currentLtp, 
-        product: product 
+        product: product,
+        side: $('wType').value
       })
     });
     
     const json = await res.json();
-    if (json.success) {
-      $('marginInfo').style.display = 'flex'; // Show flex container
-      $('mLev').innerText = json.leverage;
-      $('mReq').innerText = '₹' + json.requiredMargin;
-      $('mAvail').innerText = '₹' + json.availableBalance;
-      
-      // Turn red if available balance is less than required
-      if (Number(json.availableBalance) > 0 && Number(json.availableBalance) < Number(json.requiredMargin)) {
-        $('mAvail').style.color = 'var(--danger)';
-      } else {
-        $('mAvail').style.color = 'var(--success)';
-      }
-    }
+    renderMarginBox(json);
+    if (!json.success && json.error) console.warn('Margin estimate only:', json.error);
   } catch (err) {
     console.error('Margin check failed:', err);
   }
@@ -133,6 +163,8 @@ async function checkMargin() {
 $('wSym').addEventListener('change', checkMargin);
 $('wQty').addEventListener('input', checkMargin);
 $('wProduct').addEventListener('change', checkMargin);
+$('wPrice').addEventListener('input', checkMargin);
+$('wType').addEventListener('change', checkMargin);
 
 // ─── 4. ADD NEW ORDER ─────────────────────────────────────
 async function addOrder() {
@@ -173,6 +205,7 @@ async function addOrder() {
       $('wQty').value = '1';
       $('marginInfo').style.display = 'none'; // Hide margin box
       loadWatchlist();
+      loadBudgetSummary();
     } else {
       alert('Error: ' + json.error);
     }
@@ -197,10 +230,123 @@ async function deleteOrder(id) {
     
     if (res.ok) {
       loadWatchlist();
+      loadBudgetSummary();
     }
   } catch (err) {
     alert('Failed to remove order: ' + err.message);
   }
+}
+
+// ─── 5b. MODIFY ORDER (modal + live margin re-check) ──────
+function openEdit(id) {
+  const row = lastRows.find(r => r.id === id);
+  if (!row) return;
+  editingId = id;
+
+  $('eSym').innerText = row.sym;
+  $('ePrice').value = row.target_price;
+  $('eQty').value = row.qty;
+  $('eSide').value = row.side;
+  $('eProduct').value = row.product;
+  $('eUser').innerText = inr(row.user_margin);
+  $('eBroker').innerText = inr(row.broker_margin);
+  $('eTotal').innerText = inr(row.total_value);
+  $('eWarn').style.display = 'none';
+  $('editModal').style.display = 'flex';
+  previewEditMargin();
+}
+
+function closeEdit() {
+  editingId = null;
+  $('editModal').style.display = 'none';
+}
+
+let editMarginTimer = null;
+function previewEditMargin() {
+  clearTimeout(editMarginTimer);
+  editMarginTimer = setTimeout(async () => {
+    const row = lastRows.find(r => r.id === editingId);
+    if (!row) return;
+    const qty = $('eQty').value || row.qty;
+    const price = $('ePrice').value || row.target_price;
+    try {
+      const res = await fetch(`${API}/api/watchlist/margin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
+        body: JSON.stringify({ sym: row.sym, qty, ltp: price, product: $('eProduct').value, side: $('eSide').value })
+      });
+      const json = await res.json();
+      const d = json.success ? json : json.estimate;
+      if (!d) return;
+      $('eUser').innerText = '₹' + d.userMargin;
+      $('eBroker').innerText = '₹' + d.brokerMargin;
+      $('eTotal').innerText = '₹' + d.totalValue;
+      const short = json.success && json.rmsValidated === false;
+      $('eWarn').style.display = short ? 'block' : 'none';
+    } catch (e) { console.error('Edit margin preview failed:', e); }
+  }, 400); // debounce
+}
+
+async function saveEdit() {
+  if (!editingId) return;
+  $('eSaveBtn').disabled = true;
+  try {
+    const res = await fetch(`${API}/api/watchlist/modify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
+      body: JSON.stringify({
+        id: editingId,
+        target_price: $('ePrice').value,
+        qty: $('eQty').value,
+        side: $('eSide').value,
+        product: $('eProduct').value
+      })
+    });
+    const json = await res.json();
+    if (json.success) {
+      closeEdit();
+      loadWatchlist();
+      loadBudgetSummary();
+    } else {
+      alert('Modify failed: ' + json.error);
+    }
+  } catch (err) {
+    alert('Modify failed: ' + err.message);
+  } finally {
+    $('eSaveBtn').disabled = false;
+  }
+}
+
+['ePrice', 'eQty', 'eSide', 'eProduct'].forEach(id =>
+  $(id).addEventListener('input', previewEditMargin));
+
+// ─── 5c. BUDGET STRIP ─────────────────────────────────────
+async function loadBudgetSummary() {
+  try {
+    const res = await fetch(`${API}/api/watchlist/budget-summary`, {
+      headers: { Authorization: 'Bearer ' + getToken() }
+    });
+    const json = await res.json();
+    if (!json.success) return;
+    $('bCount').innerText = json.pendingCount;
+    $('bPending').innerText = inr(json.pendingUserMargin);
+    $('bBroker').innerText = inr(json.pendingBrokerMargin);
+    $('bTotal').innerText = inr(json.pendingTotalValue);
+    $('bCash').innerText = json.source === 'kotak' ? inr(json.availableCash) : '—';
+    $('budgetStrip').classList.toggle('over', !!json.overBudget);
+    $('bWarn').style.display = json.overBudget ? 'block' : 'none';
+  } catch (e) { console.error('Budget summary failed:', e); }
+}
+
+// ─── 5d. LIVE STATUS SYNC ─────────────────────────────────
+async function syncStatus() {
+  try {
+    const res = await fetch(`${API}/api/watchlist/sync-status`, {
+      headers: { Authorization: 'Bearer ' + getToken() }
+    });
+    const json = await res.json();
+    if (json.success && json.updated > 0) loadWatchlist();
+  } catch (e) { /* silent */ }
 }
 
 // ─── 6. LIVE PRICE STREAM (SSE) ───────────────────────────
@@ -233,5 +379,9 @@ $('addBtn').addEventListener('click', addOrder);
 window.addEventListener('load', () => {
   loadStockList();
   loadWatchlist();
+  loadBudgetSummary();
+  syncStatus();
   connectSSE();
+  setInterval(loadBudgetSummary, 60000); // budget strip refresh
+  setInterval(syncStatus, 30000);        // Kotak order status sync
 });

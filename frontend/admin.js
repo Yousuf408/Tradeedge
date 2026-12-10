@@ -690,18 +690,23 @@ async function syncNifty500() {
     // Use the existing api() wrapper correctly
     const res = await api('/api/admin/sync-nifty500', { method: 'POST' });
 
-    if (res.success) {
-      let html = `<div style="padding:14px 18px; background:rgba(0,184,148,0.1); border-radius:10px; border:1px solid rgba(0,184,148,0.2);">`;
+       if (res.success) {
+      let html = `<div style="padding:16px; background:rgba(0,184,148,0.1); border-radius:10px; border:1px solid rgba(0,184,148,0.2);">`;
       html += `<strong>✅ ${res.message}</strong>`;
       
-      if (res.missing && res.missing.length > 0) {
-        html += `<div style="margin-top:10px; font-size:12px; color:var(--text-muted);">Added stocks: <br>${res.missing.join(', ')}</div>`;
+      if (res.jsonText) {
+        html += `<div style="margin-top:14px; position:relative;">`;
+        html += `<button class="btn btn-primary btn-sm" onclick="copySyncJson()" style="position:absolute; top:10px; right:10px; z-index:10;">📋 Copy JSON</button>`;
+        html += `<pre id="syncJsonText" style="background:#1a1a2e; color:#00b894; padding:16px; border-radius:8px; overflow-x:auto; font-size:12px; margin:0; max-height:300px;">${res.jsonText}</pre>`;
+        html += `</div>`;
       }
       
       html += `</div>`;
       resultBox.innerHTML = html;
       showToast('✅ Sync Complete', res.message);
-    } else {
+    }
+          
+    else {
       throw new Error(res.error || 'Unknown error');
     }
   } catch (e) {
@@ -711,6 +716,15 @@ async function syncNifty500() {
     btn.disabled = false;
     btn.textContent = '🚀 Start Sync';
   }
+}
+
+function copySyncJson() {
+  const text = document.getElementById('syncJsonText').innerText;
+  navigator.clipboard.writeText(text).then(() => {
+    showToast('📋 Copied', 'JSON copied to clipboard. Paste it into Angel_nifty500.json');
+  }).catch(err => {
+    showToast('⚠️ Error', 'Failed to copy: ' + err);
+  });
 }
 /* ============================================================
    SECTION 16 — ADMIN: KPIs

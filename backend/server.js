@@ -840,7 +840,7 @@ function handleTick(token, ltp, tickMs, extra) {
 
 function startWebSocketForReadyPhase() {
   if (wsStarted) return;
-  if (!shouldStartWS()) return;
+  if (shouldStartWS()) return;
 
   const restSession = getSessionStatusREST();
   let feedToken = restSession.loggedIn ? getFeedTokenREST() : getFeedTokenQuote();

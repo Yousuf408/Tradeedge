@@ -13,7 +13,11 @@ export function registerWatchlistRoutes(app, db) {
   // ─── 1. FETCH WATCHLIST ───────────────────────────────────
   router.get('/list', async (req, res) => {
     try {
-      const username = req.user.username || req.user.name || 'admin';
+            if (!req.user || (!req.user.username && !req.user.name)) {
+        return res.status(401).json({ success: false, error: 'User not authenticated' });
+      }
+      const username = req.user.username || req.user.name;
+       
       const { rows } = await db.query(
         `SELECT * FROM manual_watchlist WHERE user_id = $1 AND status = 'PENDING' ORDER BY created_at DESC`,
         [username]
@@ -31,7 +35,11 @@ export function registerWatchlistRoutes(app, db) {
   // ─── 2. ADD TO WATCHLIST ──────────────────────────────────
   router.post('/add', async (req, res) => {
     try {
-      const username = req.user.username || req.user.name || 'admin';
+      if (!req.user || (!req.user.username && !req.user.name)) {
+        return res.status(401).json({ success: false, error: 'User not authenticated' });
+      }
+      const username = req.user.username || req.user.name;
+       
       const { sym, token, target_price, qty, side, product } = req.body;
 
       if (!sym || !token || !target_price || !qty) {

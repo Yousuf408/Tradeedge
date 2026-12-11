@@ -50,28 +50,34 @@ export async function getMargins(userId) {
     });
     
     const rawText = await res.text();
-    
-    // ✅ Clean dirty JSON from Kotak
-    const jsonStart = rawText.indexOf('{');
-    const jsonEnd = rawText.lastIndexOf('}');
+    if (!rawText || rawText.trim() === '') return { success: false, error: 'Empty response' };
+
+    // Find the start of a JSON object { or array [
+    const jsonStart = rawText.search(/[\[{]/);
+    const jsonEnd = Math.max(rawText.lastIndexOf('}'), rawText.lastIndexOf(']'));
     
     if (jsonStart === -1 || jsonEnd === -1) {
-      throw new Error('Invalid response format from Kotak');
+      throw new Error(`Invalid response format: ${rawText.substring(0, 30)}`);
     }
-    
+
     const cleanJson = rawText.substring(jsonStart, jsonEnd + 1);
     const data = JSON.parse(cleanJson);
 
-    if (data.stat !== 'Ok') {
-      throw new Error(data.emsg || data.message || 'Failed to fetch margins');
+    if (data.stat && data.stat !== 'Ok') {
+      throw new Error(data.emsg || data.message || 'Kotak API error');
     }
 
-    const limits = Array.isArray(data.data) ? data.data[0] : data.data;
+    // Handle if Kotak just returns an empty array []
+    if (Array.isArray(data.data) && data.data.length === 0) {
+      return { success: true, availableCash: 0, collateral: 0 };
+    }
+
+    const limits = Array.isArray(data.data) ? data.data[0] : (data.data || {});
     
     return {
       success: true,
-      availableCash: parseFloat(limits?.Net || 0),
-      collateral: parseFloat(limits?.CollateralValue || 0),
+      availableCash: parseFloat(limits.Net || 0),
+      collateral: parseFloat(limits.CollateralValue || 0),
       raw: limits
     };
   } catch (error) {

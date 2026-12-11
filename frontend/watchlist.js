@@ -50,7 +50,7 @@ async function loadStockList() {
 // ─── 2. FETCH & RENDER WATCHLIST ──────────────────────────
 function badgeFor(status) {
   if (status === 'PENDING') return 'b-pending';
-  if (status === 'REJECTED' || status === 'CANCELLED') return 'b-rejected';
+  if (status === 'REJECTED' || status === 'CANCELLED' || status === 'SKIPPED') return 'b-rejected';
   if (status === 'OPEN') return 'b-open';
   return 'b-executed'; // EXECUTED / FILLED
 }
@@ -85,8 +85,14 @@ async function loadWatchlist() {
         <td style="font-weight:600">${inr(r.user_margin)}</td>
         <td style="font-weight:600; color: var(--brand)">${inr(r.broker_margin)}</td>
         <td style="font-weight:600">${inr(r.total_value)}</td>
-        <td><span class="badge ${badgeFor(r.status)}"${title}>${r.status}</span></td>
+               <td>
+          <span class="badge ${badgeFor(r.status)}"${title}>${r.status}</span>
+          ${(r.status === 'SKIPPED' || r.status === 'REJECTED') && r.rej_reason 
+            ? `<div style="font-size: 10px; color: var(--danger); margin-top: 4px; max-width: 120px; white-space: normal; line-height: 1.2;">${r.rej_reason}</div>` 
+            : ''}
+        </td>
         <td style="white-space:nowrap">
+        
           ${r.status === 'PENDING'
             ? `<button class="btn btn-edit btn-sm" onclick="openEdit(${r.id})">✏️ Edit</button>
                <button class="btn btn-danger btn-sm" onclick="deleteOrder(${r.id})">❌</button>`

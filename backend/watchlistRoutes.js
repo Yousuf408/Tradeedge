@@ -459,34 +459,10 @@ export function registerWatchlistRoutes(app, deps) {
           const broker = await getBroker(userId);
 
           if (broker === 'kotak') {
-            // Cooldown after a funds/margin failure (retry after 60s)
-            if (order._fundsRetryAt && Date.now() < order._fundsRetryAt) continue;
-
             await ensureKotakSession(userId, db);
-
-            // ── PRE-FIRE MARGIN CHECK + AUTO-FIT QTY ──
-            const m = await calculateOrderMargin(userId, order.sym, order.qty, price, order.product, order.side);
             let fireQty = Number(order.qty);
 
-            if (!m.success) {
-              order._fundsRetryAt = Date.now() + 60000;
-              console.error(`⛔ [Watchlist] Margin check failed (${m.error}) — holding ${order.sym}, retry in 60s`);
-              continue;
-            }
-            if (!m.rmsValidated || m.insufficientFunds > 0) {
-              const perQty = m.requiredMargin / Math.max(1, Number(order.qty));
-              const fit = perQty > 0 ? Math.floor(m.availableBalance / perQty) : 0;
-              if (fit >= 1 && fit < fireQty) {
-                console.log(`✂️ [Watchlist] Auto-fit qty ${order.qty} → ${fit} for ${order.sym} (cash ₹${m.availableBalance.toFixed(0)})`);
-                fireQty = fit;
-              } else {
-                order._fundsRetryAt = Date.now() + 60000;
-                console.error(`⛔ [Watchlist] Insufficient funds for ${order.sym} (short ₹${m.insufficientFunds.toFixed(0)}) — retry in 60s`);
-                continue;
-              }
-            }
-
-             console.log(`💸 [Watchlist] Firing REAL Kotak LIMIT order for ${order.sym} qty=${fireQty} @ ₹${target}...`);
+            console.log(`💸 [Watchlist] Firing REAL Kotak LIMIT order for ${order.sym} qty=${fireQty} @ ₹${target}...`);
             const result = await placeKotakOrder(userId, {
               sym: order.sym,
               qty: fireQty,
@@ -498,8 +474,10 @@ export function registerWatchlistRoutes(app, deps) {
 
             if (result.success) {
               order.status = 'EXECUTED';
-              const scaledUser = m.requiredMargin * (fireQty / Math.max(1, Number(order.qty)));
+              // Calculate proportional margin for the DB based on saved order data
+              const scaledUser = Number(order.user_margin) * (fireQty / Math.max(1, Number(order.qty)));
               const totalVal = fireQty * price;
+               
               console.log(`✅ [Watchlist] Kotak Order Placed: ${result.orderId}`);
               await db.query(
                 `UPDATE manual_watchlist

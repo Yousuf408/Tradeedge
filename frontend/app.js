@@ -163,9 +163,11 @@ async function updateBrokerStatus() {
   const btn = document.getElementById('globalBrokerBtn');
   const dot = document.getElementById('globalBrokerDot');
   const text = document.getElementById('globalBrokerText');
+  const sidebarBal = document.getElementById('sidebarBalance'); // NEW
   if (!btn) return;
 
   try {
+    // 1. Check if broker is connected
     const res = await fetch(API + '/api/broker/status', {
       headers: { Authorization: 'Bearer ' + getToken() }
     });
@@ -173,16 +175,36 @@ async function updateBrokerStatus() {
     
     if (data.active_broker) {
       dot.textContent = '🟢';
-      text.textContent = data.active_broker.toUpperCase();
       btn.style.color = 'var(--success)';
       btn.style.borderColor = 'var(--success)';
       btn.style.background = 'rgba(0, 184, 148, 0.1)';
+
+      // 2. Fetch Universal Balance (Multi-Broker)
+      try {
+        const balRes = await fetch(API + '/api/watchlist/balance', {
+          headers: { Authorization: 'Bearer ' + getToken() }
+        });
+        const balData = await balRes.json();
+        
+        if (balData.success) {
+          const balStr = '₹' + Number(balData.balance || 0).toLocaleString('en-IN');
+          text.textContent = `${balData.broker} | ${balStr}`;
+          if (sidebarBal) sidebarBal.textContent = balStr;
+        } else {
+          // Fallback if balance fetch fails but broker is connected
+          text.textContent = data.active_broker.toUpperCase();
+          if (sidebarBal) sidebarBal.textContent = '₹0';
+        }
+      } catch (e) {
+        text.textContent = data.active_broker.toUpperCase();
+      }
     } else {
       dot.textContent = '🔴';
       text.textContent = 'Connect Broker';
       btn.style.color = 'var(--danger)';
       btn.style.borderColor = 'var(--danger)';
       btn.style.background = 'rgba(225, 112, 85, 0.1)';
+      if (sidebarBal) sidebarBal.textContent = '₹0';
     }
   } catch (e) {
     console.error('Failed to get broker status');
@@ -234,7 +256,8 @@ async function quickConnectBroker() {
   btn.disabled = false;
 }
 
-// Run status check on load
+// Run status check on load, then refresh every 2 minutes
 window.addEventListener('load', () => {
     setTimeout(updateBrokerStatus, 1000);
+    setInterval(updateBrokerStatus, 120000); // ✅ Auto-refresh balance every 2 mins
 });

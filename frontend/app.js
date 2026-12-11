@@ -163,41 +163,25 @@ async function updateBrokerStatus() {
   const btn = document.getElementById('globalBrokerBtn');
   const dot = document.getElementById('globalBrokerDot');
   const text = document.getElementById('globalBrokerText');
-  const sidebarBal = document.getElementById('sidebarBalance'); // NEW
+  const sidebarBal = document.getElementById('sidebarBalance'); 
   if (!btn) return;
 
   try {
-    // 1. Check if broker is connected
-    const res = await fetch(API + '/api/broker/status', {
+    // ✅ ONLY fetch the balance API (it handles both status and balance)
+    const res = await fetch(API + '/api/watchlist/balance', {
       headers: { Authorization: 'Bearer ' + getToken() }
     });
     const data = await res.json();
     
-    if (data.active_broker) {
+    if (data.success) {
       dot.textContent = '🟢';
       btn.style.color = 'var(--success)';
       btn.style.borderColor = 'var(--success)';
       btn.style.background = 'rgba(0, 184, 148, 0.1)';
-
-      // 2. Fetch Universal Balance (Multi-Broker)
-      try {
-        const balRes = await fetch(API + '/api/watchlist/balance', {
-          headers: { Authorization: 'Bearer ' + getToken() }
-        });
-        const balData = await balRes.json();
-        
-               if (balData.success) {
-          const balStr = '₹' + Number(balData.balance || 0).toLocaleString('en-IN');
-          text.textContent = `${balData.broker} | ${balStr}`;
-          if (sidebarBal) sidebarBal.textContent = balStr;
-        } else {
-          // ✅ If fetch fails, show broker name and a dash instead of ₹0
-          text.textContent = data.active_broker.toUpperCase();
-          if (sidebarBal) sidebarBal.textContent = '—';
-        }
-      } catch (e) {
-        text.textContent = data.active_broker.toUpperCase();
-      }
+      
+      const balStr = '₹' + Number(data.balance || 0).toLocaleString('en-IN');
+      text.textContent = `${data.broker} | ${balStr}`;
+      if (sidebarBal) sidebarBal.textContent = balStr;
     } else {
       dot.textContent = '🔴';
       text.textContent = 'Connect Broker';
@@ -207,7 +191,8 @@ async function updateBrokerStatus() {
       if (sidebarBal) sidebarBal.textContent = '₹0';
     }
   } catch (e) {
-    console.error('Failed to get broker status');
+    console.error('Failed to get broker balance');
+    text.textContent = 'KOTAK (Error)';
   }
 }
 

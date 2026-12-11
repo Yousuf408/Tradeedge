@@ -32,11 +32,18 @@ async function kotakRequest(userId, endpoint, method, payloadJson) {
     options.body = new URLSearchParams({ jData: JSON.stringify(payloadJson) });
   }
 
-  const res = await fetch(url, options);
+   const res = await fetch(url, options);
   const data = await res.json();
 
   // Print the exact Kotak error to understand why it failed
   if (data.stat !== 'Ok' && !data.nOrdNo) {
+    
+    // ✅ FIX: If Kotak says "No Data" (5203), it means the order book is empty.
+    if (data.stCode === 5203 || data.errMsg === 'No Data') {
+      console.log(`ℹ️ [Kotak] Empty order book (No active orders today).`);
+      return { stat: 'Ok', data: [] }; // Return empty array to prevent crashes
+    }
+
     console.error('🔴 Kotak API Rejection:', JSON.stringify(data));
     throw new Error(data.emsg || data.message || data.errMsg || JSON.stringify(data));
   }

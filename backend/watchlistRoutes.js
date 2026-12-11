@@ -462,19 +462,22 @@ export function registerWatchlistRoutes(app, deps) {
             await ensureKotakSession(userId, db);
             let fireQty = Number(order.qty);
 
+            // ✅ LOCK THE ORDER SO IT DOESN'T FIRE TWICE
+            order.status = 'EXECUTING'; 
+
             console.log(`💸 [Watchlist] Firing REAL Kotak LIMIT order for ${order.sym} qty=${fireQty} @ ₹${target}...`);
             const result = await placeKotakOrder(userId, {
               sym: order.sym,
               qty: fireQty,
               side: order.side,
-              price: target, // ✅ LIMIT order at exact target price
-              type: 'LMT',   // ✅ Changed from MKT to LMT
+              price: target, 
+              type: 'LMT',   
               product: order.product
             });
 
             if (result.success) {
               order.status = 'EXECUTED';
-              // Calculate proportional margin for the DB based on saved order data
+               // Calculate proportional margin for the DB based on saved order data
               const scaledUser = Number(order.user_margin) * (fireQty / Math.max(1, Number(order.qty)));
               const totalVal = fireQty * price;
                

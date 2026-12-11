@@ -485,13 +485,13 @@ export function registerWatchlistRoutes(app, deps) {
               }
             }
 
-            console.log(`💸 [Watchlist] Firing REAL Kotak order for ${order.sym} qty=${fireQty}...`);
+             console.log(`💸 [Watchlist] Firing REAL Kotak LIMIT order for ${order.sym} qty=${fireQty} @ ₹${target}...`);
             const result = await placeKotakOrder(userId, {
               sym: order.sym,
               qty: fireQty,
               side: order.side,
-              price: 0, // Market execution
-              type: 'MKT',
+              price: target, // ✅ LIMIT order at exact target price
+              type: 'LMT',   // ✅ Changed from MKT to LMT
               product: order.product
             });
 
@@ -509,8 +509,13 @@ export function registerWatchlistRoutes(app, deps) {
                  Math.max(0, totalVal - scaledUser).toFixed(2), totalVal.toFixed(2), order.id]
               );
             } else {
-              console.error(`❌ [Watchlist] Kotak Order Failed: ${result.error}`);
-              order.status = 'PENDING'; // Revert on failure
+              console.error(`❌ [Watchlist] Kotak Order Failed, skipping: ${result.error}`);
+              order.status = 'SKIPPED'; // ✅ Single attempt: mark as SKIPPED
+              // ✅ Update DB so it remembers it failed and doesn't retry
+              await db.query(
+                `UPDATE manual_watchlist SET status = 'SKIPPED', rej_reason = $1 WHERE id = $2`,
+                [result.error, order.id]
+              );
             }
           }
           else {

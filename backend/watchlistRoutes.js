@@ -552,7 +552,7 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
-  // ─── 7. UNIVERSAL BROKER BALANCE (For Header & Sidebar) ───
+   // ─── 7. UNIVERSAL BROKER BALANCE ──────────────────────────
   router.get('/balance', auth, async (req, res) => {
     try {
       const username = getUser(req);
@@ -565,10 +565,15 @@ export function registerWatchlistRoutes(app, deps) {
       await ensureKotakSession(username, db);
       const m = await getMargins(username);
       
+      // ✅ If Kotak fails, return success: false instead of balance: 0
+      if (!m.success) {
+        return res.json({ success: false, error: m.error });
+      }
+
       res.json({ 
         success: true, 
         broker: 'KOTAK', 
-        balance: m.success ? m.availableCash : 0 
+        balance: m.availableCash 
       });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });

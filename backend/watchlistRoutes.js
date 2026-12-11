@@ -522,7 +522,7 @@ export function registerWatchlistRoutes(app, deps) {
     }
   };
 
-   // ─── 6. PORTFOLIO DATA (Multi-Broker Support) ─────────────
+    // ─── 6. PORTFOLIO DATA (Multi-Broker Support) ─────────────
   router.get('/portfolio/data', auth, async (req, res) => {
     try {
       const username = getUser(req);
@@ -552,6 +552,29 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
+  // ─── 7. UNIVERSAL BROKER BALANCE (For Header & Sidebar) ───
+  router.get('/balance', auth, async (req, res) => {
+    try {
+      const username = getUser(req);
+      const broker = await getBroker(username);
+      
+      if (broker !== 'kotak') {
+        return res.json({ success: true, broker: broker.toUpperCase(), balance: 0 });
+      }
+
+      await ensureKotakSession(username, db);
+      const m = await getMargins(username);
+      
+      res.json({ 
+        success: true, 
+        broker: 'KOTAK', 
+        balance: m.success ? m.availableCash : 0 
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
   app.use('/api/watchlist', router);
-  console.log('🎯 Watchlist routes mounted: /api/watchlist (Budgets + Modify + Status Sync + Pre-fire Check + Portfolio)');
+  console.log('🎯 Watchlist routes mounted: /api/watchlist (Budgets + Modify + Status Sync + Pre-fire Check + Portfolio + Universal Balance)');
 }

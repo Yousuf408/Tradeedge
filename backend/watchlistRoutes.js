@@ -115,6 +115,16 @@ export function registerWatchlistRoutes(app, deps) {
   router.get('/list', auth, async (req, res) => {
     try {
       const username = getUser(req);
+      
+      // ✅ Auto-remove old REJECTED, CANCELLED, and SKIPPED rows from previous days
+      await db.query(
+        `DELETE FROM manual_watchlist 
+         WHERE user_id = $1 
+           AND status IN ('REJECTED', 'CANCELLED', 'SKIPPED') 
+           AND created_at < CURRENT_DATE`,
+        [username]
+      );
+
       const { rows } = await db.query(
         `SELECT * FROM manual_watchlist WHERE user_id = $1 ORDER BY created_at DESC`,
         [username]
@@ -526,9 +536,13 @@ export function registerWatchlistRoutes(app, deps) {
               [order.id]
             );
           }
-        } catch (e) {
+              } catch (e) {
           console.error(`❌ [Watchlist] Error:`, e.message);
-          order.status = 'PENDING';
+          order.status = 'SKIPPED';
+          await db.query(
+            `UPDATE manual_watchlist SET status = 'SKIPPED', rej_reason = $1 WHERE id = $2`, 
+            [e.message, order.id]
+          );
         }
 
         orders.splice(i, 1);

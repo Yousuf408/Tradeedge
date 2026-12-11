@@ -60,14 +60,24 @@ async function loadWatchlist() {
     const res = await fetch(`${API}/api/watchlist/list`, {
       headers: { Authorization: 'Bearer ' + getToken() }
     });
-    const json = await res.json();
+       const json = await res.json();
     
     if (!json.success) throw new Error(json.error);
-    lastRows = json.data;
+
+    // ✅ Filter out old failed orders from previous days on the frontend
+    const todayStr = new Date().toDateString();
+    const displayData = json.data.filter(r => {
+      const isFailed = ['REJECTED', 'CANCELLED', 'SKIPPED'].includes(r.status);
+      const isOld = new Date(r.created_at).toDateString() !== todayStr;
+      if (isFailed && isOld) return false; // Hide old failed orders
+      return true; // Keep everything else
+    });
+
+    lastRows = displayData; // Update memory with only visible rows
 
     const tbody = $('wTbody');
-    if (json.data.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="11" style="text-align:center; padding: 40px; color: var(--text-muted);">No orders in watchlist.</td></tr>`;
+    if (displayData.length === 0) {
+       tbody.innerHTML = `<tr><td colspan="11" style="text-align:center; padding: 40px; color: var(--text-muted);">No orders in watchlist.</td></tr>`;
       return;
     }
 

@@ -105,10 +105,17 @@ const __dir = dirname(fileURLToPath(import.meta.url));
 const RAW_STOCKS = JSON.parse(
   readFileSync(join(__dir, 'brokers/angelone/Angel_nifty500.json'), 'utf8')
 );
-const ALL_STOCKS = Array.isArray(RAW_STOCKS)
+// 1. Flatten the JSON sectors
+const RAW_FLAT_STOCKS = Array.isArray(RAW_STOCKS)
   ? RAW_STOCKS
   : Object.entries(RAW_STOCKS).flatMap(([sector, arr]) => arr.map(s => ({ ...s, sector })));
+
+// 2. Remove duplicates based on Token (This fixes the root cause!)
+const ALL_STOCKS = Array.from(new Map(RAW_FLAT_STOCKS.map(s => [String(s.token), s])).values());
+
+// 3. Filter disabled
 const STOCKS = ALL_STOCKS.filter(s => !s.disabled);
+
 const SECTOR_BY_TOKEN = {};
 ALL_STOCKS.forEach(s => { SECTOR_BY_TOKEN[String(s.token)] = s.sector || 'MISC'; });
 console.log(`📋 Stocks: ${STOCKS.length} active / ${ALL_STOCKS.length} total`);

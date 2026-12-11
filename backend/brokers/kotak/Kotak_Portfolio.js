@@ -38,9 +38,36 @@ async function kotakGet(userId, endpoint) {
 
 export async function getMargins(userId) {
   try {
-    const data = await kotakGet(userId, '/quick/user/limits');
-    const limits = Array.isArray(data.data) ? data.data[0] : data.data;
+    const session = getKotakSession(userId);
+    if (!session) throw new Error('Kotak session not found. Please login again.');
 
+    const cleanBaseUrl = session.baseUrl.replace(/\/$/, '');
+    const res = await fetch(`${cleanBaseUrl}/quick/user/limits`, {
+      method: 'GET',
+      headers: {
+        'Auth': session.token, 'Sid': session.sid, 'neo-fin-key': 'neotradeapi'
+      }
+    });
+    
+    const rawText = await res.text();
+    
+    // ✅ Clean dirty JSON from Kotak
+    const jsonStart = rawText.indexOf('{');
+    const jsonEnd = rawText.lastIndexOf('}');
+    
+    if (jsonStart === -1 || jsonEnd === -1) {
+      throw new Error('Invalid response format from Kotak');
+    }
+    
+    const cleanJson = rawText.substring(jsonStart, jsonEnd + 1);
+    const data = JSON.parse(cleanJson);
+
+    if (data.stat !== 'Ok') {
+      throw new Error(data.emsg || data.message || 'Failed to fetch margins');
+    }
+
+    const limits = Array.isArray(data.data) ? data.data[0] : data.data;
+    
     return {
       success: true,
       availableCash: parseFloat(limits?.Net || 0),

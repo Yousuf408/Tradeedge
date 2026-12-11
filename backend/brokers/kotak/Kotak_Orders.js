@@ -60,15 +60,21 @@ export async function placeOrder(userId, order) {
                     ? order.product.toUpperCase() 
                     : 'MIS';
 
+       // ✅ Map our internal LMT/MKT to Kotak's expected L/M
+    let kotakType = 'M';
+    if (order.type?.toUpperCase() === 'LMT') kotakType = 'L';
+    if (order.type?.toUpperCase() === 'SL') kotakType = 'SL';
+    if (order.type?.toUpperCase() === 'SL-M') kotakType = 'SL-M';
+
     const payload = {
-      am: order.am || "NO",                    // <-- FIXED: Accepts AMO flag
+      am: order.am || "NO",
       dq: "0",                                 
       es: "nse_cm",                            
       mp: "0",                                 
       pc: product,                             
       pf: "N",                                 
       pr: String(order.price || "0"),          
-      pt: order.type?.toUpperCase() || "MKT",  
+      pt: kotakType, // ✅ Now sends 'L' for Limit and 'M' for Market
       qt: String(order.qty),                   
       rt: "DAY",                               
       tp: String(order.triggerPrice || "0"),   

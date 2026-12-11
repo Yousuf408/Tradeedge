@@ -186,14 +186,14 @@ async function updateBrokerStatus() {
         });
         const balData = await balRes.json();
         
-        if (balData.success) {
+               if (balData.success) {
           const balStr = '₹' + Number(balData.balance || 0).toLocaleString('en-IN');
           text.textContent = `${balData.broker} | ${balStr}`;
           if (sidebarBal) sidebarBal.textContent = balStr;
         } else {
-          // Fallback if balance fetch fails but broker is connected
+          // ✅ If fetch fails, show broker name and a dash instead of ₹0
           text.textContent = data.active_broker.toUpperCase();
-          if (sidebarBal) sidebarBal.textContent = '₹0';
+          if (sidebarBal) sidebarBal.textContent = '—';
         }
       } catch (e) {
         text.textContent = data.active_broker.toUpperCase();

@@ -14,7 +14,7 @@
 
 import express from 'express';
 import { placeOrder as placeKotakOrder, modifyOrder as modifyKotakOrder, getOrderBook as getKotakOrderBook } from './brokers/kotak/Kotak_Orders.js';
-import { calculateOrderMargin, getMargins } from './brokers/kotak/Kotak_Portfolio.js';
+import { calculateOrderMargin, getMargins, getHoldings, getPositions } from './brokers/kotak/Kotak_Portfolio.js';
 import { loginKotak, getKotakSession } from './brokers/kotak/Kotak_Auth.js';
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
@@ -522,6 +522,36 @@ export function registerWatchlistRoutes(app, deps) {
     }
   };
 
+   // ─── 6. PORTFOLIO DATA (Multi-Broker Support) ─────────────
+  router.get('/portfolio/data', auth, async (req, res) => {
+    try {
+      const username = getUser(req);
+      const broker = await getBroker(username);
+      
+      if (broker !== 'kotak') {
+        return res.json({ success: true, broker, positions: [], holdings: [], balance: 0 });
+      }
+
+      await ensureKotakSession(username, db);
+      
+      const [marginData, posData, holdData] = await Promise.all([
+        getMargins(username),
+        getPositions(username),
+        getHoldings(username)
+      ]);
+
+      res.json({
+        success: true,
+        broker: 'Kotak',
+        balance: marginData.success ? marginData.availableCash : 0,
+        positions: posData.success ? posData.positions : [],
+        holdings: holdData.success ? holdData.holdings : []
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
   app.use('/api/watchlist', router);
-  console.log('🎯 Watchlist routes mounted: /api/watchlist (Budgets + Modify + Status Sync + Pre-fire Check)');
+  console.log('🎯 Watchlist routes mounted: /api/watchlist (Budgets + Modify + Status Sync + Pre-fire Check + Portfolio)');
 }

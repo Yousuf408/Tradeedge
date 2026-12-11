@@ -450,7 +450,7 @@ export function registerWatchlistRoutes(app, deps) {
 
         const target = Number(order.target_price);
         const isBuy = order.side === 'BUY';
-        const triggered = isBuy ? (price <= target) : (price >= target);
+        const triggered = isBuy ? (price >= target) : (price <= target);
         if (!triggered) continue;
 
         console.log(`🎯 [Watchlist] TRIGGERED: ${order.sym} ${order.side} @ ₹${price} (Target: ₹${target}) for ${userId}`);

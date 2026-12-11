@@ -116,15 +116,6 @@ export function registerWatchlistRoutes(app, deps) {
     try {
       const username = getUser(req);
       
-      // ✅ Auto-remove old REJECTED, CANCELLED, and SKIPPED rows from previous days
-      await db.query(
-        `DELETE FROM manual_watchlist 
-         WHERE user_id = $1 
-           AND status IN ('REJECTED', 'CANCELLED', 'SKIPPED') 
-           AND created_at < CURRENT_DATE`,
-        [username]
-      );
-
       const { rows } = await db.query(
         `SELECT * FROM manual_watchlist WHERE user_id = $1 ORDER BY created_at DESC`,
         [username]

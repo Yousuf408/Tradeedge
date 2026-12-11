@@ -552,7 +552,7 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
-   // ─── 7. UNIVERSAL BROKER BALANCE ──────────────────────────
+    // ─── 7. UNIVERSAL BROKER BALANCE (For Header & Sidebar) ───
   router.get('/balance', auth, async (req, res) => {
     try {
       const username = getUser(req);
@@ -563,9 +563,11 @@ export function registerWatchlistRoutes(app, deps) {
       }
 
       await ensureKotakSession(username, db);
-      const m = await getMargins(username);
       
-      // ✅ If Kotak fails, return success: false instead of balance: 0
+      // ✅ USE THE EXACT SAME MARGIN API AS THE WATCHLIST
+      // We use a dummy stock (BHEL) to get the live available balance
+      const m = await calculateOrderMargin(username, 'BHEL-EQ', 1, 200, 'MIS', 'B');
+      
       if (!m.success) {
         return res.json({ success: false, error: m.error });
       }
@@ -573,7 +575,7 @@ export function registerWatchlistRoutes(app, deps) {
       res.json({ 
         success: true, 
         broker: 'KOTAK', 
-        balance: m.availableCash 
+        balance: m.availableBalance 
       });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });

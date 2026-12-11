@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Portfolio — TradeAlgo Pro</title>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  
+  <script>
+    (function() {
+      const saved = localStorage.getItem('ta_theme') || 'light';
+      document.documentElement.setAttribute('data-theme', saved);
+      if (document.body) document.body.setAttribute('data-theme', saved);
+    })();
+    window.addEventListener('storage', (e) => {
+      if (e.key === 'ta_theme') {
+        document.documentElement.setAttribute('data-theme', e.newValue);
+        document.body.setAttribute('data-theme', e.newValue);
+      }
+    });
+  </script>
+
+  <style>
+    :root {
+      --bg-main: #f4f6fc; --bg-card: #ffffff; --border: rgba(0,0,0,0.06);
+      --text-main: #0b1a33; --text-muted: #7e8fa3; --brand: #6C5CE7;
+      --success: #00b894; --danger: #e17055; --warning: #f39c12; --hover-bg: rgba(108,92,231,0.04);
+    }
+    [data-theme="dark"] {
+      --bg-main: #0b0a1a; --bg-card: #14122e; --border: rgba(255,255,255,0.08);
+      --text-main: #e8ebf5; --text-muted: #7a849e; --brand: #6C5CE7;
+      --success: #00b894; --danger: #e17055; --warning: #f39c12; --hover-bg: rgba(108,92,231,0.06);
+    }
+    
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Inter', sans-serif; }
+    body { background-color: var(--bg-main); color: var(--text-main); padding: 16px; font-size: 13px; transition: 0.3s; }
+    
+    .panel { background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 16px; overflow: hidden; }
+    .panel-head { padding: 14px 20px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 14px; display: flex; justify-content: space-between; align-items: center; }
+    
+    /* Tabs */
+    .tabs { display: flex; gap: 10px; padding: 0 20px; border-bottom: 1px solid var(--border); background: var(--bg-main); }
+    .tab-btn { padding: 12px 20px; background: none; border: none; color: var(--text-muted); font-weight: 600; font-size: 13px; cursor: pointer; border-bottom: 2px solid transparent; }
+    .tab-btn.active { color: var(--brand); border-bottom-color: var(--brand); }
+    
+    .table-wrap { overflow-x: auto; padding: 10px 20px 20px 20px; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th { background: var(--bg-main); color: var(--text-muted); font-size: 11px; font-weight: 600; padding: 12px; text-transform: uppercase; border-bottom: 1px solid var(--border); }
+    td { padding: 12px; border-bottom: 1px solid var(--border); }
+    tr:hover td { background: var(--hover-bg); }
+    
+    .sym { font-weight: 700; }
+    .pos { color: var(--success); }
+    .neg { color: var(--danger); }
+    
+    .btn { padding: 4px 10px; border-radius: 6px; border: none; font-weight: 600; cursor: pointer; font-size: 11px; transition: 0.2s; }
+    .btn-danger { background: var(--danger); color: white; }
+    .btn-ghost { background: var(--bg-main); color: var(--text-main); border: 1px solid var(--border); }
+    
+    /* Summary Strip */
+    .summary-strip { display: flex; gap: 24px; padding: 16px 20px; background: var(--bg-main); border-bottom: 1px solid var(--border); font-weight: 500; }
+    .summary-strip div span { font-weight: 700; margin-left: 6px; }
+  </style>
+</head>
+<body>
+
+  <div class="panel">
+    <div class="panel-head">
+      <span>💼 Portfolio (<span id="pBrokerName">Loading...</span>)</span>
+      <button class="btn btn-ghost" onclick="loadPortfolio()">🔄 Refresh</button>
+    </div>
+
+    <!-- Summary Strip -->
+    <div class="summary-strip">
+      <div>Total P&L: <span id="pTotalPnl" class="pos">₹0.00</span></div>
+      <div>Open Positions: <span id="pPosCount">0</span></div>
+      <div>Holdings: <span id="pHoldCount">0</span></div>
+    </div>
+
+    <!-- Tabs -->
+    <div class="tabs">
+      <button class="tab-btn active" id="tabPos" onclick="switchTab('pos')">Intraday & MTF Positions</button>
+      <button class="tab-btn" id="tabHold" onclick="switchTab('hold')">Delivery Holdings (CNC)</button>
+    </div>
+
+    <!-- Positions Table -->
+    <div id="sectionPos" class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Symbol</th>
+            <th>Product</th>
+            <th>Qty</th>
+            <th>Avg Price</th>
+            <th>LTP</th>
+            <th>P&L</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="posTbody">
+          <tr><td colspan="7" style="text-align:center; padding: 40px; color: var(--text-muted);">Loading positions...</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- Holdings Table (Hidden by default) -->
+    <div id="sectionHold" class="table-wrap" style="display: none;">
+      <table>
+        <thead>
+          <tr>
+            <th>Symbol</th>
+            <th>Qty</th>
+            <th>Avg Price</th>
+            <th>LTP</th>
+            <th>P&L</th>
+          </tr>
+        </thead>
+        <tbody id="holdTbody">
+          <tr><td colspan="5" style="text-align:center; padding: 40px; color: var(--text-muted);">Loading holdings...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <script src="portfolio.js"></script>
+</body>
+</html>

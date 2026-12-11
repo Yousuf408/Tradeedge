@@ -354,14 +354,15 @@ body.impersonating .main-col { padding-top:42px; }
       <li><a data-page="ai" title="AI Picks"><span class="ni">🧠</span><span class="nl">AI Picks</span></a></li>
     <li><a data-page="sectors" title="Sectors"><span class="ni">🏢</span><span class="nl">Sectors</span></a></li>
     <li><a data-page="btst" title="BTST Scanner"><span class="ni">🎯</span><span class="nl">BTST Scanner</span></a></li> <!-- ADD THIS LINE -->
-     <li><a data-page="watchlist" title="Manual Watchlist"><span class="ni">📋</span><span class="nl">Watchlist</span></a></li> <!-- NEW LINE -->
+         <li><a data-page="watchlist" title="Manual Watchlist"><span class="ni">📋</span><span class="nl">Watchlist</span></a></li> 
+     <li><a data-page="portfolio" title="Portfolio"><span class="ni">💼</span><span class="nl">Portfolio</span></a></li> <!-- NEW LINE -->
     <li class="admin-only" style="display:none"><a data-page="users" title="Users"><span class="ni">👥</span><span class="nl">Users</span></a></li>
     <li><a data-page="settings" title="Settings"><span class="ni">⚙️</span><span class="nl">Settings</span></a></li>
   </ul>
 
   <div class="nav-right">
     <span class="status"><span class="dot"></span><span class="nl">Live</span></span>
-    <span class="balance">₹1,24,500</span>
+    <span class="balance" id="sidebarBalance">₹0.00</span>
 
     <button id="themeToggleBtn" class="theme-toggle" onclick="toggleTheme()" title="Switch theme">
       <span id="themeIcon">🌙</span>
@@ -397,7 +398,7 @@ body.impersonating .main-col { padding-top:42px; }
   
   <!-- NEW: GLOBAL BROKER STATUS -->
   <button id="globalBrokerBtn" onclick="quickConnectBroker()" style="background: rgba(108,92,231,0.1); border: 1px solid var(--brand); color: var(--brand); padding: 6px 14px; border-radius: 20px; font-size: 12px; font-weight: 700; cursor: pointer; display: flex; align-items: center; gap: 6px; transition: 0.2s; margin-left: auto; flex-shrink: 0;">
-    <span id="globalBrokerDot">🔴</span> <span id="globalBrokerText">Connect Broker</span>
+    <span id="globalBrokerDot">🔴</span> <span id="globalBrokerText">KOTAK | ₹0.00</span>
   </button>
 </div>
 
@@ -415,9 +416,13 @@ body.impersonating .main-col { padding-top:42px; }
   <div id="page-btst" class="page">
     <iframe src="/btst.html" style="width:100%;height:calc(100vh - 76px);border:0;border-radius:12px;display:block;margin-top:-6px"></iframe>
   </div>
-  <!-- 5.0.2 — MANUAL WATCHLIST (standalone page in iframe) -->
+    <!-- 5.0.2 — MANUAL WATCHLIST (standalone page in iframe) -->
   <div id="page-watchlist" class="page">
     <iframe src="/watchlist.html" style="width:100%;height:calc(100vh - 76px);border:0;border-radius:12px;display:block;margin-top:-6px"></iframe>
+  </div>
+  <!-- 5.0.3 — PORTFOLIO (standalone page in iframe) -->
+  <div id="page-portfolio" class="page">
+    <iframe src="/portfolio.html" style="width:100%;height:calc(100vh - 76px);border:0;border-radius:12px;display:block;margin-top:-6px"></iframe>
   </div>
   <!-- 5.1 — SCREENER -->
    

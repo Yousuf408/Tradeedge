@@ -24,9 +24,22 @@ const $ = id => document.getElementById(id);
 const inr = n => '₹' + Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 });
 const moneyOrDash = (v, row) =>
   (v == null || (Number(v) === 0 && row && row.status === 'PENDING')) ? '—' : inr(v);
+const inr2 = n => '₹' + Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 
 let allStocks = []; 
 let livePrices = {}; // Stores latest LTPs from WebSocket
+const PRICE_CACHE_KEY = 'wl_last_prices_v1';
+let lastSeenPrices = {};   // token → last known LTP (survives reload: shows last close when WS is offline)
+try { lastSeenPrices = JSON.parse(localStorage.getItem(PRICE_CACHE_KEY) || '{}'); } catch (e) { lastSeenPrices = {}; }
+let priceDir = {};         // token → 'up' | 'down' for tick-over-tick coloring
+let persistTimer = null;
+function schedulePersist() {
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    try { localStorage.setItem(PRICE_CACHE_KEY, JSON.stringify(lastSeenPrices)); } catch (e) {}
+  }, 2000);
+}
+const fmtPrice = n => Number(n).toLocaleString('en-IN', { maximumFractionDigits: 2 });
 let lastRows = [];   // Last loaded watchlist rows (for edit modal)
 let editingId = null;
 
@@ -71,15 +84,15 @@ async function loadWatchlist() {
     const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
     
     const displayData = json.data.filter(r => {
-      const isFailed = ['REJECTED', 'CANCELLED', 'SKIPPED'].includes(r.status);
-      
-      const orderDate = new Date(r.created_at);
-      const orderStr = `${orderDate.getFullYear()}-${String(orderDate.getMonth() + 1).padStart(2, '0')}-${String(orderDate.getDate()).padStart(2, '0')}`;
-      
-      const isOld = orderStr < todayStr;
-      
-      if (isFailed && isOld) return false; // ✅ Hide old failed orders completely
-      return true; // Keep everything else
+      // ✅ REJECTED / SKIPPED: hidden permanently
+      if (r.status === 'REJECTED' || r.status === 'SKIPPED') return false;
+      // CANCELLED: only today's visible (older ones hidden, as before)
+      if (r.status === 'CANCELLED') {
+        const orderDate = new Date(r.created_at);
+        const orderStr = `${orderDate.getFullYear()}-${String(orderDate.getMonth() + 1).padStart(2, '0')}-${String(orderDate.getDate()).padStart(2, '0')}`;
+        return orderStr >= todayStr;
+      }
+      return true;
     });
 
     lastRows = displayData; // Update memory with only visible rows
@@ -91,13 +104,17 @@ async function loadWatchlist() {
       return;
     }
 
-    tbody.innerHTML = json.data.map(r => {
-      const currentLtp = livePrices[r.token] || '—';
+    tbody.innerHTML = displayData.map(r => {
+      // LTP: live tick → else last seen price (cached close) → else dash
+      const p = livePrices[r.token] ?? lastSeenPrices[r.token];
+      const dir = priceDir[r.token];
+      const ltpColor = dir === 'up' ? 'var(--success)' : dir === 'down' ? 'var(--danger)' : '';
+      const currentLtp = p == null ? '—' : (dir === 'up' ? '▲ ' : dir === 'down' ? '▼ ' : '') + fmtPrice(p);
       const title = r.rej_reason ? ` title="${r.rej_reason}"` : (r.fill_price ? ` title="Filled @ ₹${r.fill_price}"` : '');
       
       return `<tr>
         <td><span class="sym">${r.sym}</span></td>
-        <td id="ltp-${r.token}" style="font-weight:700">${currentLtp}</td>
+        <td id="ltp-${r.token}" style="font-weight:700${ltpColor ? '; color:' + ltpColor : ''}">${currentLtp}</td>
         <td class="${r.side === 'BUY' ? 'pos' : 'neg'}" style="font-weight:700">${r.side}</td>
         <td>₹${r.target_price}</td>
         <td>${r.qty}</td>
@@ -135,10 +152,10 @@ function renderMarginBox(json) {
   if (json.success && json.source === 'kotak') {
     $('marginInfo').style.display = 'flex';
     $('mLev').innerText = json.leverage;
-    $('mUser').innerText = '₹' + json.userMargin;
-    $('mBroker').innerText = '₹' + json.brokerMargin;
-    $('mTotal').innerText = '₹' + json.totalValue;
-    $('mAvail').innerText = '₹' + json.availableBalance;
+    $('mUser').innerText = inr2(json.userMargin);
+    $('mBroker').innerText = inr2(json.brokerMargin);
+    $('mTotal').innerText = inr2(json.totalValue);
+    $('mAvail').innerText = inr2(json.availableBalance);
 
     const src = $('mSrc');
     src.innerText = 'LIVE'; src.className = 'badge b-executed';
@@ -158,9 +175,7 @@ function renderMarginBox(json) {
   $('mLev').innerText = '—';
   $('mUser').innerText = '—';
   $('mBroker').innerText = '—';
-  $('mTotal').innerText = json.totalValue != null
-    ? '₹' + Number(json.totalValue).toLocaleString('en-IN', { maximumFractionDigits: 2 })
-    : '—';
+  $('mTotal').innerText = json.totalValue != null ? inr2(json.totalValue) : '—';
   $('mAvail').innerText = '—';
   $('mAvail').style.color = 'var(--text-muted)';
   console.warn('Real margin unavailable:', json.error || json.source);
@@ -177,8 +192,8 @@ async function checkMargin() {
   const stock = allStocks.find(s => s.sym === symInput);
   if (!stock) { $('marginInfo').style.display = 'none'; return; }
 
-  // Use live LTP if we have it, otherwise fallback to Target Price input
-  const currentLtp = livePrices[stock.token] || $('wPrice').value || 100;
+  // Use live LTP → cached last-seen price (closing when market closed) → Target Price input
+  const currentLtp = livePrices[stock.token] || lastSeenPrices[stock.token] || $('wPrice').value || 100;
 
   try {
     const res = await fetch(`${API}/api/watchlist/margin`, {
@@ -291,9 +306,9 @@ function openEdit(id) {
   $('eQty').value = row.qty;
   $('eSide').value = row.side;
   $('eProduct').value = row.product;
-  $('eUser').innerText = row.user_margin == null ? '—' : inr(row.user_margin);
-  $('eBroker').innerText = row.broker_margin == null ? '—' : inr(row.broker_margin);
-  $('eTotal').innerText = inr(row.total_value);
+  $('eUser').innerText = row.user_margin == null ? '—' : inr2(row.user_margin);
+  $('eBroker').innerText = row.broker_margin == null ? '—' : inr2(row.broker_margin);
+  $('eTotal').innerText = inr2(row.total_value);
   $('eWarn').style.display = 'none';
   $('editModal').style.display = 'flex';
   previewEditMargin();
@@ -322,13 +337,13 @@ function previewEditMargin() {
       if (!json.success) {
         $('eUser').innerText = '—';
         $('eBroker').innerText = '—';
-        $('eTotal').innerText = json.totalValue != null ? '₹' + json.totalValue : '—';
+        $('eTotal').innerText = json.totalValue != null ? inr2(json.totalValue) : '—';
         $('eWarn').style.display = 'none';
         return;
       }
-      $('eUser').innerText = '₹' + json.userMargin;
-      $('eBroker').innerText = '₹' + json.brokerMargin;
-      $('eTotal').innerText = '₹' + json.totalValue;
+      $('eUser').innerText = inr2(json.userMargin);
+      $('eBroker').innerText = inr2(json.brokerMargin);
+      $('eTotal').innerText = inr2(json.totalValue);
       $('eWarn').style.display = json.rmsValidated === false ? 'block' : 'none';
     } catch (e) { console.error('Edit margin preview failed:', e); }
   }, 400); // debounce
@@ -389,14 +404,22 @@ function connectSSE() {
       const data = JSON.parse(event.data);
       
       if (data.type === 'ltp' && data.ticks) {
-        // Update our local map of prices
-        Object.assign(livePrices, data.ticks);
-        
-        // Instantly update the LTP column for any matching rows
+        // Instantly update the LTP column with direction coloring
         for (const [tk, price] of Object.entries(data.ticks)) {
+          const prev = livePrices[tk] ?? lastSeenPrices[tk];
+          if (prev !== undefined && Number(price) !== Number(prev)) {
+            priceDir[tk] = Number(price) > Number(prev) ? 'up' : 'down';
+          }
+          lastSeenPrices[tk] = price;   // remembered across reloads → last close when WS offline
+          const dir = priceDir[tk];
           const el = $(`ltp-${tk}`);
-          if (el) el.innerText = price;
+          if (el) {
+            el.style.color = dir === 'up' ? 'var(--success)' : dir === 'down' ? 'var(--danger)' : '';
+            el.innerHTML = (dir === 'up' ? '▲ ' : dir === 'down' ? '▼ ' : '') + fmtPrice(price);
+          }
         }
+        Object.assign(livePrices, data.ticks);
+        schedulePersist();
       }
     } catch (e) {}
   };

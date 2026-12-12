@@ -70,6 +70,7 @@ export function registerWatchlistRoutes(app, deps) {
 
   // ─── HELPERS ─────────────────────────────────────────────
   const getUser = (req) => req.user?.username || req.user?.name || 'admin';
+  const fmt2 = v => (v == null || !isFinite(Number(v)) ? null : Number(v).toFixed(2));
 
   async function getBroker(username) {
     const { rows } = await db.query('SELECT active_broker FROM users WHERE username = $1', [username]);
@@ -85,30 +86,24 @@ export function registerWatchlistRoutes(app, deps) {
     return rows;
   }
 
-  // Budget bifurcation: User = own funds (real RMS), Broker = extra funding
+  // Budget bifurcation: User = own funds (REAL Kotak RMS ordMrgn), Broker = extra funding.
+  // NO estimates anywhere: when real margin is unavailable we store NULL and
+  // the /list backfill auto-heals the row as soon as Kotak responds again.
   async function computeBudgets(username, broker, sym, qty, price, product, side) {
     const totalValue = Number(price) * Number(qty);
-    let userMargin = 0;
-    let marginSource = 'estimated';
 
     if (broker === 'kotak') {
       await ensureKotakSession(username, db);
       const m = await calculateOrderMargin(username, sym, qty, price, product, side || 'B');
-      if (m.success) {
-        userMargin = m.requiredMargin;
-        marginSource = 'kotak';
-      } else {
-        console.error(`❌ [Watchlist] Budget calc fell back to estimate for ${sym}: ${m.error}`);
+      if (m.success && m.marginAvailable && Number(m.requiredMargin) > 0) {
+        const userMargin = Number(m.requiredMargin);
+        return { userMargin, brokerMargin: Math.max(0, totalValue - userMargin), totalValue, marginSource: 'kotak' };
       }
+      console.error(`❌ [Watchlist] Real margin unavailable for ${sym}: ${m.error || 'Kotak sent no usable margin'} — storing NULL, auto-heals on next load`);
+      return { userMargin: null, brokerMargin: null, totalValue, marginSource: 'unavailable' };
     }
-    if (marginSource !== 'kotak') {
-      let lev = 1;
-      if (product === 'MIS') lev = 5;
-      if (product === 'MTF') lev = 3.3;
-      userMargin = totalValue / lev;
-    }
-    const brokerMargin = Math.max(0, totalValue - userMargin);
-    return { userMargin, brokerMargin, totalValue, marginSource };
+    // Non-Kotak broker: no real margin feed exists — never fabricate numbers
+    return { userMargin: null, brokerMargin: null, totalValue, marginSource: 'unavailable' };
   }
 
   // ─── 1. FETCH WATCHLIST ──────────────────────────────────
@@ -131,12 +126,13 @@ export function registerWatchlistRoutes(app, deps) {
         for (const r of zeroRows) {
           try {
             const b = await computeBudgets(username, broker, r.sym, r.qty, r.target_price, r.product, r.side);
+            if (b.marginSource !== 'kotak') continue; // keep NULL — retry on next load
             await db.query(
               `UPDATE manual_watchlist SET user_margin = $1, broker_margin = $2, total_value = $3 WHERE id = $4`,
               [b.userMargin.toFixed(2), b.brokerMargin.toFixed(2), b.totalValue.toFixed(2), r.id]
             );
             r.user_margin = b.userMargin; r.broker_margin = b.brokerMargin; r.total_value = b.totalValue;
-          } catch (e) { /* leave as zero if broker unavailable */ }
+          } catch (e) { /* leave as NULL if broker unavailable */ }
         }
       }
 
@@ -166,61 +162,43 @@ export function registerWatchlistRoutes(app, deps) {
         );
         console.log(`⏱️ [Margin] ${sym} ${product}: total=${Date.now() - t0}ms (session=${t1 - t0}ms, token+api=${Date.now() - t1}ms)`);
 
-        if (marginRes.success) {
-          const lev = (totalValue / (marginRes.requiredMargin || 1)).toFixed(1);
-          const brokerMargin = Math.max(0, totalValue - marginRes.requiredMargin);
+        if (marginRes.success && marginRes.marginAvailable && Number(marginRes.requiredMargin) > 0) {
+          const userMargin = Number(marginRes.requiredMargin);   // real RMS ordMrgn
+          const lev = (totalValue / userMargin).toFixed(1);
+          const brokerMargin = Math.max(0, totalValue - userMargin);
 
           return res.json({
             success: true,
             source: 'kotak',                 // ✅ REAL-TIME broker margin
-            requiredMargin: marginRes.requiredMargin.toFixed(2),
-            availableBalance: marginRes.availableBalance.toFixed(2),
+            requiredMargin: userMargin.toFixed(2),
+            availableBalance: Number(marginRes.availableBalance).toFixed(2),
             leverage: lev + 'x',
-            userMargin: marginRes.requiredMargin.toFixed(2),
+            userMargin: userMargin.toFixed(2),
             brokerMargin: brokerMargin.toFixed(2),
             totalValue: totalValue.toFixed(2),
             rmsValidated: marginRes.rmsValidated,
-            insufficientFunds: marginRes.insufficientFunds.toFixed(2),
+            insufficientFunds: Number(marginRes.insufficientFunds).toFixed(2),
             token: marginRes.token
           });
         }
 
-        // Kotak failed → never pass fixed margin off as real
-        console.error(`❌ [Watchlist] Real margin failed for ${sym}: ${marginRes.error}`);
-        let lev = 1;
-        if (product === 'MIS') lev = 5;
-        if (product === 'MTF') lev = 3.3;
-        const estUser = totalValue / lev;
-
+        // No real margin → honest error, frontend auto-retries. NEVER estimates.
+        console.error(`❌ [Watchlist] Real margin failed for ${sym}: ${marginRes.error || 'Kotak sent no usable margin'}`);
         return res.json({
           success: false,
           source: 'kotak_error',
-          error: marginRes.error,
-          estimate: {
-            requiredMargin: estUser.toFixed(2),
-            availableBalance: '0.00',
-            leverage: lev + 'x',
-            userMargin: estUser.toFixed(2),
-            brokerMargin: Math.max(0, totalValue - estUser).toFixed(2),
-            totalValue: totalValue.toFixed(2)
-          }
+          retry: true,
+          error: marginRes.error || 'Kotak returned no usable margin data',
+          totalValue: totalValue.toFixed(2)
         });
       }
 
-      // Paper / non-Kotak broker → approximate, clearly flagged
-      let lev = 1;
-      if (product === 'MIS') lev = 5;
-      if (product === 'MTF') lev = 3.3;
-      const userMargin = totalValue / lev;
-
+      // Paper / non-Kotak broker → no real margin feed exists
       res.json({
-        success: true,
-        source: 'estimated',                 // ⚠️ NOT real-time
-        requiredMargin: userMargin.toFixed(2),
-        availableBalance: "0.00",
-        leverage: lev + 'x',
-        userMargin: userMargin.toFixed(2),
-        brokerMargin: Math.max(0, totalValue - userMargin).toFixed(2),
+        success: false,
+        source: 'no_real_margin',
+        retry: false,
+        error: 'Real margin is available only with the Kotak broker',
         totalValue: totalValue.toFixed(2)
       });
     } catch (err) {
@@ -261,11 +239,11 @@ export function registerWatchlistRoutes(app, deps) {
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          RETURNING *`,
         [username, sym, token, target_price, qty, finalSide, finalProduct,
-         b.userMargin.toFixed(2), b.brokerMargin.toFixed(2), b.totalValue.toFixed(2)]
+         fmt2(b.userMargin), fmt2(b.brokerMargin), b.totalValue.toFixed(2)]
       );
 
       await refreshPending(username);
-      console.log(`💰 [Watchlist] Added ${sym}: User ₹${b.userMargin.toFixed(0)} | Broker ₹${b.brokerMargin.toFixed(0)} | Total ₹${b.totalValue.toFixed(0)} (${b.marginSource})`);
+      console.log(`💰 [Watchlist] Added ${sym}: User ${b.userMargin == null ? '—' : '₹' + b.userMargin.toFixed(0)} | Broker ${b.brokerMargin == null ? '—' : '₹' + b.brokerMargin.toFixed(0)} | Total ₹${b.totalValue.toFixed(0)} (${b.marginSource})`);
 
       res.json({ success: true, data: rows[0] });
     } catch (err) {
@@ -303,10 +281,10 @@ export function registerWatchlistRoutes(app, deps) {
                user_margin = $5, broker_margin = $6, total_value = $7, modified_at = NOW()
            WHERE id = $8 AND user_id = $9 RETURNING *`,
           [newPrice, newQty, newSide, newProduct,
-           b.userMargin.toFixed(2), b.brokerMargin.toFixed(2), b.totalValue.toFixed(2), id, username]
+           fmt2(b.userMargin), fmt2(b.brokerMargin), b.totalValue.toFixed(2), id, username]
         );
         await refreshPending(username);
-        console.log(`✏️ [Watchlist] Modified #${id}: User ₹${b.userMargin.toFixed(0)} | Broker ₹${b.brokerMargin.toFixed(0)} | Total ₹${b.totalValue.toFixed(0)}`);
+        console.log(`✏️ [Watchlist] Modified #${id}: User ${b.userMargin == null ? '—' : '₹' + b.userMargin.toFixed(0)} | Broker ${b.brokerMargin == null ? '—' : '₹' + b.brokerMargin.toFixed(0)} | Total ₹${b.totalValue.toFixed(0)}`);
         return res.json({ success: true, data: upd[0], marginSource: b.marginSource });
       }
 
@@ -333,7 +311,7 @@ export function registerWatchlistRoutes(app, deps) {
                user_margin = $5, broker_margin = $6, total_value = $7, modified_at = NOW()
            WHERE id = $8 AND user_id = $9 RETURNING *`,
           [newPrice, newQty, newSide, newProduct,
-           b.userMargin.toFixed(2), b.brokerMargin.toFixed(2), b.totalValue.toFixed(2), id, username]
+           fmt2(b.userMargin), fmt2(b.brokerMargin), b.totalValue.toFixed(2), id, username]
         );
         return res.json({ success: true, data: upd[0], marginSource: b.marginSource });
       }
@@ -477,18 +455,27 @@ export function registerWatchlistRoutes(app, deps) {
 
             if (result.success) {
               order.status = 'EXECUTED';
-               // Calculate proportional margin for the DB based on saved order data
-              const scaledUser = Number(order.user_margin) * (fireQty / Math.max(1, Number(order.qty)));
               const totalVal = fireQty * price;
-               
+
+              // Prefer a FRESH real margin at the trigger price; fall back to
+              // proportional scaling of the stored snapshot only if Kotak is down.
+              let userMargin = null;
+              try {
+                const b = await computeBudgets(userId, broker, order.sym, fireQty, price, order.product, order.side);
+                if (b.marginSource === 'kotak') userMargin = b.userMargin;
+              } catch (e) { /* keep fallback below */ }
+              if (userMargin == null) {
+                userMargin = Number(order.user_margin || 0) * (fireQty / Math.max(1, Number(order.qty)));
+              }
+
               console.log(`✅ [Watchlist] Kotak Order Placed: ${result.orderId}`);
               await db.query(
                 `UPDATE manual_watchlist
                  SET status = 'EXECUTED', executed_at = NOW(), order_id = $1,
                      qty = $2, user_margin = $3, broker_margin = $4, total_value = $5
                  WHERE id = $6`,
-                [result.orderId, fireQty, scaledUser.toFixed(2),
-                 Math.max(0, totalVal - scaledUser).toFixed(2), totalVal.toFixed(2), order.id]
+                [result.orderId, fireQty, userMargin.toFixed(2),
+                 Math.max(0, totalVal - userMargin).toFixed(2), totalVal.toFixed(2), order.id]
               );
                        } else {
               console.error(`❌ [Watchlist] Kotak Order Failed, skipping: ${result.error}`);
@@ -567,16 +554,17 @@ export function registerWatchlistRoutes(app, deps) {
       // ✅ USE THE EXACT SAME MARGIN API AS THE WATCHLIST
       // We use a dummy stock (BHEL) to get the live available balance
       const m = await calculateOrderMargin(username, 'BHEL-EQ', 1, 200, 'MIS', 'B');
-      
-      if (!m.success) {
-        return res.json({ success: false, error: m.error });
+
+      if (m.success) {
+        return res.json({ success: true, broker: 'KOTAK', balance: m.availableBalance });
       }
 
-      res.json({ 
-        success: true, 
-        broker: 'KOTAK', 
-        balance: m.availableBalance 
-      });
+      // Fallback: /quick/user/limits (same available cash, no order context)
+      const lim = await getMargins(username);
+      if (lim.success) {
+        return res.json({ success: true, broker: 'KOTAK', balance: lim.availableCash });
+      }
+      return res.json({ success: false, error: m.error });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }

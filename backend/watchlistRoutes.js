@@ -18,6 +18,7 @@ import { calculateOrderMargin, getMargins, getHoldings, getPositions } from './b
 import { loginKotak, getKotakSession } from './brokers/kotak/Kotak_Auth.js';
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
+const marginCheckCooldown = new Map(); // Map<rowId, lastKotakAttemptMs> — never hammer Kotak
 
 // Helper to auto-login if server restarted
 async function ensureKotakSession(userId, db) {
@@ -119,24 +120,41 @@ export function registerWatchlistRoutes(app, deps) {
       const pendingOrders = rows.filter(r => r.status === 'PENDING');
       activeWatchlist.set(username, pendingOrders);
 
-      // One-time backfill: PENDING rows created before the budget columns (₹0)
-      const zeroRows = pendingOrders.filter(r => !Number(r.user_margin));
-      if (zeroRows.length) {
-        const broker = await getBroker(username);
-        for (const r of zeroRows) {
-          try {
-            const b = await computeBudgets(username, broker, r.sym, r.qty, r.target_price, r.product, r.side);
-            if (b.marginSource !== 'kotak') continue; // keep NULL — retry on next load
-            await db.query(
-              `UPDATE manual_watchlist SET user_margin = $1, broker_margin = $2, total_value = $3 WHERE id = $4`,
-              [b.userMargin.toFixed(2), b.brokerMargin.toFixed(2), b.totalValue.toFixed(2), r.id]
-            );
-            r.user_margin = b.userMargin; r.broker_margin = b.brokerMargin; r.total_value = b.totalValue;
-          } catch (e) { /* leave as NULL if broker unavailable */ }
-        }
-      }
+      // ✅ Serve INSTANTLY from DB. Rows that already have saved margins are
+      // NOT re-asked from Kotak ever (that was the re-login slowness). Only
+      // rows with missing margins are refreshed in the BACKGROUND — parallel,
+      // throttled — and the response is sent first, so the table renders fast.
+      const hasSavedMargins = r =>
+        r.user_margin != null && r.broker_margin != null && Number(r.user_margin) > 0;
+      const missingRows = pendingOrders.filter(r => !hasSavedMargins(r));
 
-      res.json({ success: true, data: rows });
+      res.json({ success: true, data: rows }); // ← respond FIRST, never block
+
+      if (missingRows.length) {
+        (async () => {
+          const broker = await getBroker(username);
+          if (broker !== 'kotak') return;
+          const CONCURRENCY = 4;
+          const run = async (r) => {
+            const last = marginCheckCooldown.get(r.id) || 0;
+            if (Date.now() - last < 120000) return; // 1 Kotak try / 2 min per row
+            marginCheckCooldown.set(r.id, Date.now());
+            try {
+              const b = await computeBudgets(username, broker, r.sym, r.qty, r.target_price, r.product, r.side);
+              if (b.marginSource !== 'kotak') return; // leave NULL — retried on a later load
+              await db.query(
+                `UPDATE manual_watchlist SET user_margin = $1, broker_margin = $2, total_value = $3 WHERE id = $4`,
+                [b.userMargin.toFixed(2), b.brokerMargin.toFixed(2), b.totalValue.toFixed(2), r.id]
+              );
+              console.log(`🧾 [Watchlist] Margin cached in DB for #${r.id} ${r.sym}: User ₹${b.userMargin.toFixed(0)} | Broker ₹${b.brokerMargin.toFixed(0)}`);
+            } catch (e) { /* stays NULL, retried later */ }
+          };
+          const queue = [...missingRows];
+          await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, async () => {
+            while (queue.length) await run(queue.shift());
+          }));
+        })().catch(e => console.error('Background margin backfill failed:', e.message));
+      }
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }

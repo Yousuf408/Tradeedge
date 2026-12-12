@@ -125,7 +125,7 @@ export function registerWatchlistRoutes(app, deps) {
       activeWatchlist.set(username, pendingOrders);
 
       // One-time backfill: PENDING rows created before the budget columns (₹0)
-      const zeroRows = pendingOrders.filter(r => !Number(r.user_margin) && !Number(r.total_value));
+      const zeroRows = pendingOrders.filter(r => !Number(r.user_margin));
       if (zeroRows.length) {
         const broker = await getBroker(username);
         for (const r of zeroRows) {
@@ -490,12 +490,12 @@ export function registerWatchlistRoutes(app, deps) {
                 [result.orderId, fireQty, scaledUser.toFixed(2),
                  Math.max(0, totalVal - scaledUser).toFixed(2), totalVal.toFixed(2), order.id]
               );
-            } else {
+                       } else {
               console.error(`❌ [Watchlist] Kotak Order Failed, skipping: ${result.error}`);
-              order.status = 'SKIPPED'; // ✅ Single attempt: mark as SKIPPED
-              // ✅ Update DB so it remembers it failed and doesn't retry
+              order.status = 'SKIPPED'; 
+              // ✅ Update DB with SKIPPED status and broker_status
               await db.query(
-                `UPDATE manual_watchlist SET status = 'SKIPPED', rej_reason = $1 WHERE id = $2`,
+                `UPDATE manual_watchlist SET status = 'SKIPPED', broker_status = 'rejected', rej_reason = $1 WHERE id = $2`,
                 [result.error, order.id]
               );
             }
@@ -508,15 +508,15 @@ export function registerWatchlistRoutes(app, deps) {
               [order.id]
             );
           }
-              } catch (e) {
+                    } catch (e) {
           console.error(`❌ [Watchlist] Error:`, e.message);
           order.status = 'SKIPPED';
+          // ✅ Update DB with SKIPPED status and broker_status
           await db.query(
-            `UPDATE manual_watchlist SET status = 'SKIPPED', rej_reason = $1 WHERE id = $2`, 
+            `UPDATE manual_watchlist SET status = 'SKIPPED', broker_status = 'skipped', rej_reason = $1 WHERE id = $2`, 
             [e.message, order.id]
           );
         }
-
         orders.splice(i, 1);
       }
     }

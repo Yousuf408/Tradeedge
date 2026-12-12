@@ -12,6 +12,26 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { getKotakSession } from './Kotak_Auth.js';
 
+// ─── Resilient fetch: timeout + auto-retry on transient network errors ───
+// The Kotak gateway intermittently drops sockets (undici "fetch failed") and
+// can answer 429/502/503/504 (per official docs). Retry before giving up.
+async function fetchWithRetry(url, options = {}, { retries = 2, timeoutMs = 8000, label = '' } = {}) {
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
+      if (res.status === 429 || res.status >= 500) throw new Error(`Kotak HTTP ${res.status}`);
+      return res;
+    } catch (e) {
+      lastErr = e;
+      const why = e?.cause?.code || e?.name || e?.message || 'fetch failed';
+      console.warn(`⚠️ [Kotak] ${label} attempt ${attempt + 1}/${retries + 1} failed (${why})${attempt < retries ? ' — retrying…' : ''}`);
+      if (attempt < retries) await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
+    }
+  }
+  throw lastErr;
+}
+
 // Helper for GET requests
 async function kotakGet(userId, endpoint) {
   const session = getKotakSession(userId);
@@ -42,12 +62,12 @@ export async function getMargins(userId) {
     if (!session) throw new Error('Kotak session not found. Please login again.');
 
     const cleanBaseUrl = session.baseUrl.replace(/\/$/, '');
-    const res = await fetch(`${cleanBaseUrl}/quick/user/limits`, {
+    const res = await fetchWithRetry(`${cleanBaseUrl}/quick/user/limits`, {
       method: 'GET',
       headers: {
         'Auth': session.token, 'Sid': session.sid, 'neo-fin-key': 'neotradeapi'
       }
-    });
+    }, { retries: 2, timeoutMs: 8000, label: 'limits' });
     
     const rawText = await res.text();
     if (!rawText || rawText.trim() === '') return { success: false, error: 'Empty response' };
@@ -280,8 +300,15 @@ export async function resolveKotakToken(sym, es = 'nse_cm') {
    Endpoint : POST <baseUrl>/quick/user/check-margin
    Payload  : jData = { brkName, brnchId, exSeg, prc, prcTp,
                         prod, qty, tok, trnsTp }
-   Response : FLAT JSON { reqdMrgn, avlMrgn, avlCash, ordMrgn,
-                        insufFund, rmsVldtd, stat, stCode }
+   Response : { data: { avlCash, avlMrgn, insufFund, ordMrgn, reqdMrgn,
+                        mrgnUsd, totMrgnUsd, rmsVldtd, stat, stCode } }
+   Field semantics (official Kotak Neo docs + observed RMS behaviour):
+     ordMrgn              = margin blocked for THIS order  ← the real "user margin"
+     totMrgnUsd-mrgnUsd   = cross-check for this order's margin slice
+     reqdMrgn             = ADDITIONAL funds still required (shortfall).
+                            It is 0 whenever available cash already covers the
+                            order — it is NOT the order margin. (The old code
+                            read this field first, hence "User Margin ₹0".)
    Works for MIS (intraday), MTF, CNC, NRML — real RMS margin,
    not fixed 5x / 3.3x leverage.
    ============================================================ */
@@ -312,7 +339,7 @@ export async function calculateOrderMargin(userId, sym, qty, price, product, sid
     const cleanBaseUrl = session.baseUrl.replace(/\/$/, '');
     const url = `${cleanBaseUrl}/quick/user/check-margin`;
 
-    const res = await fetch(url, {
+    const res = await fetchWithRetry(url, {
       method: 'POST',
       headers: {
         'accept': 'application/json',
@@ -322,7 +349,7 @@ export async function calculateOrderMargin(userId, sym, qty, price, product, sid
         'Content-Type': 'application/x-www-form-urlencoded'
       },
       body: new URLSearchParams({ jData: JSON.stringify(payload) })
-    });
+    }, { retries: 2, timeoutMs: 8000, label: `check-margin ${sym}` });
 
     const rawText = await res.text();
     console.log(`⏱️ [Kotak] check-margin ${sym}: token=${tTok1 - tTok0}ms api=${Date.now() - tTok1}ms`);
@@ -344,19 +371,46 @@ export async function calculateOrderMargin(userId, sym, qty, price, product, sid
       throw new Error(data.emsg || `Margin calc failed from Kotak (stCode ${data.stCode})`);
     }
 
-    // Official response is flat; tolerate a {data:{...}} wrapper just in case
-    const m = (data.data && typeof data.data === 'object') ? { ...data, ...data.data } : data;
+    // Official response wraps the fields in `data` (tolerate flat/array too)
+    let m = data;
+    if (Array.isArray(data.data) && data.data[0]) m = { ...data, ...data.data[0] };
+    else if (data.data && typeof data.data === 'object') m = { ...data, ...data.data };
 
-    const requiredMargin = parseFloat(m.reqdMrgn ?? m.ordMrgn ?? 0);
-    const availableBalance = parseFloat(m.avlCash ?? m.avlMrgn ?? 0);
+    const num = v => { const n = parseFloat(v); return isFinite(n) ? n : NaN; };
+    const orderMargin = num(m.ordMrgn);                                  // THIS order's blocked margin
+    const marginSlice = (isFinite(num(m.totMrgnUsd)) && isFinite(num(m.mrgnUsd)))
+      ? Math.max(0, num(m.totMrgnUsd) - num(m.mrgnUsd))                  // cross-check
+      : NaN;
+    const shortfall = num(m.reqdMrgn);                                   // additional funds needed ONLY
+    const availableBalance = isFinite(num(m.avlCash)) ? num(m.avlCash)
+                       : (isFinite(num(m.avlMrgn)) ? num(m.avlMrgn) : 0);
+
+    // Real margin for this order = ordMrgn, fallback totMrgnUsd-mrgnUsd.
+    let requiredMargin = (isFinite(orderMargin) && orderMargin > 0) ? orderMargin
+                       : ((isFinite(marginSlice) && marginSlice > 0) ? marginSlice : NaN);
+
+    // Sanity: a BUY MIS/MTF/NRML order can never legitimately block ₹0.
+    // If Kotak replies Ok without usable margin fields, flag it (and log the
+    // raw body once) instead of silently treating 0 as a real margin.
+    const needsMargin = ['MIS', 'MTF', 'NRML'].includes(String(product).toUpperCase())
+                        && Number(qty) > 0 && Number(price) > 0;
+    if (!isFinite(requiredMargin) && !needsMargin) {
+      requiredMargin = isFinite(orderMargin) ? orderMargin : 0;          // e.g. CNC sell vs holdings
+    }
+    const marginAvailable = !(needsMargin && !isFinite(requiredMargin));
+    if (!marginAvailable) {
+      console.warn(`⚠️ [Kotak] check-margin ${sym}: stat=Ok but no usable order-margin (ordMrgn=${m.ordMrgn}, totMrgnUsd=${m.totMrgnUsd}, mrgnUsd=${m.mrgnUsd}, reqdMrgn=${m.reqdMrgn}). Raw: ${rawText.substring(0, 400)}`);
+    }
 
     return {
       success: true,
-      requiredMargin,                       // net required margin (RMS)
+      marginAvailable,                      // false = Kotak sent no usable margin
+      requiredMargin: marginAvailable ? requiredMargin : null,  // real RMS order margin
       availableBalance,                     // total cash available
-      availableMargin: parseFloat(m.avlMrgn ?? 0),
-      orderMargin: parseFloat(m.ordMrgn ?? 0),
-      insufficientFunds: parseFloat(m.insufFund ?? 0),
+      additionalRequired: isFinite(shortfall) ? shortfall : 0,  // reqdMrgn = shortfall only
+      availableMargin: isFinite(num(m.avlMrgn)) ? num(m.avlMrgn) : 0,
+      orderMargin: isFinite(orderMargin) ? orderMargin : 0,
+      insufficientFunds: isFinite(num(m.insufFund)) ? num(m.insufFund) : 0,
       rmsValidated: m.rmsVldtd === 'OK',    // false = not enough funds
       token: tok,
       raw: m

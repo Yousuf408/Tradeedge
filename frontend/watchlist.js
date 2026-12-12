@@ -22,6 +22,8 @@ const getToken = () => {
 
 const $ = id => document.getElementById(id);
 const inr = n => '₹' + Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 });
+const moneyOrDash = (v, row) =>
+  (v == null || (Number(v) === 0 && row && row.status === 'PENDING')) ? '—' : inr(v);
 
 let allStocks = []; 
 let livePrices = {}; // Stores latest LTPs from WebSocket
@@ -100,8 +102,8 @@ async function loadWatchlist() {
         <td>₹${r.target_price}</td>
         <td>${r.qty}</td>
         <td>${r.product}</td>
-        <td style="font-weight:600">${inr(r.user_margin)}</td>
-        <td style="font-weight:600; color: var(--brand)">${inr(r.broker_margin)}</td>
+        <td style="font-weight:600">${moneyOrDash(r.user_margin, r)}</td>
+        <td style="font-weight:600; color: var(--brand)">${moneyOrDash(r.broker_margin, r)}</td>
         <td style="font-weight:600">${inr(r.total_value)}</td>
                <td>
           <span class="badge ${badgeFor(r.status)}"${title}>${r.status}</span>
@@ -124,26 +126,45 @@ async function loadWatchlist() {
 }
 
 // ─── 3. CALCULATE MARGIN (Dynamic from Kotak) ─────────────
+let marginRetryTimer = null;
+
 function renderMarginBox(json) {
-  const d = json.success ? json : (json.estimate || null);
-  if (!d) { $('marginInfo').style.display = 'none'; return; }
+  clearTimeout(marginRetryTimer);
 
-  $('marginInfo').style.display = 'flex';
-  $('mLev').innerText = d.leverage;
-  $('mUser').innerText = '₹' + d.userMargin;
-  $('mBroker').innerText = '₹' + d.brokerMargin;
-  $('mTotal').innerText = '₹' + d.totalValue;
-  $('mAvail').innerText = '₹' + d.availableBalance;
+  // ✅ REAL Kotak margin only — never estimates, never zero-as-real
+  if (json.success && json.source === 'kotak') {
+    $('marginInfo').style.display = 'flex';
+    $('mLev').innerText = json.leverage;
+    $('mUser').innerText = '₹' + json.userMargin;
+    $('mBroker').innerText = '₹' + json.brokerMargin;
+    $('mTotal').innerText = '₹' + json.totalValue;
+    $('mAvail').innerText = '₹' + json.availableBalance;
 
-  const src = $('mSrc');
-  if (json.source === 'kotak') { src.innerText = 'LIVE'; src.className = 'badge b-executed'; }
-  else { src.innerText = 'EST'; src.className = 'badge b-pending'; }
+    const src = $('mSrc');
+    src.innerText = 'LIVE'; src.className = 'badge b-executed';
 
-  if (Number(d.availableBalance) > 0 && Number(d.availableBalance) < Number(d.userMargin)) {
-    $('mAvail').style.color = 'var(--danger)';
-  } else {
-    $('mAvail').style.color = 'var(--success)';
+    if (Number(json.availableBalance) > 0 && Number(json.availableBalance) < Number(json.userMargin)) {
+      $('mAvail').style.color = 'var(--danger)';
+    } else {
+      $('mAvail').style.color = 'var(--success)';
+    }
+    return;
   }
+
+  // ❌ No real margin → honest error state + auto retry (no fake numbers)
+  $('marginInfo').style.display = 'flex';
+  const src = $('mSrc');
+  src.innerText = 'ERR'; src.className = 'badge b-rejected';
+  $('mLev').innerText = '—';
+  $('mUser').innerText = '—';
+  $('mBroker').innerText = '—';
+  $('mTotal').innerText = json.totalValue != null
+    ? '₹' + Number(json.totalValue).toLocaleString('en-IN', { maximumFractionDigits: 2 })
+    : '—';
+  $('mAvail').innerText = '—';
+  $('mAvail').style.color = 'var(--text-muted)';
+  console.warn('Real margin unavailable:', json.error || json.source);
+  if (json.retry) marginRetryTimer = setTimeout(checkMargin, 5000);
 }
 
 async function checkMargin() {
@@ -177,7 +198,7 @@ async function checkMargin() {
     
     const json = await res.json();
     renderMarginBox(json);
-    if (!json.success && json.error) console.warn('Margin estimate only:', json.error);
+    if (!json.success && json.error) console.warn('Real margin unavailable (auto-retry):', json.error);
   } catch (err) {
     console.error('Margin check failed:', err);
   }
@@ -270,8 +291,8 @@ function openEdit(id) {
   $('eQty').value = row.qty;
   $('eSide').value = row.side;
   $('eProduct').value = row.product;
-  $('eUser').innerText = inr(row.user_margin);
-  $('eBroker').innerText = inr(row.broker_margin);
+  $('eUser').innerText = row.user_margin == null ? '—' : inr(row.user_margin);
+  $('eBroker').innerText = row.broker_margin == null ? '—' : inr(row.broker_margin);
   $('eTotal').innerText = inr(row.total_value);
   $('eWarn').style.display = 'none';
   $('editModal').style.display = 'flex';
@@ -298,13 +319,17 @@ function previewEditMargin() {
         body: JSON.stringify({ sym: row.sym, qty, ltp: price, product: $('eProduct').value, side: $('eSide').value })
       });
       const json = await res.json();
-      const d = json.success ? json : json.estimate;
-      if (!d) return;
-      $('eUser').innerText = '₹' + d.userMargin;
-      $('eBroker').innerText = '₹' + d.brokerMargin;
-      $('eTotal').innerText = '₹' + d.totalValue;
-      const short = json.success && json.rmsValidated === false;
-      $('eWarn').style.display = short ? 'block' : 'none';
+      if (!json.success) {
+        $('eUser').innerText = '—';
+        $('eBroker').innerText = '—';
+        $('eTotal').innerText = json.totalValue != null ? '₹' + json.totalValue : '—';
+        $('eWarn').style.display = 'none';
+        return;
+      }
+      $('eUser').innerText = '₹' + json.userMargin;
+      $('eBroker').innerText = '₹' + json.brokerMargin;
+      $('eTotal').innerText = '₹' + json.totalValue;
+      $('eWarn').style.display = json.rmsValidated === false ? 'block' : 'none';
     } catch (e) { console.error('Edit margin preview failed:', e); }
   }, 400); // debounce
 }

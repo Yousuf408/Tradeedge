@@ -62,14 +62,21 @@ async function loadWatchlist() {
     });
        const json = await res.json();
     
-    if (!json.success) throw new Error(json.error);
+      if (!json.success) throw new Error(json.error);
 
-    // ✅ Filter out old failed orders from previous days on the frontend
-    const todayStr = new Date().toDateString();
+    // ✅ Strict Date Filtering (Local Timezone YYYY-MM-DD)
+    const now = new Date();
+    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    
     const displayData = json.data.filter(r => {
       const isFailed = ['REJECTED', 'CANCELLED', 'SKIPPED'].includes(r.status);
-      const isOld = new Date(r.created_at).toDateString() !== todayStr;
-      if (isFailed && isOld) return false; // Hide old failed orders
+      
+      const orderDate = new Date(r.created_at);
+      const orderStr = `${orderDate.getFullYear()}-${String(orderDate.getMonth() + 1).padStart(2, '0')}-${String(orderDate.getDate()).padStart(2, '0')}`;
+      
+      const isOld = orderStr < todayStr;
+      
+      if (isFailed && isOld) return false; // ✅ Hide old failed orders completely
       return true; // Keep everything else
     });
 
@@ -77,6 +84,7 @@ async function loadWatchlist() {
 
     const tbody = $('wTbody');
     if (displayData.length === 0) {
+       
        tbody.innerHTML = `<tr><td colspan="11" style="text-align:center; padding: 40px; color: var(--text-muted);">No orders in watchlist.</td></tr>`;
       return;
     }

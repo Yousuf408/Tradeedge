@@ -75,9 +75,9 @@ async function loadWatchlist() {
     const res = await fetch(`${API}/api/watchlist/list`, {
       headers: { Authorization: 'Bearer ' + getToken() }
     });
-       const json = await res.json();
+    const json = await res.json();
     
-      if (!json.success) throw new Error(json.error);
+    if (!json.success) throw new Error(json.error);
 
     // ✅ Strict Date Filtering (Local Timezone YYYY-MM-DD)
     const now = new Date();
@@ -99,7 +99,6 @@ async function loadWatchlist() {
 
     const tbody = $('wTbody');
     if (displayData.length === 0) {
-       
        tbody.innerHTML = `<tr><td colspan="11" style="text-align:center; padding: 40px; color: var(--text-muted);">No orders in watchlist.</td></tr>`;
       return;
     }
@@ -112,8 +111,11 @@ async function loadWatchlist() {
       const currentLtp = p == null ? '—' : (dir === 'up' ? '▲ ' : dir === 'down' ? '▼ ' : '') + fmtPrice(p);
       const title = r.rej_reason ? ` title="${r.rej_reason}"` : (r.fill_price ? ` title="Filled @ ₹${r.fill_price}"` : '');
       
+      // ✅ Note rendering below Symbol
+      const noteHtml = r.note ? `<div style="font-size: 10px; color: var(--text-muted); margin-top: 4px; max-width: 150px; white-space: normal;">📝 ${r.note}</div>` : '';
+
       return `<tr>
-        <td><span class="sym">${r.sym}</span></td>
+        <td><span class="sym">${r.sym}</span>${noteHtml}</td>
         <td id="ltp-${r.token}" style="font-weight:700${ltpColor ? '; color:' + ltpColor : ''}">${currentLtp}</td>
         <td class="${r.side === 'BUY' ? 'pos' : 'neg'}" style="font-weight:700">${r.side}</td>
         <td>₹${r.target_price}</td>
@@ -122,14 +124,13 @@ async function loadWatchlist() {
         <td style="font-weight:600">${moneyOrDash(r.user_margin, r)}</td>
         <td style="font-weight:600; color: var(--brand)">${moneyOrDash(r.broker_margin, r)}</td>
         <td style="font-weight:600">${inr(r.total_value)}</td>
-               <td>
+        <td>
           <span class="badge ${badgeFor(r.status)}"${title}>${r.status}</span>
           ${(r.status === 'SKIPPED' || r.status === 'REJECTED') && r.rej_reason 
             ? `<div style="font-size: 10px; color: var(--danger); margin-top: 4px; max-width: 120px; white-space: normal; line-height: 1.2;">${r.rej_reason}</div>` 
             : ''}
         </td>
         <td style="white-space:nowrap">
-        
           ${r.status === 'PENDING'
             ? `<button class="btn btn-edit btn-sm" onclick="openEdit(${r.id})">✏️ Edit</button>
                <button class="btn btn-danger btn-sm" onclick="deleteOrder(${r.id})">❌</button>`
@@ -148,7 +149,6 @@ let marginRetryTimer = null;
 function renderMarginBox(json) {
   clearTimeout(marginRetryTimer);
 
-  // ✅ REAL Kotak margin only — never estimates, never zero-as-real
   if (json.success && json.source === 'kotak') {
     $('marginInfo').style.display = 'flex';
     $('mLev').innerText = json.leverage;
@@ -168,7 +168,7 @@ function renderMarginBox(json) {
     return;
   }
 
-  // ❌ No real margin → honest error state + auto retry (no fake numbers)
+  // ❌ No real margin → honest error state + auto retry
   $('marginInfo').style.display = 'flex';
   const src = $('mSrc');
   src.innerText = 'ERR'; src.className = 'badge b-rejected';
@@ -192,7 +192,6 @@ async function checkMargin() {
   const stock = allStocks.find(s => s.sym === symInput);
   if (!stock) { $('marginInfo').style.display = 'none'; return; }
 
-  // Use live LTP → cached last-seen price (closing when market closed) → Target Price input
   const currentLtp = livePrices[stock.token] || lastSeenPrices[stock.token] || $('wPrice').value || 100;
 
   try {
@@ -233,6 +232,7 @@ async function addOrder() {
   const qty = $('wQty').value;
   const side = $('wType').value;
   const product = $('wProduct').value;
+  const note = $('wNote') ? $('wNote').value.trim() : ''; // ✅ Capture Note
 
   if (!symInput || !target_price) {
     alert('Please fill all fields (Symbol, Price).');
@@ -255,7 +255,7 @@ async function addOrder() {
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + getToken()
       },
-      body: JSON.stringify({ sym: kotakSym, token: angelToken, target_price, qty, side, product })
+      body: JSON.stringify({ sym: kotakSym, token: angelToken, target_price, qty, side, product, note }) // ✅ Send Note
     });
     const json = await res.json();
     
@@ -263,7 +263,8 @@ async function addOrder() {
       $('wSym').value = '';
       $('wPrice').value = '';
       $('wQty').value = '1';
-      $('marginInfo').style.display = 'none'; // Hide margin box
+      if ($('wNote')) $('wNote').value = ''; // ✅ Clear Note
+      $('marginInfo').style.display = 'none'; 
       loadWatchlist();
     } else {
       alert('Error: ' + json.error);
@@ -306,6 +307,7 @@ function openEdit(id) {
   $('eQty').value = row.qty;
   $('eSide').value = row.side;
   $('eProduct').value = row.product;
+  if ($('eNote')) $('eNote').value = row.note || ''; // ✅ Populate Note
   $('eUser').innerText = row.user_margin == null ? '—' : inr2(row.user_margin);
   $('eBroker').innerText = row.broker_margin == null ? '—' : inr2(row.broker_margin);
   $('eTotal').innerText = inr2(row.total_value);
@@ -346,7 +348,7 @@ function previewEditMargin() {
       $('eTotal').innerText = inr2(json.totalValue);
       $('eWarn').style.display = json.rmsValidated === false ? 'block' : 'none';
     } catch (e) { console.error('Edit margin preview failed:', e); }
-  }, 400); // debounce
+  }, 400);
 }
 
 async function saveEdit() {
@@ -361,7 +363,8 @@ async function saveEdit() {
         target_price: $('ePrice').value,
         qty: $('eQty').value,
         side: $('eSide').value,
-        product: $('eProduct').value
+        product: $('eProduct').value,
+        note: $('eNote') ? $('eNote').value.trim() : undefined // ✅ Send Note
       })
     });
     const json = await res.json();
@@ -404,13 +407,12 @@ function connectSSE() {
       const data = JSON.parse(event.data);
       
       if (data.type === 'ltp' && data.ticks) {
-        // Instantly update the LTP column with direction coloring
         for (const [tk, price] of Object.entries(data.ticks)) {
           const prev = livePrices[tk] ?? lastSeenPrices[tk];
           if (prev !== undefined && Number(price) !== Number(prev)) {
             priceDir[tk] = Number(price) > Number(prev) ? 'up' : 'down';
           }
-          lastSeenPrices[tk] = price;   // remembered across reloads → last close when WS offline
+          lastSeenPrices[tk] = price;   
           const dir = priceDir[tk];
           const el = $(`ltp-${tk}`);
           if (el) {
@@ -432,5 +434,5 @@ window.addEventListener('load', () => {
   loadWatchlist();
   syncStatus();
   connectSSE();
-  setInterval(syncStatus, 30000);        // Kotak order status sync
+  setInterval(syncStatus, 30000);        
 });

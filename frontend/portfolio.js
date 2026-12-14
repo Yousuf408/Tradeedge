@@ -237,7 +237,7 @@ function renderPositions() {
       <td>${inr(r.avg)}</td>
       <td id="ltp-pos-${p.token}" style="font-weight:600">${inr(r.ltp)}</td>
       <td>${inr(r.invested)}</td>
-      <td>${inr(r.curValue)}</td>
+      <td id="cv-pos-${p.token}" class="${r.curValue >= r.invested ? 'pos' : 'neg'}" style="font-weight:600">${inr(r.curValue)}</td>
       ${stacked(inr(r.pnl), pct(r.pnlPct), cls)}
       ${r.dayPnl == null ? '<td style="opacity:.5">—</td>' : stacked(inr(r.dayPnl), pct(r.dayPct), dayCls)}
       <td>${r.userM == null ? '<span style="opacity:.5">—</span>' : inr(r.userM)}</td>
@@ -340,6 +340,17 @@ function connectSSE() {
         for (const [tk, price] of Object.entries(data.ticks)) {
           const posEl = $(`ltp-pos-${tk}`);
           if (posEl) posEl.innerText = inr(price);
+
+          const cvEl = $(`cv-pos-${tk}`);
+          if (cvEl) {
+            const p = currentPositions.find(x => String(x.token) === String(tk));
+            if (p) {
+              const cur = price * (Number(p.qty) || 0);
+              const inv = (Number(p.avgPrice) || 0) * (Number(p.qty) || 0);
+              cvEl.innerText = inr(cur);
+              cvEl.className = cur >= inv ? 'pos' : 'neg';
+            }
+          }
 
           const holdEl = $(`ltp-hold-${tk}`);
           if (holdEl) holdEl.innerText = inr(price);

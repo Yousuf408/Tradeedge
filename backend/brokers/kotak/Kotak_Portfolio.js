@@ -32,14 +32,15 @@ async function fetchWithRetry(url, options = {}, { retries = 2, timeoutMs = 8000
   throw lastErr;
 }
 
-// Helper for GET requests
+// Helper for GET requests (With JSON cleaning)
 async function kotakGet(userId, endpoint) {
   const session = getKotakSession(userId);
   if (!session) {
     throw new Error('Kotak session not found or expired. Please login again.');
   }
 
-  const url = `${session.baseUrl}${endpoint}`;
+  const cleanBaseUrl = session.baseUrl.replace(/\/$/, '');
+  const url = `${cleanBaseUrl}${endpoint}`;
   const headers = {
     'Auth': session.token,
     'Sid': session.sid,
@@ -47,9 +48,20 @@ async function kotakGet(userId, endpoint) {
   };
 
   const res = await fetch(url, { method: 'GET', headers });
-  const data = await res.json();
+  const rawText = await res.text();
+  
+  if (!rawText || rawText.trim() === '') return { stat: 'Ok', data: [] };
 
-  if (data.stat !== 'Ok') {
+  // ✅ Clean dirty JSON from Kotak
+  const jsonStart = rawText.search(/[\[{]/);
+  const jsonEnd = Math.max(rawText.lastIndexOf('}'), rawText.lastIndexOf(']'));
+  if (jsonStart === -1 || jsonEnd === -1) throw new Error('Invalid response format');
+
+  const cleanJson = rawText.substring(jsonStart, jsonEnd + 1);
+  const data = JSON.parse(cleanJson);
+
+  if (data.stat && data.stat !== 'Ok') {
+    if (data.emsg === 'No Data' || data.stCode === 5203) return { stat: 'Ok', data: [] };
     throw new Error(data.emsg || data.message || 'Failed to fetch data');
   }
 
@@ -109,17 +121,21 @@ export async function getMargins(userId) {
 export async function getPositions(userId) {
   try {
     const data = await kotakGet(userId, '/quick/user/positions');
-    const positions = (data.data || []).map(p => ({
-      sym: p.trdSym,
-      qty: parseInt(p.netQty),
-      avgPrice: parseFloat(p.avgPrc),
-      ltp: parseFloat(p.ltp),
+    const list = Array.isArray(data.data) ? data.data : [];
+    
+    // ✅ Properly map Kotak's fields & add token for live LTP
+    const positions = list.map(p => ({
+      sym: p.trdSym || p.sym || '—',
+      qty: parseInt(p.netQty || p.qty || 0),
+      avgPrice: parseFloat(p.avgPrc || 0),
+      ltp: parseFloat(p.ltp || 0),
       pnl: parseFloat(p.upl || 0),
-      product: p.prod,
-      raw: p
+      product: p.prod || 'MIS',
+      token: p.tk || p.token // ✅ Added token
     }));
     return { success: true, positions };
   } catch (error) {
+    console.error(`❌ [Kotak] Fetch Positions Failed for ${userId}:`, error.message);
     return { success: false, error: error.message };
   }
 }
@@ -127,16 +143,19 @@ export async function getPositions(userId) {
 export async function getHoldings(userId) {
   try {
     const data = await kotakGet(userId, '/quick/user/holdings');
-    const holdings = (data.data || []).map(h => ({
-      sym: h.trdSym,
-      qty: parseInt(h.qty),
-      avgPrice: parseFloat(h.avgPrc),
-      ltp: parseFloat(h.ltp),
+    const list = Array.isArray(data.data) ? data.data : [];
+    
+    const holdings = list.map(h => ({
+      sym: h.trdSym || h.sym || '—',
+      qty: parseInt(h.qty || 0),
+      avgPrice: parseFloat(h.avgPrc || 0),
+      ltp: parseFloat(h.ltp || 0),
       pnl: parseFloat(h.upl || 0),
-      raw: h
+      token: h.tk || h.token // ✅ Added token
     }));
     return { success: true, holdings };
   } catch (error) {
+    console.error(`❌ [Kotak] Fetch Holdings Failed for ${userId}:`, error.message);
     return { success: false, error: error.message };
   }
 }

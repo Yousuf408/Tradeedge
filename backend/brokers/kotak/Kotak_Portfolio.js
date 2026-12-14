@@ -1,10 +1,38 @@
 /* ============================================================
-   Kotak_Portfolio.js — Margins, Positions & Holdings for Kotak
+   Kotak_Portfolio.js — Margins/Limits, Positions & Holdings for Kotak
    ------------------------------------------------------------
-   FIX (2026-12-10): Real-time margin via official endpoint
-     POST <baseUrl>/quick/user/check-margin
-   (old /quick/order/margin does not exist -> 404 -> fixed fallback)
-   Docs: github.com/Kotak-Neo/Kotak-Neo -> docs/portfolio-and-funds-apis/margins.md
+   FIX (2026-12-14) — why MTF positions / holdings / balance were empty:
+
+   1) getMargins() was calling  GET  <base>/quick/user/limits
+      Official doc (portfolio-and-funds-apis/limits.md) says it is a
+      POST with a form field  jData={"seg":"ALL","exch":"ALL","prod":"ALL"}
+      and the payload is a FLAT object (Net, CollateralValue, MarginUsed,
+      NotionalCash …) — NOT wrapped in `data:[]`.
+      Wrong method => Kotak gateway answers "404 page not found"
+      => "❌ [Kotak] Fetch Margins Failed: Invalid response format: 404 page not found"
+      => /balance and /budget-summary could never refresh => budget frozen
+         at the pre-buy value.
+
+   2) getHoldings() was calling /quick/user/holdings, which no longer exists.
+      Official endpoint is  GET <base>/portfolio/v1/holdings  and the field
+      names changed completely (instrumentToken / quantity / averagePrice /
+      displaySymbol / closingPrice / unrealisedGainLoss …).
+      => "Invalid response format" (HTML 404 body, no JSON braces).
+
+   3) getPositions() parsed fields that Kotak does not return
+      (netQty, avgPrc, ltp, upl, tk) => everything came back as 0/undefined,
+      so even a real position rendered as qty 0 with no token => no live LTP,
+      and the MTF section looked empty. Also, the position row must carry the
+      ORDER product (MTF/CNC/MIS) or an MTF filter never matches.
+      Endpoint itself is correct: GET <base>/quick/user/positions
+      (positions.md) — response fields: prod, exSeg, trdSym, sym, qty,
+      buyAmt, sellAmt, flBuyQty, flSellQty, posFlg, sqrFlg, lotSz, hsUpTm.
+      NOTE: Kotak sends NO token in the position book, so tokens are resolved
+      from Kotak's own scrip master (needed for the live-LTP SSE feed).
+
+   4) Session deaths used to surface as generic parse errors. Now a dead
+      session throws KotakSessionExpiredError so the route layer can
+      re-login once and retry instead of silently rendering "No positions".
    ============================================================ */
 
 import fs from 'fs';
@@ -12,9 +40,28 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { getKotakSession } from './Kotak_Auth.js';
 
-// ─── Resilient fetch: timeout + auto-retry on transient network errors ───
-// The Kotak gateway intermittently drops sockets (undici "fetch failed") and
-// can answer 429/502/503/504 (per official docs). Retry before giving up.
+/* ─── Errors ──────────────────────────────────────────────── */
+export class KotakSessionExpiredError extends Error {
+  constructor(msg = 'Kotak session expired') {
+    super(msg);
+    this.name = 'KotakSessionExpiredError';
+    this.sessionExpired = true;
+  }
+}
+
+const looksLikeSessionDeath = (body, status) => {
+  if (status === 401 || status === 403) return true;
+  const msg = String(body?.emsg || body?.message || '').toLowerCase();
+  const code = Number(body?.stCode);
+  return (
+    code === 1003 || code === 1002 || code === 1103 ||
+    /invalid session|session (is )?(expired|invalid|timeout)|not logged in|token expired|re-?login/.test(msg)
+  );
+};
+
+/* ─── Resilient fetch: timeout + auto-retry on transient network errors ───
+   The Kotak gateway intermittently drops sockets (undici "fetch failed") and
+   can answer 429/502/503/504 (per official docs). Retry before giving up. */
 async function fetchWithRetry(url, options = {}, { retries = 2, timeoutMs = 8000, label = '' } = {}) {
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -32,140 +79,242 @@ async function fetchWithRetry(url, options = {}, { retries = 2, timeoutMs = 8000
   throw lastErr;
 }
 
-// Helper for GET requests (With JSON cleaning)
-async function kotakGet(userId, endpoint) {
-  const session = getKotakSession(userId);
-  if (!session) {
-    throw new Error('Kotak session not found or expired. Please login again.');
+/** Extract the JSON island from a possibly dirty gateway body. */
+function extractJson(rawText, label, endpoint) {
+  if (rawText.includes('404 page not found')) {
+    throw new Error(`${label}: endpoint "${endpoint}" returned 404 page not found (wrong path/method)`);
   }
+  const jsonStart = rawText.search(/[{[]/);
+  const jsonEnd = Math.max(rawText.lastIndexOf('}'), rawText.lastIndexOf(']'));
+  if (jsonStart === -1 || jsonEnd === -1 || jsonEnd < jsonStart) {
+    throw new Error(`${label}: Invalid response format (${rawText.substring(0, 60).trim() || 'empty body'})`);
+  }
+  return JSON.parse(rawText.substring(jsonStart, jsonEnd + 1));
+}
 
-  const cleanBaseUrl = session.baseUrl.replace(/\/$/, '');
+/**
+ * Single place that talks to Kotak.
+ * Handles: headers, GET/POST(form), 404 detection, stat check, No Data,
+ * and typed session-expiry errors.
+ */
+async function kotakRequest(userId, { method = 'GET', endpoint, form = null, label = 'request', timeoutMs = 8000, retries = 2 }) {
+  const session = getKotakSession(userId);
+  if (!session) throw new KotakSessionExpiredError('Kotak session not found or expired. Please login again.');
+
+  const cleanBaseUrl = String(session.baseUrl || '').replace(/\/+$/, '');
   const url = `${cleanBaseUrl}${endpoint}`;
-  const headers = {
-    'Auth': session.token,
-    'Sid': session.sid,
-    'neo-fin-key': 'neotradeapi'
-  };
 
-  const res = await fetch(url, { method: 'GET', headers });
+  const options = {
+    method,
+    headers: {
+      'accept': 'application/json',
+      'Auth': session.token,
+      'Sid': session.sid,
+      'neo-fin-key': 'neotradeapi',
+      'Content-Type': 'application/x-www-form-urlencoded'
+    }
+  };
+  if (form) options.body = new URLSearchParams({ jData: JSON.stringify(form) });
+
+  const res = await fetchWithRetry(url, options, { retries, timeoutMs, label: `${label} ${endpoint}` });
   const rawText = await res.text();
-  
   if (!rawText || rawText.trim() === '') return { stat: 'Ok', data: [] };
 
-  // ✅ Clean dirty JSON from Kotak
-  const jsonStart = rawText.search(/[\[{]/);
-  const jsonEnd = Math.max(rawText.lastIndexOf('}'), rawText.lastIndexOf(']'));
-  if (jsonStart === -1 || jsonEnd === -1) throw new Error('Invalid response format');
+  const data = extractJson(rawText, label, endpoint);
 
-  const cleanJson = rawText.substring(jsonStart, jsonEnd + 1);
-  const data = JSON.parse(cleanJson);
+  if (looksLikeSessionDeath(data, res.status)) {
+    throw new KotakSessionExpiredError(data.emsg || `Kotak session invalid (stCode ${data.stCode})`);
+  }
 
-  if (data.stat && data.stat !== 'Ok') {
-    if (data.emsg === 'No Data' || data.stCode === 5203) return { stat: 'Ok', data: [] };
-    throw new Error(data.emsg || data.message || 'Failed to fetch data');
+  const stat = data.stat ?? data?.data?.stat;
+  if (stat && String(stat) !== 'Ok') {
+    const emsg = data.emsg || data.message || '';
+    if (/no data/i.test(emsg) || Number(data.stCode) === 5203) return { stat: 'Ok', data: [] };
+    throw new Error(`${label}: ${emsg || `Failed to fetch data (stCode ${data.stCode})`}`);
   }
 
   return data;
 }
 
+/** Kotak sometimes wraps rows in `data`, returns them flat, or returns an array. */
+function asRows(data) {
+  if (Array.isArray(data)) return data;
+  if (!data || typeof data !== 'object') return [];
+  if (Array.isArray(data.data)) return data.data;
+  if (data.data && typeof data.data === 'object') return Array.isArray(data.data) ? data.data : [data.data];
+  return [data]; // flat payload (limits / check-margin style)
+}
+
+/* ============================================================
+   LIMITS / MARGINS  —  POST /quick/user/limits
+   ============================================================ */
 export async function getMargins(userId) {
   try {
-    const session = getKotakSession(userId);
-    if (!session) throw new Error('Kotak session not found. Please login again.');
+    // Official: POST with jData (seg/exch/prod = ALL). GET on this path 404s.
+    let rows = asRows(await kotakRequest(userId, {
+      method: 'POST',
+      endpoint: '/quick/user/limits',
+      form: { seg: 'ALL', exch: 'ALL', prod: 'ALL' },
+      label: 'limits'
+    }));
 
-    const cleanBaseUrl = session.baseUrl.replace(/\/$/, '');
-    const res = await fetchWithRetry(`${cleanBaseUrl}/quick/user/limits`, {
-      method: 'GET',
-      headers: {
-        'Auth': session.token, 'Sid': session.sid, 'neo-fin-key': 'neotradeapi'
-      }
-    }, { retries: 2, timeoutMs: 8000, label: 'limits' });
-    
-    const rawText = await res.text();
-    if (!rawText || rawText.trim() === '') return { success: false, error: 'Empty response' };
-
-    // Find the start of a JSON object { or array [
-    const jsonStart = rawText.search(/[\[{]/);
-    const jsonEnd = Math.max(rawText.lastIndexOf('}'), rawText.lastIndexOf(']'));
-    
-    if (jsonStart === -1 || jsonEnd === -1) {
-      throw new Error(`Invalid response format: ${rawText.substring(0, 30)}`);
+    // Older tenants answer to GET /quick/user/limits?exSeg=nse_cm — keep as fallback.
+    if (!rows.length || rows[0]?.Net === undefined) {
+      try {
+        const alt = asRows(await kotakRequest(userId, {
+          method: 'GET', endpoint: '/quick/user/limits?exSeg=nse_cm', label: 'limits(GET)'
+        }));
+        if (alt.length && alt[0]?.Net !== undefined) rows = alt;
+      } catch { /* keep primary result */ }
     }
 
-    const cleanJson = rawText.substring(jsonStart, jsonEnd + 1);
-    const data = JSON.parse(cleanJson);
+    const limits = rows[0] || {};
+    const num = v => { const n = parseFloat(v); return isFinite(n) ? n : 0; };
 
-    if (data.stat && data.stat !== 'Ok') {
-      throw new Error(data.emsg || data.message || 'Kotak API error');
-    }
-
-    // Handle if Kotak just returns an empty array []
-    if (Array.isArray(data.data) && data.data.length === 0) {
-      return { success: true, availableCash: 0, collateral: 0 };
-    }
-
-    const limits = Array.isArray(data.data) ? data.data[0] : (data.data || {});
-    
     return {
       success: true,
-      availableCash: parseFloat(limits.Net || 0),
-      collateral: parseFloat(limits.CollateralValue || 0),
+      availableCash: num(limits.Net),                 // net live margin/cash
+      totalCash: num(limits.NotionalCash),            // funded cash
+      collateral: num(limits.CollateralValue),
+      marginUsed: num(limits.MarginUsed),             // already blocked by open orders/positions
+      adhoc: num(limits.AdhocMargin),
+      boardLotLimit: num(limits.BoardLotLimit),
+      category: limits.Category || '',
       raw: limits
     };
   } catch (error) {
     console.error(`❌ [Kotak] Fetch Margins Failed for ${userId}:`, error.message);
-    return { success: false, error: error.message };
-  }
-}
-
-export async function getPositions(userId) {
-  try {
-    const data = await kotakGet(userId, '/quick/user/positions');
-    const list = Array.isArray(data.data) ? data.data : [];
-    
-    // ✅ Properly map Kotak's fields & add token for live LTP
-    const positions = list.map(p => ({
-      sym: p.trdSym || p.sym || '—',
-      qty: parseInt(p.netQty || p.qty || 0),
-      avgPrice: parseFloat(p.avgPrc || 0),
-      ltp: parseFloat(p.ltp || 0),
-      pnl: parseFloat(p.upl || 0),
-      product: p.prod || 'MIS',
-      token: p.tk || p.token // ✅ Added token
-    }));
-    return { success: true, positions };
-  } catch (error) {
-    console.error(`❌ [Kotak] Fetch Positions Failed for ${userId}:`, error.message);
-    return { success: false, error: error.message };
-  }
-}
-
-export async function getHoldings(userId) {
-  try {
-    const data = await kotakGet(userId, '/quick/user/holdings');
-    const list = Array.isArray(data.data) ? data.data : [];
-    
-    const holdings = list.map(h => ({
-      sym: h.trdSym || h.sym || '—',
-      qty: parseInt(h.qty || 0),
-      avgPrice: parseFloat(h.avgPrc || 0),
-      ltp: parseFloat(h.ltp || 0),
-      pnl: parseFloat(h.upl || 0),
-      token: h.tk || h.token // ✅ Added token
-    }));
-    return { success: true, holdings };
-  } catch (error) {
-    console.error(`❌ [Kotak] Fetch Holdings Failed for ${userId}:`, error.message);
-    return { success: false, error: error.message };
+    return { success: false, error: error.message, sessionExpired: !!error.sessionExpired };
   }
 }
 
 /* ============================================================
+   POSITIONS  —  GET /quick/user/positions
+   ============================================================ */
+export async function getPositions(userId) {
+  try {
+    let data;
+    try {
+      data = await kotakRequest(userId, { method: 'GET', endpoint: '/quick/user/positions', label: 'positions' });
+    } catch (e) {
+      if (e.sessionExpired) throw e;
+      // Some tenants want an explicit segment filter.
+      data = await kotakRequest(userId, { method: 'GET', endpoint: '/quick/user/positions?seg=nse_cm', label: 'positions(seg)' });
+    }
+
+    const list = asRows(data).filter(r => r && typeof r === 'object');
+
+    const positions = [];
+    for (const p of list) {
+      const flBuy = parseInt(p.flBuyQty ?? 0) || 0;
+      const flSell = parseInt(p.flSellQty ?? 0) || 0;
+      const qty = parseInt(p.netQty ?? p.qty ?? (flBuy - flSell)) || 0;
+      if (!qty) continue; // fully squared off intraday row — not an open position
+
+      const buyAmt = parseFloat(p.buyAmt ?? 0) || 0;
+      let avgPrice = parseFloat(p.avgPrc ?? p.buyPrc ?? 0) || 0;
+      if (!avgPrice) {
+        // Kotak gives traded value + filled qty, not avg price. Derive it.
+        const basis = flBuy > 0 ? flBuy : Math.abs(qty);
+        if (buyAmt > 0 && basis > 0) avgPrice = buyAmt / basis;
+      }
+
+      const es = (p.exSeg || 'nse_cm').toLowerCase();
+      const sym = p.trdSym || p.sym || '—';
+
+      let token = p.tk || p.token || p.instrumentToken || null;
+      if (!token && es === 'nse_cm') {
+        // Position book has NO token; live LTP (SSE) is keyed on token, so resolve it.
+        try { token = await resolveKotakToken(sym, es); } catch { token = null; }
+      }
+
+      positions.push({
+        sym,
+        bareSym: String(sym).toUpperCase().replace(/-(EQ|BZ|BE|SM|ST)$/, ''),
+        qty,
+        avgPrice,
+        ltp: parseFloat(p.ltp ?? p.lastPrc ?? p.stkPrc ?? 0) || 0,
+        pnl: parseFloat(p.upl ?? p.pnl ?? 0) || 0,
+        buyAmt,
+        sellAmt: parseFloat(p.sellAmt ?? 0) || 0,
+        product: (p.prod || 'MIS').toUpperCase(),
+        es,
+        token,
+        orderId: p.ordNo || p.genNum || undefined,
+        updatedAt: p.hsUpTm || null
+      });
+    }
+    return { success: true, positions };
+  } catch (error) {
+    console.error(`❌ [Kotak] Fetch Positions Failed for ${userId}:`, error.message);
+    return { success: false, error: error.message, sessionExpired: !!error.sessionExpired };
+  }
+}
+
+/* ============================================================
+   HOLDINGS  —  GET /portfolio/v1/holdings (legacy fallback kept)
+   ============================================================ */
+export async function getHoldings(userId) {
+  const candidates = ['/portfolio/v1/holdings', '/quick/user/holdings'];
+  let lastErr;
+
+  for (const endpoint of candidates) {
+    try {
+      const data = await kotakRequest(userId, { method: 'GET', endpoint, label: 'holdings' });
+      const list = asRows(data).filter(r => r && typeof r === 'object' && (r.instrumentToken || r.tk || r.symbol || r.trdSym));
+
+      const holdings = [];
+      for (const h of list) {
+        const qty = parseInt(h.quantity ?? h.qty ?? 0) || 0;
+        if (!qty) continue;
+
+        const es = (h.exchangeSegment || h.exSeg || 'nse_cm').toLowerCase();
+        const sym = h.displaySymbol || h.symbol || h.trdSym || h.sym || '—';
+        const avgPrice = parseFloat(h.averagePrice ?? h.avgPrc ?? 0) || 0;
+        const ltp = parseFloat(h.closingPrice ?? h.ltp ?? 0) || 0;
+        const pnl = parseFloat(h.unrealisedGainLoss ?? h.upl ?? (ltp && avgPrice ? (ltp - avgPrice) * qty : 0)) || 0;
+
+        let token = h.instrumentToken || h.tk || h.token || null;
+        if (!token && es === 'nse_cm') {
+          try { token = await resolveKotakToken(sym, es); } catch { token = null; }
+        }
+
+        holdings.push({
+          sym,
+          bareSym: String(sym).toUpperCase().replace(/-(EQ|BZ|BE|SM|ST)$/, ''),
+          name: h.instrumentName || undefined,
+          qty,
+          sellableQty: parseInt(h.sellableQuantity ?? qty) || qty,
+          avgPrice,
+          ltp,
+          mktValue: parseFloat(h.mktValue ?? (ltp * qty)) || 0,
+          pnl,
+          token,
+          es,
+          // Kotak flags MTF holdings in category/securitySubType on some tenants
+          product: /MTF/i.test(`${h.category || ''} ${h.securitySubType || ''} ${h.prod || ''}`) ? 'MTF' : 'CNC'
+        });
+      }
+      return { success: true, holdings };
+    } catch (error) {
+      if (error.sessionExpired) {
+        console.error(`❌ [Kotak] Fetch Holdings Failed for ${userId}:`, error.message);
+        return { success: false, error: error.message, sessionExpired: true };
+      }
+      lastErr = error;
+    }
+  }
+
+  console.error(`❌ [Kotak] Fetch Holdings Failed for ${userId}:`, lastErr?.message);
+  return { success: false, error: lastErr?.message || 'Failed to fetch holdings' };
+}
+
+/* ============================================================
    Kotak Scrip Master — symbol → token resolver
-   check-margin needs `tok` (pSymbol), NOT the trading symbol.
-   Downloads the official NSE_CM master once per day (~3 MB),
-   caches in memory + on disk next to this file.
-   URL pattern (public, no auth needed):
+   check-margin needs `tok` (pSymbol), NOT the trading symbol, and the
+   position/holdings books do not carry a token at all — needed for live LTP.
+   Downloads the official NSE_CM master once per day (~3 MB), caches in
+   memory + on disk next to this file.
    https://lapi.kotaksecurities.com/wso2-scripmaster/v1/prod/YYYY-MM-DD/transformed-v1/nse_cm-v1.csv
    ============================================================ */
 
@@ -317,33 +466,21 @@ export async function resolveKotakToken(sym, es = 'nse_cm') {
 /* ============================================================
    Calculate EXACT real-time margin from Kotak RMS
    Endpoint : POST <baseUrl>/quick/user/check-margin
-   Payload  : jData = { brkName, brnchId, exSeg, prc, prcTp,
-                        prod, qty, tok, trnsTp }
-   Response : { data: { avlCash, avlMrgn, insufFund, ordMrgn, reqdMrgn,
-                        mrgnUsd, totMrgnUsd, rmsVldtd, stat, stCode } }
-   Field semantics (official Kotak Neo docs + observed RMS behaviour):
-     ordMrgn              = margin blocked for THIS order  ← the real "user margin"
+   Docs     : portfolio-and-funds-apis/margins.md
+   Field semantics:
+     ordMrgn              = margin blocked for THIS order ← the real "user margin"
      totMrgnUsd-mrgnUsd   = cross-check for this order's margin slice
-     reqdMrgn             = ADDITIONAL funds still required (shortfall).
-                            It is 0 whenever available cash already covers the
-                            order — it is NOT the order margin. (The old code
-                            read this field first, hence "User Margin ₹0".)
-   Works for MIS (intraday), MTF, CNC, NRML — real RMS margin,
-   not fixed 5x / 3.3x leverage.
+     reqdMrgn             = ADDITIONAL funds still required (shortfall), NOT the order margin
+   Works for MIS (intraday), MTF, CNC, NRML — real RMS margin.
    ============================================================ */
 export async function calculateOrderMargin(userId, sym, qty, price, product, side = 'B', token = null, es = 'nse_cm') {
   try {
-    const session = getKotakSession(userId);
-    if (!session) throw new Error('Kotak session not found. Please login again.');
-
-    // check-margin requires the instrument TOKEN, not the trading symbol.
-    // If caller has no token, resolve from Kotak's own scrip master.
     const tTok0 = Date.now();
     const tok = token ? String(token) : await resolveKotakToken(sym, es);
     const tTok1 = Date.now();
 
     const px = Number(price) > 0 ? String(price) : '0';
-    const payload = {
+    const form = {
       brkName: 'KOTAK',
       brnchId: 'ONLINE',
       exSeg: es,
@@ -355,40 +492,13 @@ export async function calculateOrderMargin(userId, sym, qty, price, product, sid
       trnsTp: String(side || 'B').toUpperCase().startsWith('S') ? 'S' : 'B'
     };
 
-    const cleanBaseUrl = session.baseUrl.replace(/\/$/, '');
-    const url = `${cleanBaseUrl}/quick/user/check-margin`;
-
-    const res = await fetchWithRetry(url, {
+    const data = await kotakRequest(userId, {
       method: 'POST',
-      headers: {
-        'accept': 'application/json',
-        'Auth': session.token,
-        'Sid': session.sid,
-        'neo-fin-key': 'neotradeapi',
-        'Content-Type': 'application/x-www-form-urlencoded'
-      },
-      body: new URLSearchParams({ jData: JSON.stringify(payload) })
-    }, { retries: 2, timeoutMs: 8000, label: `check-margin ${sym}` });
-
-    const rawText = await res.text();
+      endpoint: '/quick/user/check-margin',
+      form,
+      label: `check-margin ${sym}`
+    });
     console.log(`⏱️ [Kotak] check-margin ${sym}: token=${tTok1 - tTok0}ms api=${Date.now() - tTok1}ms`);
-
-    // Guard: Kotak gateway sometimes returns an HTML 404 page
-    if (rawText.includes('404 page not found')) {
-      throw new Error('Kotak API 404: Endpoint not found');
-    }
-
-    const jsonStart = rawText.indexOf('{');
-    const jsonEnd = rawText.lastIndexOf('}');
-    if (jsonStart === -1 || jsonEnd === -1) {
-      throw new Error(`Invalid response: ${rawText.substring(0, 80)}`);
-    }
-
-    const data = JSON.parse(rawText.substring(jsonStart, jsonEnd + 1));
-
-    if (data.stat !== 'Ok') {
-      throw new Error(data.emsg || `Margin calc failed from Kotak (stCode ${data.stCode})`);
-    }
 
     // Official response wraps the fields in `data` (tolerate flat/array too)
     let m = data;
@@ -396,46 +506,41 @@ export async function calculateOrderMargin(userId, sym, qty, price, product, sid
     else if (data.data && typeof data.data === 'object') m = { ...data, ...data.data };
 
     const num = v => { const n = parseFloat(v); return isFinite(n) ? n : NaN; };
-    const orderMargin = num(m.ordMrgn);                                  // THIS order's blocked margin
+    const orderMargin = num(m.ordMrgn);
     const marginSlice = (isFinite(num(m.totMrgnUsd)) && isFinite(num(m.mrgnUsd)))
-      ? Math.max(0, num(m.totMrgnUsd) - num(m.mrgnUsd))                  // cross-check
+      ? Math.max(0, num(m.totMrgnUsd) - num(m.mrgnUsd))
       : NaN;
-    const shortfall = num(m.reqdMrgn);                                   // additional funds needed ONLY
+    const shortfall = num(m.reqdMrgn);
     const availableBalance = isFinite(num(m.avlCash)) ? num(m.avlCash)
-                       : (isFinite(num(m.avlMrgn)) ? num(m.avlMrgn) : 0);
+      : (isFinite(num(m.avlMrgn)) ? num(m.avlMrgn) : 0);
 
-    // Real margin for this order = ordMrgn, fallback totMrgnUsd-mrgnUsd.
     let requiredMargin = (isFinite(orderMargin) && orderMargin > 0) ? orderMargin
-                       : ((isFinite(marginSlice) && marginSlice > 0) ? marginSlice : NaN);
+      : ((isFinite(marginSlice) && marginSlice > 0) ? marginSlice : NaN);
 
     // Sanity: a BUY MIS/MTF/NRML order can never legitimately block ₹0.
-    // If Kotak replies Ok without usable margin fields, flag it (and log the
-    // raw body once) instead of silently treating 0 as a real margin.
     const needsMargin = ['MIS', 'MTF', 'NRML'].includes(String(product).toUpperCase())
-                        && Number(qty) > 0 && Number(price) > 0;
-    if (!isFinite(requiredMargin) && !needsMargin) {
-      requiredMargin = isFinite(orderMargin) ? orderMargin : 0;          // e.g. CNC sell vs holdings
-    }
+      && Number(qty) > 0 && Number(price) > 0;
+    if (!isFinite(requiredMargin) && !needsMargin) requiredMargin = isFinite(orderMargin) ? orderMargin : 0;
     const marginAvailable = !(needsMargin && !isFinite(requiredMargin));
     if (!marginAvailable) {
-      console.warn(`⚠️ [Kotak] check-margin ${sym}: stat=Ok but no usable order-margin (ordMrgn=${m.ordMrgn}, totMrgnUsd=${m.totMrgnUsd}, mrgnUsd=${m.mrgnUsd}, reqdMrgn=${m.reqdMrgn}). Raw: ${rawText.substring(0, 400)}`);
+      console.warn(`⚠️ [Kotak] check-margin ${sym}: stat=Ok but no usable order-margin. Raw: ${JSON.stringify(m).substring(0, 400)}`);
     }
 
     return {
       success: true,
-      marginAvailable,                      // false = Kotak sent no usable margin
-      requiredMargin: marginAvailable ? requiredMargin : null,  // real RMS order margin
-      availableBalance,                     // total cash available
-      additionalRequired: isFinite(shortfall) ? shortfall : 0,  // reqdMrgn = shortfall only
+      marginAvailable,
+      requiredMargin: marginAvailable ? requiredMargin : null,
+      availableBalance,
+      additionalRequired: isFinite(shortfall) ? shortfall : 0,
       availableMargin: isFinite(num(m.avlMrgn)) ? num(m.avlMrgn) : 0,
       orderMargin: isFinite(orderMargin) ? orderMargin : 0,
       insufficientFunds: isFinite(num(m.insufFund)) ? num(m.insufFund) : 0,
-      rmsValidated: m.rmsVldtd === 'OK',    // false = not enough funds
+      rmsValidated: m.rmsVldtd === 'OK',
       token: tok,
       raw: m
     };
   } catch (error) {
     console.error(`❌ [Kotak] Margin Calc Failed for ${userId}:`, error.message);
-    return { success: false, error: error.message };
+    return { success: false, error: error.message, sessionExpired: !!error.sessionExpired };
   }
 }

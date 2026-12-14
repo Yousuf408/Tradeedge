@@ -158,34 +158,109 @@ function renderStatus() {
   }
 }
 
+const pct = n => (n == null || !isFinite(n)) ? '—'
+  : `${n > 0 ? '+' : n < 0 ? '−' : ''}${Math.abs(n).toFixed(2)}%`;
+const ageStr = d => (d == null ? '—' : d === 0 ? '<1d' : `${d}d`);
+const stacked = (rupees, percent, cls) =>
+  `<td class="${cls || ''}" style="font-weight:700">${rupees}<div style="font-size:11px;opacity:.75;font-weight:600">${percent}</div></td>`;
+
+const POS_COLS = ['SYMBOL', 'PRODUCT', 'QTY', 'AVG PRICE', 'LTP', 'INVESTED', 'CUR. VALUE',
+  'P&L', 'DAY P&L', 'WEIGHT', 'USER MARGIN', 'BROKER FUNDED', 'LEV', 'AGE', 'ACTION'];
+
+// Keeps the <thead> in your HTML in sync with the columns we render below,
+// and makes the now-wider table scroll horizontally on small screens.
+function syncPosHeader() {
+  const tbody = $('posTbody');
+  const table = tbody && tbody.closest('table');
+  const thead = table && table.tHead;
+  if (!thead) return;
+  thead.innerHTML = `<tr>${POS_COLS.map(c => `<th>${c}</th>`).join('')}</tr>`;
+  table.style.minWidth = '1080px';
+  if (table.parentElement) table.parentElement.style.overflowX = 'auto';
+}
+
 function renderPositions() {
   const tbody = $('posTbody');
   if (!tbody) return;
+  syncPosHeader();
 
   // Only say "no positions" when the feed is actually healthy.
   if (currentPositions.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; padding: 40px; color: var(--text-muted);">
+    tbody.innerHTML = `<tr><td colspan="${POS_COLS.length}" style="text-align:center; padding: 40px; color: var(--text-muted);">
       ${portfolioError ? 'Position feed unavailable — retrying…' : 'No open positions.'}</td></tr>`;
     $('pPosCount').innerText = '0';
+    const tf = tbody.closest('table') && tbody.closest('table').tFoot;
+    if (tf) tf.innerHTML = '';
     return;
   }
 
-  tbody.innerHTML = currentPositions.map(p => {
+  // ── derived per-row numbers (all from data the backend already sends) ──
+  const rows = currentPositions.map(p => {
     const ltp = livePrices[p.token] || p.ltp || 0;
-    const pnl = (ltp && p.avgPrice) ? (ltp - p.avgPrice) * p.qty : (p.pnl || 0);
-    const pnlClass = pnl >= 0 ? 'pos' : 'neg';
+    const qty = Number(p.qty) || 0;
+    const avg = Number(p.avgPrice) || 0;
+    const invested = avg * qty;
+    const curValue = ltp * qty;
+    const pnl = (ltp && avg) ? (ltp - avg) * qty : (Number(p.pnl) || 0);
+    const pnlPct = invested > 0 ? (pnl / invested) * 100 : null;
+    const dayPnl = (ltp && p.dayOpen) ? (ltp - p.dayOpen) * qty : null;
+    const dayPct = (ltp && p.dayOpen) ? ((ltp - p.dayOpen) / p.dayOpen) * 100 : null;
+    const userM = p.userMargin != null ? Number(p.userMargin) : null;
+    const brokerM = p.brokerMargin != null ? Number(p.brokerMargin) : null;
+    const lev = userM > 0 ? invested / userM : null;
+    return { p, ltp, qty, avg, invested, curValue, pnl, pnlPct, dayPnl, dayPct, userM, brokerM, lev };
+  });
+
+  const totalInvested = rows.reduce((s, r) => s + r.invested, 0);
+  const t = {
+    invested: totalInvested,
+    cur: rows.reduce((s, r) => s + r.curValue, 0),
+    pnl: rows.reduce((s, r) => s + r.pnl, 0),
+    day: rows.reduce((s, r) => s + (r.dayPnl || 0), 0),
+    userM: rows.reduce((s, r) => s + (r.userM || 0), 0),
+    brokerM: rows.reduce((s, r) => s + (r.brokerM || 0), 0)
+  };
+  const anyDay = rows.some(r => r.dayPnl != null);
+
+  tbody.innerHTML = rows.map(r => {
+    const { p } = r;
+    const cls = r.pnl >= 0 ? 'pos' : 'neg';
+    const dayCls = r.dayPnl == null ? '' : (r.dayPnl >= 0 ? 'pos' : 'neg');
+    const weight = totalInvested > 0 ? (r.invested / totalInvested) * 100 : null;
     const tag = p.provisional ? ' <span title="Filled in-app, broker book not synced yet">⏳</span>' : '';
 
     return `<tr>
       <td><span class="sym">${p.sym}</span>${tag}</td>
       <td>${p.product || 'MIS'}</td>
-      <td style="font-weight:600">${p.qty}</td>
-      <td>${inr(p.avgPrice)}</td>
-      <td id="ltp-pos-${p.token}" style="font-weight:600">${inr(ltp)}</td>
-      <td class="${pnlClass}" style="font-weight:700">${inr(pnl)}</td>
-      <td><button class="btn btn-danger" onclick="exitPosition('${p.sym}', '${p.qty}')">Exit</button></td>
+      <td style="font-weight:600">${r.qty}</td>
+      <td>${inr(r.avg)}</td>
+      <td id="ltp-pos-${p.token}" style="font-weight:600">${inr(r.ltp)}</td>
+      <td>${inr(r.invested)}</td>
+      <td>${inr(r.curValue)}</td>
+      ${stacked(inr(r.pnl), pct(r.pnlPct), cls)}
+      ${r.dayPnl == null ? '<td style="opacity:.5">—</td>' : stacked(inr(r.dayPnl), pct(r.dayPct), dayCls)}
+      <td>${weight == null ? '—' : weight.toFixed(1) + '%'}</td>
+      <td>${r.userM == null ? '<span style="opacity:.5">—</span>' : inr(r.userM)}</td>
+      <td>${r.brokerM == null ? '<span style="opacity:.5">—</span>' : inr(r.brokerM)}</td>
+      <td>${r.lev ? r.lev.toFixed(1) + 'x' : '—'}</td>
+      <td>${ageStr(p.ageDays)}</td>
+      <td><button class="btn btn-danger" onclick="exitPosition('${p.sym}', '${r.qty}')">Exit</button></td>
     </tr>`;
   }).join('');
+
+  // ── totals footer ──
+  const table = tbody.closest('table');
+  let tf = table && table.tFoot;
+  if (table && !tf) { tf = table.createTFoot(); }
+  if (tf) {
+    tf.innerHTML = `<tr style="font-weight:700">
+      <td>BOOK TOTAL</td><td></td><td></td><td></td><td></td>
+      <td>${inr(t.invested)}</td><td>${inr(t.cur)}</td>
+      ${stacked(inr(t.pnl), pct(totalInvested > 0 ? (t.pnl / totalInvested) * 100 : null), t.pnl >= 0 ? 'pos' : 'neg')}
+      ${anyDay ? stacked(inr(t.day), '', t.day >= 0 ? 'pos' : 'neg') : '<td>—</td>'}
+      <td>100%</td><td>${inr(t.userM)}</td><td>${inr(t.brokerM)}</td><td></td><td></td><td></td>
+    </tr>`;
+  }
 
   $('pPosCount').innerText = currentPositions.length;
   updateTotalPnl();
@@ -220,19 +295,22 @@ function renderHoldings() {
 }
 
 function updateTotalPnl() {
-  let total = 0;
+  let total = 0, invested = 0;
   currentPositions.forEach(p => {
     const ltp = livePrices[p.token] || p.ltp || 0;
     total += (ltp && p.avgPrice) ? (ltp - p.avgPrice) * p.qty : (p.pnl || 0);
+    invested += (Number(p.avgPrice) || 0) * (Number(p.qty) || 0);
   });
   currentHoldings.forEach(h => {
     const ltp = livePrices[h.token] || h.ltp || 0;
     total += (ltp && h.avgPrice) ? (ltp - h.avgPrice) * h.qty : (h.pnl || 0);
+    invested += (Number(h.avgPrice) || 0) * (Number(h.qty) || 0);
   });
 
   const el = $('pTotalPnl');
   if (!el) return;
-  el.innerText = inr(total);
+  const p = invested > 0 ? (total / invested) * 100 : null;   // ← % gain/loss on the strip
+  el.innerText = inr(total) + (p == null ? '' : ` (${pct(p)})`);
   el.className = total >= 0 ? 'pos' : 'neg';
 }
 

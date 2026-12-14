@@ -126,10 +126,16 @@ async function kotakRequest(userId, { method = 'GET', endpoint, form = null, lab
     throw new KotakSessionExpiredError(data.emsg || `Kotak session invalid (stCode ${data.stCode})`);
   }
 
-  const stat = data.stat ?? data?.data?.stat;
-  if (stat && String(stat) !== 'Ok') {
+  // ✅ Tolerant success check: Kotak tenants return "Ok", "OK", "Success",
+  // or sometimes no stat at all with stCode 200 — all mean data is valid.
+  // Only treat as failure on an explicit non-OK stat, or a bad stCode.
+  const rawStat = String(data.stat ?? data?.data?.stat ?? '').toLowerCase();
+  const stCode = Number(data.stCode ?? data?.data?.stCode);
+  const statBad = rawStat && rawStat !== 'ok' && rawStat !== 'success';
+  const codeBad = !rawStat && isFinite(stCode) && stCode >= 400;
+  if (statBad || codeBad) {
     const emsg = data.emsg || data.message || '';
-    if (/no data/i.test(emsg) || Number(data.stCode) === 5203) return { stat: 'Ok', data: [] };
+    if (/no data/i.test(emsg) || stCode === 5203) return { stat: 'Ok', data: [] };
     throw new Error(`${label}: ${emsg || `Failed to fetch data (stCode ${data.stCode})`}`);
   }
 
@@ -151,11 +157,14 @@ function asRows(data) {
 export async function getMargins(userId) {
   try {
     // Official: POST with jData (seg/exch/prod = ALL). GET on this path 404s.
+    // Kotak RMS is often 8-12s slow in market hours — 8s timeout caused
+    // "TimeoutError ×3 → Fetch Margins Failed". Give these calls room.
     let rows = asRows(await kotakRequest(userId, {
       method: 'POST',
       endpoint: '/quick/user/limits',
       form: { seg: 'ALL', exch: 'ALL', prod: 'ALL' },
-      label: 'limits'
+      label: 'limits',
+      timeoutMs: 15000
     }));
 
     // Older tenants answer to GET /quick/user/limits?exSeg=nse_cm — keep as fallback.
@@ -195,11 +204,11 @@ export async function getPositions(userId) {
   try {
     let data;
     try {
-      data = await kotakRequest(userId, { method: 'GET', endpoint: '/quick/user/positions', label: 'positions' });
+      data = await kotakRequest(userId, { method: 'GET', endpoint: '/quick/user/positions', label: 'positions', timeoutMs: 15000 });
     } catch (e) {
       if (e.sessionExpired) throw e;
       // Some tenants want an explicit segment filter.
-      data = await kotakRequest(userId, { method: 'GET', endpoint: '/quick/user/positions?seg=nse_cm', label: 'positions(seg)' });
+      data = await kotakRequest(userId, { method: 'GET', endpoint: '/quick/user/positions?seg=nse_cm', label: 'positions(seg)', timeoutMs: 15000 });
     }
 
     const list = asRows(data).filter(r => r && typeof r === 'object');
@@ -260,7 +269,7 @@ export async function getHoldings(userId) {
 
   for (const endpoint of candidates) {
     try {
-      const data = await kotakRequest(userId, { method: 'GET', endpoint, label: 'holdings' });
+      const data = await kotakRequest(userId, { method: 'GET', endpoint, label: 'holdings', timeoutMs: 15000 });
       const list = asRows(data).filter(r => r && typeof r === 'object' && (r.instrumentToken || r.tk || r.symbol || r.trdSym));
 
       const holdings = [];
@@ -496,7 +505,8 @@ export async function calculateOrderMargin(userId, sym, qty, price, product, sid
       method: 'POST',
       endpoint: '/quick/user/check-margin',
       form,
-      label: `check-margin ${sym}`
+      label: `check-margin ${sym}`,
+      timeoutMs: 15000
     });
     console.log(`⏱️ [Kotak] check-margin ${sym}: token=${tTok1 - tTok0}ms api=${Date.now() - tTok1}ms`);
 

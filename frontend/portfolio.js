@@ -44,13 +44,14 @@ function switchTab(tab) {
 // ─── 2. FETCH PORTFOLIO DATA ──────────────────────────────
 async function loadPortfolio() {
   try {
-    const res = await fetch(`${API}/api/portfolio/data`, {
+    // ✅ FIXED URL: Added /watchlist/ to the path
+    const res = await fetch(`${API}/api/watchlist/portfolio/data`, {
       headers: { Authorization: 'Bearer ' + getToken() }
     });
     const json = await res.json();
     
     if (!json.success) throw new Error(json.error);
-
+     
     activeBroker = json.broker || 'Broker';
     $('pBrokerName').innerText = activeBroker.toUpperCase();
 

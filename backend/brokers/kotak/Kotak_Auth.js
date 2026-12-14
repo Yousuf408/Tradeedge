@@ -117,6 +117,7 @@ export async function loginKotak(userId, creds) {
       token: validateData.data.token,
       sid: validateData.data.sid,
       baseUrl: validateData.data.baseUrl,
+      apiKey: creds.apiKey, // consumer_key — needed by the Quotes API (live LTP)
       lastLogin: Date.now()
     };
 

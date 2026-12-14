@@ -61,7 +61,9 @@ export function registerWatchlistRoutes(app, deps) {
           ADD COLUMN IF NOT EXISTS modified_at   TIMESTAMPTZ,
           ADD COLUMN IF NOT EXISTS fill_price    NUMERIC,
           ADD COLUMN IF NOT EXISTS broker_status TEXT,
-          ADD COLUMN IF NOT EXISTS rej_reason    TEXT
+          ADD COLUMN IF NOT EXISTS rej_reason    TEXT,
+          ADD COLUMN IF NOT EXISTS note          TEXT
+
       `);
       console.log('🧱 [Watchlist] Budget columns ready (user_margin, broker_margin, total_value, ...)');
     } catch (e) {
@@ -224,11 +226,11 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
-  // ─── 3. ADD TO WATCHLIST (with budget snapshot + dup guard) ──
+    // ─── 3. ADD TO WATCHLIST (with budget snapshot + dup guard) ──
   router.post('/add', auth, async (req, res) => {
     try {
       const username = getUser(req);
-      const { sym, token, target_price, qty, side, product } = req.body;
+      const { sym, token, target_price, qty, side, product, note } = req.body;
 
       if (!sym || !token || !target_price || !qty) {
         return res.status(400).json({ success: false, error: 'Missing fields' });
@@ -253,11 +255,11 @@ export function registerWatchlistRoutes(app, deps) {
 
       const { rows } = await db.query(
         `INSERT INTO manual_watchlist
-           (user_id, sym, token, target_price, qty, side, product, user_margin, broker_margin, total_value)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+           (user_id, sym, token, target_price, qty, side, product, user_margin, broker_margin, total_value, note)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          RETURNING *`,
         [username, sym, token, target_price, qty, finalSide, finalProduct,
-         fmt2(b.userMargin), fmt2(b.brokerMargin), b.totalValue.toFixed(2)]
+         fmt2(b.userMargin), fmt2(b.brokerMargin), b.totalValue.toFixed(2), note || null]
       );
 
       await refreshPending(username);
@@ -269,11 +271,11 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
-  // ─── 3b. MODIFY ORDER (pending edit + broker-side modify) ──
+    // ─── 3b. MODIFY ORDER (pending edit + broker-side modify) ──
   router.post('/modify', auth, async (req, res) => {
     try {
       const username = getUser(req);
-      const { id, target_price, qty, side, product } = req.body;
+      const { id, target_price, qty, side, product, note } = req.body;
       if (!id) return res.status(400).json({ success: false, error: 'Missing order id' });
 
       const { rows } = await db.query(
@@ -287,6 +289,7 @@ export function registerWatchlistRoutes(app, deps) {
       const newQty = qty ?? row.qty;
       const newSide = side ?? row.side;
       const newProduct = product ?? row.product;
+      const newNote = note !== undefined ? note : row.note;
       const broker = await getBroker(username);
 
       // Re-check margin against the NEW price/qty BEFORE saving
@@ -296,10 +299,10 @@ export function registerWatchlistRoutes(app, deps) {
         const { rows: upd } = await db.query(
           `UPDATE manual_watchlist
            SET target_price = $1, qty = $2, side = $3, product = $4,
-               user_margin = $5, broker_margin = $6, total_value = $7, modified_at = NOW()
-           WHERE id = $8 AND user_id = $9 RETURNING *`,
+               user_margin = $5, broker_margin = $6, total_value = $7, note = $8, modified_at = NOW()
+           WHERE id = $9 AND user_id = $10 RETURNING *`,
           [newPrice, newQty, newSide, newProduct,
-           fmt2(b.userMargin), fmt2(b.brokerMargin), b.totalValue.toFixed(2), id, username]
+           fmt2(b.userMargin), fmt2(b.brokerMargin), b.totalValue.toFixed(2), newNote, id, username]
         );
         await refreshPending(username);
         console.log(`✏️ [Watchlist] Modified #${id}: User ${b.userMargin == null ? '—' : '₹' + b.userMargin.toFixed(0)} | Broker ${b.brokerMargin == null ? '—' : '₹' + b.brokerMargin.toFixed(0)} | Total ₹${b.totalValue.toFixed(0)}`);
@@ -326,10 +329,10 @@ export function registerWatchlistRoutes(app, deps) {
         const { rows: upd } = await db.query(
           `UPDATE manual_watchlist
            SET target_price = $1, qty = $2, side = $3, product = $4,
-               user_margin = $5, broker_margin = $6, total_value = $7, modified_at = NOW()
-           WHERE id = $8 AND user_id = $9 RETURNING *`,
+               user_margin = $5, broker_margin = $6, total_value = $7, note = $8, modified_at = NOW()
+           WHERE id = $9 AND user_id = $10 RETURNING *`,
           [newPrice, newQty, newSide, newProduct,
-           fmt2(b.userMargin), fmt2(b.brokerMargin), b.totalValue.toFixed(2), id, username]
+           fmt2(b.userMargin), fmt2(b.brokerMargin), b.totalValue.toFixed(2), newNote, id, username]
         );
         return res.json({ success: true, data: upd[0], marginSource: b.marginSource });
       }

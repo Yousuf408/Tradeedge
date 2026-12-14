@@ -218,7 +218,7 @@
             <option value="SELL">SELL</option>
           </select>
         </div>
-        <div class="form-group">
+               <div class="form-group">
           <label>Product</label>
           <select id="wProduct">
             <option value="MTF" selected>MTF</option>
@@ -226,6 +226,13 @@
             <option value="CNC">Delivery (CNC)</option>
           </select>
         </div>
+        
+        <!-- ✅ NEW NOTE FIELD ADDED HERE -->
+        <div class="form-group">
+          <label>Strategy Note (Optional)</label>
+          <input type="text" id="wNote" placeholder="e.g. Breakout, Reversal" autocomplete="off" />
+        </div>
+
       </div>
       
       <!-- Button and Margin side-by-side -->
@@ -294,7 +301,7 @@
             <option value="SELL">SELL</option>
           </select>
         </div>
-        <div class="form-group">
+                <div class="form-group">
           <label>Product</label>
           <select id="eProduct">
             <option value="MTF">MTF</option>
@@ -302,7 +309,15 @@
             <option value="CNC">Delivery (CNC)</option>
           </select>
         </div>
+        
+        <!-- ✅ NEW NOTE FIELD ADDED HERE (Spans full width) -->
+        <div class="form-group" style="grid-column: span 2;">
+          <label>Strategy Note</label>
+          <input type="text" id="eNote" placeholder="Update your strategy note" autocomplete="off" />
+        </div>
+
       </div>
+      
       <div class="modal-margin">
         <div>User: <b id="eUser">—</b></div>
         <div>Broker: <b id="eBroker">—</b></div>

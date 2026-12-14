@@ -668,7 +668,8 @@ export function registerWatchlistRoutes(app, deps) {
       // ── Order log: gives the right PRODUCT (MTF/CNC/MIS) per symbol and lets a
       //    fresh fill appear instantly even before Kotak's books publish it. ──
       const { rows: recent } = await db.query(
-        `SELECT sym, token, qty, side, product, fill_price, target_price, total_value, user_margin, executed_at
+        `SELECT sym, token, qty, side, product, fill_price, target_price, total_value,
+                user_margin, broker_margin, status, executed_at
          FROM manual_watchlist
          WHERE user_id = $1 AND status IN ('EXECUTED','FILLED','OPEN') AND order_id <> 'PAPER'
            AND executed_at > NOW() - INTERVAL '30 days'
@@ -717,16 +718,40 @@ export function registerWatchlistRoutes(app, deps) {
       // ── Enrich every row with: MTF money split (from our order rows), hold age,
       //    and today's first-seen price (DAY P&L reference, "vs open"). ──
       const nowMs = Date.now();
+      const istToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+      const istDateOf = d => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(d));
       positions = positions.map(p => {
         const k = normSym(p.sym);
         const mine = orderBySym.get(k) || [];
         const userMargin = mine.reduce((s, m) => s + Number(m.user_margin || 0), 0) || null;
-        const brokerMargin = mine.reduce((s, m) => s + Number(m.broker_margin || 0), 0) || null;
+        const totalVal = mine.reduce((s, m) => s + Number(m.total_value || 0), 0);
+        // ✅ broker_margin now actually SELECTed; if a legacy row has it 0/NULL,
+        //    derive it: funded = total_value − user_margin (never negative).
+        let brokerMargin = mine.reduce((s, m) => s + Number(m.broker_margin || 0), 0);
+        if (!(brokerMargin > 0) && userMargin && totalVal > 0) brokerMargin = Math.max(0, totalVal - userMargin);
+        brokerMargin = brokerMargin || null;
+
+        const qtySum = mine.reduce((s, m) => s + Number(m.qty || 0), 0);
+        const fillPrice = qtySum > 0
+          ? mine.reduce((s, m) => s + Number(m.fill_price || m.target_price || 0) * Number(m.qty || 0), 0) / qtySum
+          : null;
         const executedAt = mine.map(m => m.executed_at).filter(Boolean).sort()[0] || null;
         const ageDays = executedAt
           ? Math.max(0, Math.floor((nowMs - new Date(executedAt).getTime()) / 86400000))
           : null;
-        return { ...p, userMargin, brokerMargin, executedAt, ageDays };
+        // Confirmed = broker order book says FILLED (our own status), so a
+        // provisional row that is already FILLED renders WITHOUT the ⏳ badge.
+        const confirmed = mine.length > 0 && mine.every(m => m.status === 'FILLED');
+        // Same-day fills: "day" starts at the fill price (there is no pre-fill
+        // exposure). Older fills use today's first-seen price (daily_pc).
+        const executedToday = executedAt
+          ? istDateOf(executedAt) === istToday() : false;
+
+        return {
+          ...p, userMargin, brokerMargin, executedAt, ageDays, fillPrice,
+          confirmed, executedToday,
+          dayOpen: (executedToday && fillPrice > 0) ? fillPrice : null
+        };
       });
 
       let pcMap = new Map();
@@ -736,19 +761,28 @@ export function registerWatchlistRoutes(app, deps) {
           const { rows: pc } = await db.query(
             `SELECT sym, first_px FROM daily_pc WHERE d = CURRENT_DATE AND sym = ANY($1)`, [syms]);
           pcMap = new Map(pc.map(r => [r.sym, Number(r.first_px)]));
-          for (const p of positions) {                     // first portfolio load of the day seeds it
+          for (const p of positions) {
             const k = normSym(p.sym);
+            if (p.dayOpen) { pcMap.set(k, p.dayOpen); continue; }   // same-day fill wins
+            if (pcMap.has(k)) { p.dayOpen = pcMap.get(k); continue; }
             const px = Number(p.ltp) > 0 ? Number(p.ltp) : Number(p.avgPrice) || 0;
-            if (!pcMap.has(k) && px > 0) {
-              pcMap.set(k, px);
-              db.query(
-                `INSERT INTO daily_pc (sym, d, first_px) VALUES ($1, CURRENT_DATE, $2)
-                 ON CONFLICT (sym, d) DO NOTHING`, [k, px]).catch(() => {});
+            if (px > 0) {
+              // Atomic seed: insert today's first price, or RETURN the stored
+              // one if another request seeded it a second earlier (kills the
+              // first-load race that made DAY P&L show "—").
+              try {
+                const { rows: ins } = await db.query(
+                  `INSERT INTO daily_pc (sym, d, first_px) VALUES ($1, CURRENT_DATE, $2)
+                   ON CONFLICT (sym, d) DO UPDATE SET sym = EXCLUDED.sym
+                   RETURNING first_px`, [k, px]);
+                const stored = Number(ins[0]?.first_px) || px;
+                pcMap.set(k, stored);
+                p.dayOpen = stored;
+              } catch { /* table missing / permissions — DAY P&L stays "—" */ }
             }
           }
         }
       } catch (e) { console.warn('daily_pc lookup failed:', e.message); }
-      positions = positions.map(p => ({ ...p, dayOpen: pcMap.get(normSym(p.sym)) || null }));
 
       res.json({
         success: true,

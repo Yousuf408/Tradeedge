@@ -78,6 +78,16 @@ export function registerWatchlistRoutes(app, deps) {
           ADD COLUMN IF NOT EXISTS rej_reason    TEXT,
           ADD COLUMN IF NOT EXISTS note          TEXT
       `);
+      // First-seen price of the day per symbol → DAY P&L reference ("vs open").
+      // Written once per symbol per day by /portfolio/data; survives restarts.
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS daily_pc (
+          sym      TEXT NOT NULL,
+          d        DATE NOT NULL DEFAULT CURRENT_DATE,
+          first_px NUMERIC NOT NULL,
+          PRIMARY KEY (sym, d)
+        );
+      `);
       console.log('🧱 [Watchlist] Budget columns ready (user_margin, broker_margin, total_value, ...)');
     } catch (e) {
       console.error('🧱 [Watchlist] Migration failed:', e.message);
@@ -703,6 +713,42 @@ export function registerWatchlistRoutes(app, deps) {
         });
         console.log(`🧩 [Portfolio] ${buys[0].sym} filled in-app but missing from Kotak books — showing provisional (${qty} qty @ ₹${avgPrice.toFixed(2)})`);
       }
+
+      // ── Enrich every row with: MTF money split (from our order rows), hold age,
+      //    and today's first-seen price (DAY P&L reference, "vs open"). ──
+      const nowMs = Date.now();
+      positions = positions.map(p => {
+        const k = normSym(p.sym);
+        const mine = orderBySym.get(k) || [];
+        const userMargin = mine.reduce((s, m) => s + Number(m.user_margin || 0), 0) || null;
+        const brokerMargin = mine.reduce((s, m) => s + Number(m.broker_margin || 0), 0) || null;
+        const executedAt = mine.map(m => m.executed_at).filter(Boolean).sort()[0] || null;
+        const ageDays = executedAt
+          ? Math.max(0, Math.floor((nowMs - new Date(executedAt).getTime()) / 86400000))
+          : null;
+        return { ...p, userMargin, brokerMargin, executedAt, ageDays };
+      });
+
+      let pcMap = new Map();
+      try {
+        const syms = [...new Set(positions.map(p => normSym(p.sym)))];
+        if (syms.length) {
+          const { rows: pc } = await db.query(
+            `SELECT sym, first_px FROM daily_pc WHERE d = CURRENT_DATE AND sym = ANY($1)`, [syms]);
+          pcMap = new Map(pc.map(r => [r.sym, Number(r.first_px)]));
+          for (const p of positions) {                     // first portfolio load of the day seeds it
+            const k = normSym(p.sym);
+            const px = Number(p.ltp) > 0 ? Number(p.ltp) : Number(p.avgPrice) || 0;
+            if (!pcMap.has(k) && px > 0) {
+              pcMap.set(k, px);
+              db.query(
+                `INSERT INTO daily_pc (sym, d, first_px) VALUES ($1, CURRENT_DATE, $2)
+                 ON CONFLICT (sym, d) DO NOTHING`, [k, px]).catch(() => {});
+            }
+          }
+        }
+      } catch (e) { console.warn('daily_pc lookup failed:', e.message); }
+      positions = positions.map(p => ({ ...p, dayOpen: pcMap.get(normSym(p.sym)) || null }));
 
       res.json({
         success: true,

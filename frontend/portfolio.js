@@ -165,7 +165,7 @@ const stacked = (rupees, percent, cls) =>
   `<td class="${cls || ''}" style="font-weight:700">${rupees}<div style="font-size:11px;opacity:.75;font-weight:600">${percent}</div></td>`;
 
 const POS_COLS = ['SYMBOL', 'PRODUCT', 'QTY', 'AVG PRICE', 'LTP', 'INVESTED', 'CUR. VALUE',
-  'P&L', 'DAY P&L', 'WEIGHT', 'USER MARGIN', 'BROKER FUNDED', 'LEV', 'AGE', 'ACTION'];
+  'P&L', 'DAY P&L', 'USER MARGIN', 'BROKER FUNDED', 'LEV', 'AGE', 'ACTION'];
 
 // Keeps the <thead> in your HTML in sync with the columns we render below,
 // and makes the now-wider table scroll horizontally on small screens.
@@ -226,8 +226,9 @@ function renderPositions() {
     const { p } = r;
     const cls = r.pnl >= 0 ? 'pos' : 'neg';
     const dayCls = r.dayPnl == null ? '' : (r.dayPnl >= 0 ? 'pos' : 'neg');
-    const weight = totalInvested > 0 ? (r.invested / totalInvested) * 100 : null;
-    const tag = p.provisional ? ' <span title="Filled in-app, broker book not synced yet">⏳</span>' : '';
+    // ⏳ only while the fill is NOT yet confirmed by the broker book (FILLED).
+    const tag = (p.provisional && p.confirmed === false)
+      ? ' <span title="Placed, awaiting broker confirmation">⏳</span>' : '';
 
     return `<tr>
       <td><span class="sym">${p.sym}</span>${tag}</td>
@@ -239,7 +240,6 @@ function renderPositions() {
       <td>${inr(r.curValue)}</td>
       ${stacked(inr(r.pnl), pct(r.pnlPct), cls)}
       ${r.dayPnl == null ? '<td style="opacity:.5">—</td>' : stacked(inr(r.dayPnl), pct(r.dayPct), dayCls)}
-      <td>${weight == null ? '—' : weight.toFixed(1) + '%'}</td>
       <td>${r.userM == null ? '<span style="opacity:.5">—</span>' : inr(r.userM)}</td>
       <td>${r.brokerM == null ? '<span style="opacity:.5">—</span>' : inr(r.brokerM)}</td>
       <td>${r.lev ? r.lev.toFixed(1) + 'x' : '—'}</td>
@@ -258,7 +258,7 @@ function renderPositions() {
       <td>${inr(t.invested)}</td><td>${inr(t.cur)}</td>
       ${stacked(inr(t.pnl), pct(totalInvested > 0 ? (t.pnl / totalInvested) * 100 : null), t.pnl >= 0 ? 'pos' : 'neg')}
       ${anyDay ? stacked(inr(t.day), '', t.day >= 0 ? 'pos' : 'neg') : '<td>—</td>'}
-      <td>100%</td><td>${inr(t.userM)}</td><td>${inr(t.brokerM)}</td><td></td><td></td><td></td>
+      <td>${inr(t.userM)}</td><td>${inr(t.brokerM)}</td><td></td><td></td><td></td>
     </tr>`;
   }
 

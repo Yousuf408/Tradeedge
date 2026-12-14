@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -15,7 +16,7 @@
     window.addEventListener('storage', (e) => {
       if (e.key === 'ta_theme') {
         document.documentElement.setAttribute('data-theme', e.newValue);
-        document.body.setAttribute('data-theme', e.newValue);
+        if (document.body) document.body.setAttribute('data-theme', e.newValue);
       }
     });
   </script>
@@ -45,9 +46,10 @@
     
     .table-wrap { overflow-x: auto; padding: 10px 20px 20px 20px; }
     table { width: 100%; border-collapse: collapse; text-align: left; }
-    th { background: var(--bg-main); color: var(--text-muted); font-size: 11px; font-weight: 600; padding: 12px; text-transform: uppercase; border-bottom: 1px solid var(--border); }
-    td { padding: 12px; border-bottom: 1px solid var(--border); }
+    th { background: var(--bg-main); color: var(--text-muted); font-size: 11px; font-weight: 600; padding: 12px; text-transform: uppercase; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    td { padding: 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
     tr:hover td { background: var(--hover-bg); }
+    tfoot td { border-top: 2px solid var(--border); background: var(--bg-main); }
     
     .sym { font-weight: 700; }
     .pos { color: var(--success); }
@@ -58,8 +60,12 @@
     .btn-ghost { background: var(--bg-main); color: var(--text-main); border: 1px solid var(--border); }
     
     /* Summary Strip */
-    .summary-strip { display: flex; gap: 24px; padding: 16px 20px; background: var(--bg-main); border-bottom: 1px solid var(--border); font-weight: 500; }
+    .summary-strip { display: flex; gap: 24px; padding: 16px 20px; background: var(--bg-main); border-bottom: 1px solid var(--border); font-weight: 500; flex-wrap: wrap; align-items: center; }
     .summary-strip div span { font-weight: 700; margin-left: 6px; }
+
+    /* Error banner (shown by portfolio.js only when a broker feed fails) */
+    #pStatus { display: none; padding: 12px 20px; background: rgba(243,156,18,0.12); color: var(--warning); font-weight: 600; border-bottom: 1px solid var(--border); }
+    #pStatus a { color: var(--warning); }
   </style>
 </head>
 <body>
@@ -67,7 +73,8 @@
   <div class="panel">
     <div class="panel-head">
       <span>💼 Portfolio (<span id="pBrokerName">Loading...</span>)</span>
-      <button class="btn btn-ghost" onclick="loadPortfolio()">🔄 Refresh</button>
+      <!-- reloadAll = positions + holdings + global budget (loadPortfolio alone skipped the budget) -->
+      <button class="btn btn-ghost" onclick="reloadAll()">🔄 Refresh</button>
     </div>
 
     <!-- Summary Strip -->
@@ -75,7 +82,11 @@
       <div>Total P&L: <span id="pTotalPnl" class="pos">₹0.00</span></div>
       <div>Open Positions: <span id="pPosCount">0</span></div>
       <div>Holdings: <span id="pHoldCount">0</span></div>
+      <span id="budgetStaleBadge" style="display:none; font-size:11px; background:rgba(243,156,18,.15); color:var(--warning); padding:2px 8px; border-radius:10px; font-weight:700;">balance stale</span>
     </div>
+
+    <!-- Feed-problem banner -->
+    <div id="pStatus"></div>
 
     <!-- Tabs -->
     <div class="tabs">
@@ -93,13 +104,21 @@
             <th>Qty</th>
             <th>Avg Price</th>
             <th>LTP</th>
-            <th>P&L</th>
+            <th>Overall P&L</th>
+            <th>Day P&L</th>
+            <th>Invested</th>
+            <th>Cur. Value</th>
+            <th>User Margin</th>
+            <th>Broker Funded</th>
+            <th>Lev</th>
+            <th>Age</th>
             <th>Action</th>
           </tr>
         </thead>
         <tbody id="posTbody">
-          <tr><td colspan="7" style="text-align:center; padding: 40px; color: var(--text-muted);">Loading positions...</td></tr>
+          <tr><td colspan="14" style="text-align:center; padding: 40px; color: var(--text-muted);">Loading positions...</td></tr>
         </tbody>
+        <tfoot></tfoot>
       </table>
     </div>
 

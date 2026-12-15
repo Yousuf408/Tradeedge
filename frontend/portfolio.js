@@ -424,6 +424,6 @@ window.addEventListener('load', () => {
   reloadAll();
   connectSSE();
   // Safety net if the SSE push never reaches this page (20s is gentle on Kotak)
-  setInterval(() => refreshBudget(), 20000);
-  setInterval(() => loadPortfolio(false), 45000);
+  setInterval(() => refreshBudget(), 300000);
+  setInterval(() => loadPortfolio(false), 300000);
 });

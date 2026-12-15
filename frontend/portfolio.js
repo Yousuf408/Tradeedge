@@ -198,6 +198,12 @@ function syncPosHeader() {
   const table = tbody && tbody.closest('table');
   const thead = table && table.tHead;
   if (!thead) return;
+  // already synced → skip (prevents header rebuild on every 500ms tick render)
+  if (thead.rows.length === 1 && thead.rows[0].cells.length === POS_COLS.length) {
+    table.style.minWidth = '1080px';
+    if (table.parentElement) table.parentElement.style.overflowX = 'auto';
+    return;
+  }
   thead.innerHTML = `<tr>${POS_COLS.map(c => `<th>${c}</th>`).join('')}</tr>`;
   table.style.minWidth = '1080px';
   if (table.parentElement) table.parentElement.style.overflowX = 'auto';
@@ -346,8 +352,19 @@ function updateTotalPnl() {
 
 // ─── 5. LIVE PRICE STREAM (SSE) ───────────────────────────
 let sseRetryTimer = null;
+
+// ✅ Throttled table re-render on live ticks → P&L %, Day P&L, footer stay live
+let portfolioRerenderTimer = null;
+function schedulePortfolioRerender() {
+  if (portfolioRerenderTimer) return;
+  portfolioRerenderTimer = setTimeout(() => {
+    portfolioRerenderTimer = null;
+    renderPositions();
+  }, 500);
+}
+
 function connectSSE() {
-  const token = getToken();
+   const token = getToken();
   if (!token) return;
 
   const es = new EventSource(`${API}/api/screener/stream?token=${token}`);
@@ -367,14 +384,17 @@ function connectSSE() {
       if (data.type === 'ltp' && data.ticks) {
         Object.assign(livePrices, data.ticks);
 
+        let touched = false;   // ✅ did any of these ticks belong to our book?
         for (const [tk, price] of Object.entries(data.ticks)) {
+          if (currentPositions.some(x => String(x.angelToken || x.token) === String(tk))) touched = true;
+
           const posEl = $(`ltp-pos-${tk}`);
           if (posEl) posEl.innerText = inr(price);
 
           const cvEl = $(`cv-pos-${tk}`);
           if (cvEl) {
             const p = currentPositions.find(x => String(x.angelToken || x.token) === String(tk));
-             if (p) {
+            if (p) {
               const cur = price * (Number(p.qty) || 0);
               const inv = (Number(p.avgPrice) || 0) * (Number(p.qty) || 0);
               cvEl.innerText = inr(cur);
@@ -386,7 +406,11 @@ function connectSSE() {
           if (holdEl) holdEl.innerText = inr(price);
         }
         updateTotalPnl();
+
+        // ✅ Recompute ALL P&L columns (% too) + BOOK TOTAL at most once / 500ms
+        if (touched) schedulePortfolioRerender();
       }
+       
     } catch (e) {}
   };
 

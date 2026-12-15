@@ -806,22 +806,41 @@ export function registerWatchlistRoutes(app, deps) {
 
       let pcMap = new Map();
       try {
-        // DAY P&L reference for BOTH books — one lookup, one seed per symbol.
+        // DAY P&L reference for BOTH books — yesterday's CLOSE (same source the
+        // Screener uses) so DAY P&L matches Kotak / Dhan. daily_pc stays only
+        // as a last-resort fallback if the snapshot has nothing.
         const book = [...positions, ...holdings];
         const syms = [...new Set(book.map(p => normSym(p.sym)))];
         if (syms.length) {
+          // ✅ 1) Yesterday's close per symbol from our own snapshot history
+          const prevCloseBySym = new Map();
+          try {
+            const { rows: pcRows } = await db.query(
+              `SELECT DISTINCT ON (norm) norm, day_close FROM (
+                 SELECT REGEXP_REPLACE(UPPER(TRIM(sym)), '[-. ](EQ|BZ|BE|SM|ST)$', '') AS norm,
+                        date, day_close
+                 FROM strategy_bs_snapshot
+                 WHERE date < CURRENT_DATE AND date >= CURRENT_DATE - 10
+                   AND day_close IS NOT NULL AND day_close > 0
+               ) t ORDER BY norm, date DESC`);
+            for (const r of pcRows) prevCloseBySym.set(r.norm, Number(r.day_close));
+          } catch (e) { console.warn('prevClose lookup failed:', e.message); }
+
+          // ✅ 2) Fallback table (first-seen price)
           const { rows: pc } = await db.query(
             `SELECT sym, first_px FROM daily_pc WHERE d = CURRENT_DATE AND sym = ANY($1)`, [syms]);
           pcMap = new Map(pc.map(r => [r.sym, Number(r.first_px)]));
+
           for (const p of book) {
             const k = normSym(p.sym);
             if (p.dayOpen) { pcMap.set(k, p.dayOpen); continue; }   // same-day fill wins
+
+            const prev = prevCloseBySym.get(k);
+            if (prev > 0) { p.dayOpen = prev; pcMap.set(k, prev); continue; }  // ✅ yesterday close
+
             if (pcMap.has(k)) { p.dayOpen = pcMap.get(k); continue; }
             const px = Number(p.ltp) > 0 ? Number(p.ltp) : Number(p.avgPrice) || 0;
             if (px > 0) {
-              // Atomic seed: insert today's first price, or RETURN the stored
-              // one if another request seeded it a second earlier (kills the
-              // first-load race that made DAY P&L show "—").
               try {
                 const { rows: ins } = await db.query(
                   `INSERT INTO daily_pc (sym, d, first_px) VALUES ($1, CURRENT_DATE, $2)
@@ -830,7 +849,7 @@ export function registerWatchlistRoutes(app, deps) {
                 const stored = Number(ins[0]?.first_px) || px;
                 pcMap.set(k, stored);
                 p.dayOpen = stored;
-              } catch { /* table missing / permissions — DAY P&L stays "—" */ }
+              } catch { /* DAY P&L stays "—" */ }
             }
           }
         }

@@ -50,8 +50,10 @@ let currentPositions = [];  // raw rows from the API (shape untouched)
 let currentHoldings = [];   // raw rows from the API (shape untouched)
 let allRows = [];           // normalized + derived rows currently rendered
 let rowsByKey = new Map();  // rowKey -> row      (for live patching)
-let keysByToken = new Map();// token -> [rowKey]  (many rows may share a token)
-let keysBySym = new Map();  // normalized symbol -> [rowKey] (fallback if a stream/row is keyed by symbol)
+let keysByAlias = new Map();// alias -> Set(rowKey); alias = token / symbol /
+                            // symbol-without-suffix, so a tick keyed ANY of those
+                            // ways still reaches the row (broker feeds are not
+                            // consistent about token vs symbol keys).
 let activeBroker = '';
 let lastBalance = null;      // ← never blank the budget when a refresh fails
 let lastBudget = null;
@@ -292,6 +294,14 @@ function derive(r, ltp) {
   return { price, curValue, pnl, pnlPct };
 }
 
+// Every spelling a tick key or a row key may use: raw, de-normalized-away
+// punctuation, and the bare symbol before any exchange suffix (CGCL-EQ → CGCL).
+const aliasesOf = v => {
+  const u = String(v == null ? '' : v).toUpperCase().trim();
+  if (!u) return [];
+  return [...new Set([u, u.replace(/[\s.\-_/]/g, ''), u.split(/[\s.\-_/]/)[0]])];
+};
+
 function visibleRows() {
   const rows = [];
   if (rowFilter !== 'hold') currentPositions.forEach((p, i) => rows.push(buildRow(p, 'pos', i)));
@@ -305,8 +315,7 @@ function renderAll() {
   syncHeader(tbody);
 
   rowsByKey = new Map();
-  keysByToken = new Map();
-  keysBySym = new Map();
+  keysByAlias = new Map();
 
   const emptyBoth = !currentPositions.length && !currentHoldings.length;
   if (emptyBoth) {
@@ -337,12 +346,10 @@ function renderAll() {
 
   allRows.forEach(r => {
     rowsByKey.set(r.key, r);
-    const tk = String(r.token);
-    if (!keysByToken.has(tk)) keysByToken.set(tk, []);
-    keysByToken.get(tk).push(r.key);
-    const sk = normSym(r.sym);
-    if (!keysBySym.has(sk)) keysBySym.set(sk, []);
-    keysBySym.get(sk).push(r.key);
+    for (const a of [...aliasesOf(r.token), ...aliasesOf(r.sym)]) {
+      if (!keysByAlias.has(a)) keysByAlias.set(a, new Set());
+      keysByAlias.get(a).add(r.key);
+    }
   });
 
   tbody.innerHTML = allRows.map(r => {
@@ -501,8 +508,14 @@ function connectSSE() {
           // Ticks are normally keyed by instrument token; fall back to the
           // normalized symbol so a symbol-keyed stream (or a row whose token
           // the broker omitted) still updates live.
-          const keys = keysByToken.get(String(tk)) || keysBySym.get(normSym(tk)) || [];
-          if (!keys || !keys.length) continue;
+          // Match the tick key against every alias of every row (token, symbol,
+          // bare symbol) — whichever naming the stream uses, the row updates.
+          let keys = null;
+          for (const a of aliasesOf(tk)) {
+            const hit = keysByAlias.get(a);
+            if (hit && hit.size) { keys = hit; break; }
+          }
+          if (!keys) continue;
           touched = true;
           // NOTE: a token can map to >1 row (holding + intraday) — update all.
           keys.forEach(k => {

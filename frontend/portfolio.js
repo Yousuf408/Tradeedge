@@ -24,6 +24,10 @@
    ============================================================ */
 
 const API = '';
+const readCookie = k => {
+  const m = document.cookie.match(new RegExp('(?:^|;\\s*)' + k + '=([^;]*)'));
+  return m ? decodeURIComponent(m[1]) : '';
+};
 const getToken = () => {
   try {
     if (window.parent && typeof window.parent.getToken === 'function') {
@@ -32,10 +36,27 @@ const getToken = () => {
     }
   } catch (e) {}
   const keys = ['ta_token', 'token', 'jwt', 'auth_token', 'access_token', 'ta_auth', 'ta_auth_token'];
+  // Mobile webviews often land here before the parent injects the token, and
+  // some builds keep it in sessionStorage/a cookie instead of localStorage —
+  // look everywhere, and in the parent frame too (same-origin iframes share it).
+  const stores = [localStorage, sessionStorage];
+  try { if (window.parent && window.parent.localStorage) stores.push(window.parent.localStorage); } catch (e) {}
+  try { if (window.parent && window.parent.sessionStorage) stores.push(window.parent.sessionStorage); } catch (e) {}
+  for (const store of stores) {
+    for (let k of keys) {
+      let val = '';
+      try { val = store.getItem(k); } catch (e) {}
+      if (val && val.length > 20 && val !== 'undefined' && val !== 'null') return val;
+    }
+  }
   for (let k of keys) {
-    const val = localStorage.getItem(k);
+    const val = readCookie(k);
     if (val && val.length > 20 && val !== 'undefined' && val !== 'null') return val;
   }
+  try {
+    const urlToken = new URLSearchParams(location.search).get('token');
+    if (urlToken && urlToken.length > 20) return urlToken;
+  } catch (e) {}
   return '';
 };
 
@@ -59,6 +80,7 @@ let lastBalance = null;      // ← never blank the budget when a refresh fails
 let lastBudget = null;
 let portfolioError = '';
 let rowFilter = 'all';       // 'all' | 'pos' | 'hold'
+let authRetries = 0;         // backoff counter for the Invalid-token retry loop
 
 // ─── 1. TAB SWITCHING / FILTER ────────────────────────────
 // There is only one tab now ("All Portfolio"). switchTab() is kept as the
@@ -90,6 +112,7 @@ async function loadPortfolio(showLoading = true) {
 
     if (!json.success) throw new Error(json.error || 'portfolio fetch failed');
 
+    authRetries = 0;         // a good response cancels the retry backoff
     activeBroker = json.broker || 'Broker';
     if ($('pBrokerName')) $('pBrokerName').textContent = activeBroker.toUpperCase();
 
@@ -111,6 +134,15 @@ async function loadPortfolio(showLoading = true) {
     console.error('Failed to load portfolio:', err);
     portfolioError = err.message;
     renderStatus();          // ← keep rows, show why they may be incomplete
+    // Mobile/iframes can boot before the parent injects the auth token: every
+    // call 401s ("Invalid token") and the page sat on zeros forever. Retry with
+    // backoff so it heals itself the moment the token becomes available.
+    if (/invalid token|unauthorised|unauthorized|401/i.test(err.message) && authRetries < 4) {
+      authRetries++;
+      setTimeout(() => loadPortfolio(showLoading), 1500 * authRetries);
+    } else {
+      authRetries = 0;
+    }
   }
 }
 

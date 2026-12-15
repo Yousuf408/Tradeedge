@@ -244,5 +244,5 @@ async function quickConnectBroker() {
 // Run status check on load, then refresh every 2 minutes
 window.addEventListener('load', () => {
     setTimeout(updateBrokerStatus, 1000);
-    setInterval(updateBrokerStatus, 120000); // ✅ Auto-refresh balance every 2 mins
+    setInterval(updateBrokerStatus, 300000); // ✅ Auto-refresh balance every 5 mins
 });

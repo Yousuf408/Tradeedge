@@ -754,14 +754,57 @@ export function registerWatchlistRoutes(app, deps) {
         };
       });
 
+      // ── Holdings (CNC) get the SAME enrichment as positions, so the combined
+      //    table can fill every column for delivery rows too: order-log money
+      //    split, hold age, and today's first-seen price for DAY P&L. ──
+      const DELIVERY = /CNC|NRDL|NRML/i;
+      // Only BUY-side order rows count toward a holding's cost basis.
+      const cncOrders = sym => (orderBySym.get(normSym(sym)) || [])
+        .filter(m => DELIVERY.test(String(m.product || '')) && String(m.side).toUpperCase() !== 'SELL');
+
+      const holdings = holdRows.map(h => {
+        const mine = cncOrders(h.sym);
+        const userMargin = mine.reduce((s, m) => s + Number(m.user_margin || 0), 0) || null;
+        const totalVal = mine.reduce((s, m) => s + Number(m.total_value || 0), 0);
+        let brokerMargin = mine.reduce((s, m) => s + Number(m.broker_margin || 0), 0);
+        if (!(brokerMargin > 0) && userMargin && totalVal > 0) brokerMargin = Math.max(0, totalVal - userMargin);
+        brokerMargin = brokerMargin || null;
+
+        const qtySum = mine.reduce((s, m) => s + Number(m.qty || 0), 0);
+        const fillPrice = qtySum > 0
+          ? mine.reduce((s, m) => s + Number(m.fill_price || m.target_price || 0) * Number(m.qty || 0), 0) / qtySum
+          : null;
+        const executedAt = mine.map(m => m.executed_at).filter(Boolean).sort()[0]
+          // Holdings older than the 30-day order window (or transferred in) have
+          // no order row at all, so fall back to the buy date Kotak itself
+          // reports on the holdings feed — otherwise Age would stay blank.
+          || h.executedAt || h.entryDt || h.buyDate || h.lastBuyDate || h.buyDt
+          || h.entryDate || h.transactionDate || null;
+        const ageDays = executedAt
+          ? Math.max(0, Math.floor((nowMs - new Date(executedAt).getTime()) / 86400000))
+          : null;
+        const executedToday = executedAt ? istDateOf(executedAt) === istToday() : false;
+
+        return {
+          ...h, userMargin, brokerMargin, executedAt, ageDays, fillPrice,
+          // A delivery buy filled today starts its "day" at the fill price,
+          // exactly like a position; otherwise daily_pc below supplies it.
+          dayOpen: (executedToday && fillPrice > 0) ? fillPrice : null,
+          // Mark it so the UI never confuses a holding with a position.
+          isHolding: true
+        };
+      });
+
       let pcMap = new Map();
       try {
-        const syms = [...new Set(positions.map(p => normSym(p.sym)))];
+        // DAY P&L reference for BOTH books — one lookup, one seed per symbol.
+        const book = [...positions, ...holdings];
+        const syms = [...new Set(book.map(p => normSym(p.sym)))];
         if (syms.length) {
           const { rows: pc } = await db.query(
             `SELECT sym, first_px FROM daily_pc WHERE d = CURRENT_DATE AND sym = ANY($1)`, [syms]);
           pcMap = new Map(pc.map(r => [r.sym, Number(r.first_px)]));
-          for (const p of positions) {
+          for (const p of book) {
             const k = normSym(p.sym);
             if (p.dayOpen) { pcMap.set(k, p.dayOpen); continue; }   // same-day fill wins
             if (pcMap.has(k)) { p.dayOpen = pcMap.get(k); continue; }
@@ -791,7 +834,7 @@ export function registerWatchlistRoutes(app, deps) {
         marginUsed: marginData.success ? (marginData.marginUsed || 0) : null,
         collateral: marginData.success ? (marginData.collateral || 0) : null,
         positions,
-        holdings: holdRows,
+        holdings,          // ← enriched (was the raw holdRows)
         errors,
         stale: errors.length > 0,
         asOf: Date.now()

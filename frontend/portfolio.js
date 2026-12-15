@@ -42,6 +42,7 @@ const getToken = () => {
 const $ = id => document.getElementById(id);
 const inr = n => '₹' + Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
 const esc = s => String(s).replace(/[^A-Za-z0-9_-]/g, '_');
+const normSym = s => String(s || '').toUpperCase().replace(/[\s.\-]/g, '');
 const num = (v, dflt = 0) => { const n = Number(v); return isFinite(n) ? n : dflt; };
 
 let livePrices = {};        // token(String) -> last traded price
@@ -50,6 +51,7 @@ let currentHoldings = [];   // raw rows from the API (shape untouched)
 let allRows = [];           // normalized + derived rows currently rendered
 let rowsByKey = new Map();  // rowKey -> row      (for live patching)
 let keysByToken = new Map();// token -> [rowKey]  (many rows may share a token)
+let keysBySym = new Map();  // normalized symbol -> [rowKey] (fallback if a stream/row is keyed by symbol)
 let activeBroker = '';
 let lastBalance = null;      // ← never blank the budget when a refresh fails
 let lastBudget = null;
@@ -304,6 +306,7 @@ function renderAll() {
 
   rowsByKey = new Map();
   keysByToken = new Map();
+  keysBySym = new Map();
 
   const emptyBoth = !currentPositions.length && !currentHoldings.length;
   if (emptyBoth) {
@@ -337,6 +340,9 @@ function renderAll() {
     const tk = String(r.token);
     if (!keysByToken.has(tk)) keysByToken.set(tk, []);
     keysByToken.get(tk).push(r.key);
+    const sk = normSym(r.sym);
+    if (!keysBySym.has(sk)) keysBySym.set(sk, []);
+    keysBySym.get(sk).push(r.key);
   });
 
   tbody.innerHTML = allRows.map(r => {
@@ -492,7 +498,10 @@ function connectSSE() {
         let touched = false;
 
         for (const [tk, price] of Object.entries(data.ticks)) {
-          const keys = keysByToken.get(String(tk));
+          // Ticks are normally keyed by instrument token; fall back to the
+          // normalized symbol so a symbol-keyed stream (or a row whose token
+          // the broker omitted) still updates live.
+          const keys = keysByToken.get(String(tk)) || keysBySym.get(normSym(tk)) || [];
           if (!keys || !keys.length) continue;
           touched = true;
           // NOTE: a token can map to >1 row (holding + intraday) — update all.

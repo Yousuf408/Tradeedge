@@ -754,23 +754,28 @@ export function registerWatchlistRoutes(app, deps) {
         };
       });
 
-      // ── Holdings (CNC) get the SAME enrichment as positions, so the combined
-      //    table can fill every column for delivery rows too: order-log money
-      //    split, hold age, and today's first-seen price for DAY P&L. ──
-      const DELIVERY = /CNC|NRDL|NRML/i;
-      // Only BUY-side order rows count toward a holding's cost basis.
-      const cncOrders = sym => (orderBySym.get(normSym(sym)) || [])
-        .filter(m => DELIVERY.test(String(m.product || '')) && String(m.side).toUpperCase() !== 'SELL');
+      // ── Holdings get the SAME enrichment as positions, so the combined table
+      //    can fill every column for delivery rows too: order-log money split,
+      //    hold age, and today's first-seen price for DAY P&L.
+      //    NOTE: we use ALL buy-side order rows for the symbol (no product
+      //    filter) — an MTF-funded position that the broker books under
+      //    holdings must still show its real User Margin / Broker Funded /
+      //    leverage, exactly like the positions tab does. ──
+      const symBuys = sym => (orderBySym.get(normSym(sym)) || [])
+        .filter(m => String(m.side).toUpperCase() !== 'SELL');
 
       const holdings = holdRows.map(h => {
-        const mine = cncOrders(h.sym);
-        const userMargin = mine.reduce((s, m) => s + Number(m.user_margin || 0), 0) || null;
-        const totalVal = mine.reduce((s, m) => s + Number(m.total_value || 0), 0);
-        let brokerMargin = mine.reduce((s, m) => s + Number(m.broker_margin || 0), 0);
-        if (!(brokerMargin > 0) && userMargin && totalVal > 0) brokerMargin = Math.max(0, totalVal - userMargin);
-        brokerMargin = brokerMargin || null;
-
+        const mine = symBuys(h.sym);
         const qtySum = mine.reduce((s, m) => s + Number(m.qty || 0), 0);
+        // Prorate the order-log money split to the shares THIS holding row
+        // represents (the same symbol can carry extra lots as open positions).
+        const scale = qtySum > 0 ? Math.min(1, (Number(h.qty) || 0) / qtySum) : 0;
+        const umRaw = mine.reduce((s, m) => s + Number(m.user_margin || 0), 0);
+        const userMargin = umRaw ? umRaw * scale : null;
+        const totalVal = mine.reduce((s, m) => s + Number(m.total_value || 0), 0);
+        let bmRaw = mine.reduce((s, m) => s + Number(m.broker_margin || 0), 0);
+        if (!(bmRaw > 0) && umRaw && totalVal > 0) bmRaw = Math.max(0, totalVal - umRaw);
+        const brokerMargin = bmRaw ? bmRaw * scale : null;
         const fillPrice = qtySum > 0
           ? mine.reduce((s, m) => s + Number(m.fill_price || m.target_price || 0) * Number(m.qty || 0), 0) / qtySum
           : null;
@@ -786,7 +791,11 @@ export function registerWatchlistRoutes(app, deps) {
         const executedToday = executedAt ? istDateOf(executedAt) === istToday() : false;
 
         return {
-          ...h, userMargin, brokerMargin, executedAt, ageDays, fillPrice,
+          // Kotak's holdings feed often omits the instrument token; without it
+          // SSE ticks (keyed by token) can never reach the row and LTP stays
+          // frozen at the previous close. Backfill it from our own order log.
+          ...h, token: h.token ?? (mine[0] ? mine[0].token : null),
+          userMargin, brokerMargin, executedAt, ageDays, fillPrice,
           // A delivery buy filled today starts its "day" at the fill price,
           // exactly like a position; otherwise daily_pc below supplies it.
           dayOpen: (executedToday && fillPrice > 0) ? fillPrice : null,

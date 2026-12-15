@@ -40,6 +40,23 @@ let lastBalance = null;      // ← never blank the budget when a refresh fails
 let lastBudget = null;
 let portfolioError = '';
 
+// ✅ Angel One token map — SSE ticks are keyed by Angel token, not Kotak token
+let angelTokenBySym = {};
+const normSym = s => String(s || '').toUpperCase().trim().replace(/-EQ$|-BE$|-BL$|-BZ$/, '');
+async function loadAngelTokenMap() {
+  if (Object.keys(angelTokenBySym).length) return;
+  try {
+    const res = await fetch(`${API}/api/stocks`, {
+      headers: { Authorization: 'Bearer ' + getToken() }
+    });
+    if (!res.ok) return;
+    const stocks = await res.json();
+    for (const s of stocks) {
+      if (s && s.sym && s.token) angelTokenBySym[normSym(s.sym)] = String(s.token);
+    }
+  } catch (e) { console.error('Failed to load Angel token map:', e); }
+}
+
 // ─── 1. TAB SWITCHING ─────────────────────────────────────
 function switchTab(tab) {   // only one tab now; kept so old callers don't break
   const sec = $('sectionPos');  if (sec) sec.style.display = 'block';
@@ -71,7 +88,7 @@ async function loadPortfolio(showLoading = true) {
     currentPositions = [
       ...pos,
       ...hold.map(h => ({ ...h, product: h.product || 'CNC' }))
-    ];
+    ].map(p => ({ ...p, angelToken: angelTokenBySym[normSym(p.sym)] || null }));
 
     // balance === null → backend could not read live cash: keep the old number
     // and badge it, instead of freezing silently on the pre-buy value.
@@ -204,7 +221,8 @@ function renderPositions() {
 
   // ── derived per-row numbers (all from data the backend already sends) ──
   const rows = currentPositions.map(p => {
-    const ltp = livePrices[p.token] || p.ltp || 0;
+    const liveTok = p.angelToken || p.token;
+    const ltp = livePrices[liveTok] || p.ltp || 0;
     const qty = Number(p.qty) || 0;
     const avg = Number(p.avgPrice) || 0;
     const invested = avg * qty;
@@ -232,6 +250,7 @@ function renderPositions() {
 
   tbody.innerHTML = rows.map(r => {
     const { p } = r;
+    const liveTok = p.angelToken || p.token;
     const cls = r.pnl >= 0 ? 'pos' : 'neg';
     const dayCls = r.dayPnl == null ? '' : (r.dayPnl >= 0 ? 'pos' : 'neg');
     // ⏳ only while the fill is NOT yet confirmed by the broker book (FILLED).
@@ -243,11 +262,11 @@ function renderPositions() {
       <td>${p.product || 'MIS'}</td>
       <td style="font-weight:600">${r.qty}</td>
       <td>${inr(r.avg)}</td>
-      <td id="ltp-pos-${p.token}" style="font-weight:600">${inr(r.ltp)}</td>
+      <td id="ltp-pos-${liveTok}" style="font-weight:600">${inr(r.ltp)}</td>
       ${stacked(inr(r.pnl), pct(r.pnlPct), cls)}
       ${r.dayPnl == null ? '<td style="opacity:.5">—</td>' : stacked(inr(r.dayPnl), pct(r.dayPct), dayCls)}
       <td>${inr(r.invested)}</td>
-      <td id="cv-pos-${p.token}" class="${r.curValue >= r.invested ? 'pos' : 'neg'}" style="font-weight:600">${inr(r.curValue)}</td>
+      <td id="cv-pos-${liveTok}" class="${r.curValue >= r.invested ? 'pos' : 'neg'}" style="font-weight:600">${inr(r.curValue)}</td>
       <td>${r.userM == null ? '<span style="opacity:.5">—</span>' : inr(r.userM)}</td>
       <td>${r.brokerM == null ? '<span style="opacity:.5">—</span>' : inr(r.brokerM)}</td>
       <td>${r.lev ? r.lev.toFixed(1) + 'x' : '—'}</td>
@@ -288,7 +307,8 @@ function renderHoldings() {
   }
 
   tbody.innerHTML = currentHoldings.map(h => {
-    const ltp = livePrices[h.token] || h.ltp || 0;
+    const liveTok = angelTokenBySym[normSym(h.sym)] || h.token;
+    const ltp = livePrices[liveTok] || h.ltp || 0;
     const pnl = (ltp && h.avgPrice) ? (ltp - h.avgPrice) * h.qty : (h.pnl || 0);
     const pnlClass = pnl >= 0 ? 'pos' : 'neg';
 
@@ -296,7 +316,7 @@ function renderHoldings() {
       <td><span class="sym">${h.sym}</span></td>
       <td style="font-weight:600">${h.qty}</td>
       <td>${inr(h.avgPrice)}</td>
-      <td id="ltp-hold-${h.token}" style="font-weight:600">${inr(ltp)}</td>
+      <td id="ltp-hold-${liveTok}" style="font-weight:600">${inr(ltp)}</td>
       <td class="${pnlClass}" style="font-weight:700">${inr(pnl)}</td>
     </tr>`;
   }).join('');
@@ -307,13 +327,13 @@ function renderHoldings() {
 function updateTotalPnl() {
   let total = 0, invested = 0;
   currentPositions.forEach(p => {
-    const ltp = livePrices[p.token] || p.ltp || 0;
-    total += (ltp && p.avgPrice) ? (ltp - p.avgPrice) * p.qty : (p.pnl || 0);
+    const ltp = livePrices[p.angelToken || p.token] || p.ltp || 0;
+     total += (ltp && p.avgPrice) ? (ltp - p.avgPrice) * p.qty : (p.pnl || 0);
     invested += (Number(p.avgPrice) || 0) * (Number(p.qty) || 0);
   });
   currentHoldings.forEach(h => {
-    const ltp = livePrices[h.token] || h.ltp || 0;
-    total += (ltp && h.avgPrice) ? (ltp - h.avgPrice) * h.qty : (h.pnl || 0);
+    const ltp = livePrices[angelTokenBySym[normSym(h.sym)] || h.token] || h.ltp || 0;
+     total += (ltp && h.avgPrice) ? (ltp - h.avgPrice) * h.qty : (h.pnl || 0);
     invested += (Number(h.avgPrice) || 0) * (Number(h.qty) || 0);
   });
 
@@ -353,8 +373,8 @@ function connectSSE() {
 
           const cvEl = $(`cv-pos-${tk}`);
           if (cvEl) {
-            const p = currentPositions.find(x => String(x.token) === String(tk));
-            if (p) {
+            const p = currentPositions.find(x => String(x.angelToken || x.token) === String(tk));
+             if (p) {
               const cur = price * (Number(p.qty) || 0);
               const inv = (Number(p.avgPrice) || 0) * (Number(p.qty) || 0);
               cvEl.innerText = inr(cur);
@@ -387,6 +407,7 @@ async function exitPosition(sym, qty) {
 
 // ─── 7. RELOAD / INIT ─────────────────────────────────────
 async function reloadAll() {
+  await loadAngelTokenMap();
   await loadPortfolio(false);
   await refreshBudget();
 }

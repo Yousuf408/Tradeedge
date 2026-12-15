@@ -434,5 +434,5 @@ window.addEventListener('load', () => {
   loadWatchlist();
   syncStatus();
   connectSSE();
-  setInterval(syncStatus, 30000);        
+  setInterval(syncStatus, 300000);        
 });

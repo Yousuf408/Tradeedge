@@ -7,7 +7,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Portfolio — TradeAlgo Pro</title>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-
+  
   <script>
     (function() {
       const saved = localStorage.getItem('ta_theme') || 'light';
@@ -33,42 +33,33 @@
       --text-main: #e8ebf5; --text-muted: #7a849e; --brand: #6C5CE7;
       --success: #00b894; --danger: #e17055; --warning: #f39c12; --hover-bg: rgba(108,92,231,0.06);
     }
-
+    
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Inter', sans-serif; }
     body { background-color: var(--bg-main); color: var(--text-main); padding: 16px; font-size: 13px; transition: 0.3s; }
-
+    
     .panel { background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 16px; overflow: hidden; }
     .panel-head { padding: 14px 20px; border-bottom: 1px solid var(--border); font-weight: 600; font-size: 14px; display: flex; justify-content: space-between; align-items: center; }
-
+    
     /* Tabs */
-    .tabs { display: flex; gap: 10px; padding: 0 20px; border-bottom: 1px solid var(--border); background: var(--bg-main); align-items: center; }
+    .tabs { display: flex; gap: 10px; padding: 0 20px; border-bottom: 1px solid var(--border); background: var(--bg-main); }
     .tab-btn { padding: 12px 20px; background: none; border: none; color: var(--text-muted); font-weight: 600; font-size: 13px; cursor: pointer; border-bottom: 2px solid transparent; }
     .tab-btn.active { color: var(--brand); border-bottom-color: var(--brand); }
-
-    /* Optional segment filter (keeps the old "positions only / holdings only"
-       views available without needing a second tab or a second table). */
-    .seg { margin-left: auto; display: flex; gap: 4px; padding: 3px; background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px; }
-    .seg button { padding: 5px 12px; border: none; background: none; border-radius: 6px; font-size: 11px; font-weight: 700; color: var(--text-muted); cursor: pointer; }
-    .seg button.on { background: var(--brand); color: #fff; }
-
+    
     .table-wrap { overflow-x: auto; padding: 10px 20px 20px 20px; }
     table { width: 100%; border-collapse: collapse; text-align: left; }
     th { background: var(--bg-main); color: var(--text-muted); font-size: 11px; font-weight: 600; padding: 12px; text-transform: uppercase; border-bottom: 1px solid var(--border); white-space: nowrap; }
     td { padding: 12px; border-bottom: 1px solid var(--border); white-space: nowrap; }
     tr:hover td { background: var(--hover-bg); }
     tfoot td { border-top: 2px solid var(--border); background: var(--bg-main); }
-
+    
     .sym { font-weight: 700; }
     .pos { color: var(--success); }
     .neg { color: var(--danger); }
-    .kind-pill { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 5px; border: 1px solid var(--border); color: var(--text-muted); }
-    .kind-pos { background: rgba(108,92,231,0.12); color: var(--brand); }
-    .kind-hold { background: rgba(0,184,148,0.12); color: var(--success); }
-
+    
     .btn { padding: 4px 10px; border-radius: 6px; border: none; font-weight: 600; cursor: pointer; font-size: 11px; transition: 0.2s; }
     .btn-danger { background: var(--danger); color: white; }
     .btn-ghost { background: var(--bg-main); color: var(--text-main); border: 1px solid var(--border); }
-
+    
     /* Summary Strip */
     .summary-strip { display: flex; gap: 24px; padding: 16px 20px; background: var(--bg-main); border-bottom: 1px solid var(--border); font-weight: 500; flex-wrap: wrap; align-items: center; }
     .summary-strip div span { font-weight: 700; margin-left: 6px; }
@@ -92,26 +83,19 @@
       <div>Total P&L: <span id="pTotalPnl" class="pos">₹0.00</span></div>
       <div>Open Positions: <span id="pPosCount">0</span></div>
       <div>Holdings: <span id="pHoldCount">0</span></div>
-      <div>Total Rows: <span id="pRowCount">0</span></div>
       <span id="budgetStaleBadge" style="display:none; font-size:11px; background:rgba(243,156,18,.15); color:var(--warning); padding:2px 8px; border-radius:10px; font-weight:700;">balance stale</span>
     </div>
 
     <!-- Feed-problem banner -->
     <div id="pStatus"></div>
 
-    <!-- Single combined tab -->
+    <!-- Tabs -->
     <div class="tabs">
-      <button class="tab-btn active" id="tabAll" onclick="switchTab('all')">All Portfolio</button>
-
-      <div class="seg" id="pFilter">
-        <button class="on" data-f="all"  onclick="setFilter('all')">All</button>
-        <button data-f="pos"  onclick="setFilter('pos')">Positions</button>
-        <button data-f="hold" onclick="setFilter('hold')">Holdings</button>
-      </div>
+      <button class="tab-btn active" id="tabPos" onclick="switchTab('all')">All Portfolio</button>
     </div>
 
-    <!-- Combined Table: MTF/MIS positions + CNC holdings in one detailed grid -->
-    <div id="sectionAll" class="table-wrap">
+    <!-- Positions Table -->
+    <div id="sectionPos" class="table-wrap">
       <table>
         <thead>
           <tr>
@@ -131,12 +115,13 @@
             <th>Action</th>
           </tr>
         </thead>
-        <tbody id="allTbody">
-          <tr><td colspan="14" style="text-align:center; padding: 40px; color: var(--text-muted);">Loading portfolio...</td></tr>
+        <tbody id="posTbody">
+          <tr><td colspan="14" style="text-align:center; padding: 40px; color: var(--text-muted);">Loading positions...</td></tr>
         </tbody>
         <tfoot></tfoot>
       </table>
     </div>
+
   </div>
 
   <script src="portfolio.js"></script>

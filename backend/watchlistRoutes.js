@@ -202,7 +202,7 @@ export function registerWatchlistRoutes(app, deps) {
                (Number(o.tradedQty || 0) >= Number(row.qty || 0) && Number(o.tradedQty || 0) > 0)) newStatus = 'FILLED';
       else newStatus = 'OPEN';
 
-      await db.query(
+           await db.query(
         `UPDATE manual_watchlist
          SET status = $1, broker_status = $2, fill_price = COALESCE($3, fill_price), rej_reason = $4
          WHERE id = $5`,
@@ -210,8 +210,17 @@ export function registerWatchlistRoutes(app, deps) {
       );
       updated++;
       if (newStatus === 'FILLED') filledRows.push({ ...row, fill_price: Number(o.avgPrice) || row.fill_price });
-    }
 
+      // ✅ Once terminal, purge from activeWatchlist so it can never re-fire.
+      if (['FILLED', 'REJECTED', 'CANCELLED'].includes(newStatus)) {
+        const list = activeWatchlist.get(username);
+        if (list) {
+          const idx = list.findIndex(x => x.id === row.id);
+          if (idx >= 0) list.splice(idx, 1);
+        }
+      }
+    }
+     
     if (updated) {
       console.log(`🔄 [Watchlist] Status sync: ${updated} order(s) updated from Kotak`);
       pushToUser(username, { type: 'portfolio_updated', reason: 'status_sync', updated, filled: filledRows.length, ts: Date.now() });
@@ -556,15 +565,36 @@ export function registerWatchlistRoutes(app, deps) {
 
         console.log(`🎯 [Watchlist] TRIGGERED: ${order.sym} ${order.side} @ ₹${price} (Target: ₹${target}) for ${userId}`);
 
+        // ✅ 1) INSTANT RAM LOCK: remove from activeWatchlist right away so the
+        //       very next WS tick cannot see this order again.
+        orders.splice(i, 1);
+
+        // ✅ 2) DB ATOMIC LOCK: only proceed if this row is still PENDING.
+        //       Concurrent ticks / server restarts can never double-fire.
+        let claimed = false;
+        try {
+          const lockRes = await db.query(
+            `UPDATE manual_watchlist
+             SET status = 'EXECUTING'
+             WHERE id = $1 AND status = 'PENDING'
+             RETURNING id`,
+            [order.id]
+          );
+          claimed = lockRes.rowCount > 0;
+        } catch (e) {
+          console.error(`❌ [Watchlist] DB lock failed for #${order.id}:`, e.message);
+        }
+        if (!claimed) {
+          console.log(`⏭️ [Watchlist] #${order.id} ${order.sym} already claimed by another tick — skipping`);
+          continue;
+        }
+
         try {
           const broker = await getBroker(userId);
 
           if (broker === 'kotak') {
             await ensureKotakSession(userId, db);
             const fireQty = Number(order.qty);
-
-            // ✅ LOCK THE ORDER SO IT DOESN'T FIRE TWICE
-            order.status = 'EXECUTING';
 
             console.log(`💸 [Watchlist] Firing REAL Kotak LIMIT order for ${order.sym} qty=${fireQty} @ ₹${target}...`);
             const result = await placeKotakOrder(userId, {
@@ -575,6 +605,7 @@ export function registerWatchlistRoutes(app, deps) {
               type: 'LMT',
               product: order.product
             });
+             
 
             if (result.success) {
               order.status = 'EXECUTED';
@@ -627,7 +658,7 @@ export function registerWatchlistRoutes(app, deps) {
             );
             pushToUser(userId, { type: 'portfolio_updated', reason: 'paper_fill', sym: order.sym, ts: Date.now() });
           }
-        } catch (e) {
+               } catch (e) {
           console.error(`❌ [Watchlist] Error:`, e.message);
           order.status = 'SKIPPED';
           await db.query(
@@ -635,7 +666,7 @@ export function registerWatchlistRoutes(app, deps) {
             [e.message, order.id]
           );
         }
-        orders.splice(i, 1);
+        // ✅ splice already done at the top before placing the order
       }
     }
   };

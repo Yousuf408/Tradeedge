@@ -790,16 +790,16 @@ export function registerWatchlistRoutes(app, deps) {
           : null;
         const executedToday = executedAt ? istDateOf(executedAt) === istToday() : false;
 
+                // ✅ Determine product from DB order log first, then Kotak's own field
+        const prodFromOrder = mine.find(m => /MTF/i.test(m.product))?.product;
+        const isMtf = !!prodFromOrder || /mtf|pay\s*late/i.test(String(h.prod || h.product || h.type || ''));
+        const product = isMtf ? 'MTF' : (h.product || 'CNC');
+
         return {
-          // Kotak's holdings feed often omits the instrument token; without it
-          // SSE ticks (keyed by token) can never reach the row and LTP stays
-          // frozen at the previous close. Backfill it from our own order log.
           ...h, token: h.token ?? (mine[0] ? mine[0].token : null),
+          product,
           userMargin, brokerMargin, executedAt, ageDays, fillPrice,
-          // A delivery buy filled today starts its "day" at the fill price,
-          // exactly like a position; otherwise daily_pc below supplies it.
           dayOpen: (executedToday && fillPrice > 0) ? fillPrice : null,
-          // Mark it so the UI never confuses a holding with a position.
           isHolding: true
         };
       });
@@ -911,7 +911,7 @@ export function registerWatchlistRoutes(app, deps) {
 
       console.log(`🚪 [Exit] ${username} squaring off ${kotakSym} qty=${absQty} side=${exitSide} product=${finalProduct} LMT @ ₹${exitPrice} (LTP ₹${basePx})`);
 
-      const result = await placeKotakOrder(username, {
+      let result = await placeKotakOrder(username, {
         sym: kotakSym,
         qty: absQty,
         side: exitSide,
@@ -920,10 +920,25 @@ export function registerWatchlistRoutes(app, deps) {
         product: finalProduct
       });
 
+      // ✅ Fallback: if CNC rejected because holding is actually MTF, retry once as MTF
+      if (!result.success && finalProduct === 'CNC' &&
+          /insufficient quantity|mtf|pay\s*late|product type/i.test(result.error || '')) {
+        console.log(`🔁 [Exit] ${sym} is MTF holding — retrying exit as MTF...`);
+        result = await placeKotakOrder(username, {
+          sym: kotakSym,
+          qty: absQty,
+          side: exitSide,
+          price: exitPrice,
+          type: 'LMT',
+          product: 'MTF'
+        });
+      }
+
       if (!result.success) {
         console.error(`❌ [Exit] Kotak order failed for ${sym}: ${result.error}`);
         return res.json({ success: false, error: result.error || 'Kotak exit order failed' });
       }
+       
 
       console.log(`✅ [Exit] Order placed: ${result.orderId} (${kotakSym} ${exitSide} ${absQty})`);
 

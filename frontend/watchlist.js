@@ -70,14 +70,132 @@ async function loadStockList() {
         return true;
       });
 
-    $('stockList').innerHTML = allStocks.map(s =>
-      `<option value="${s.sym}">${s.sym}${s.dyn ? '  •  live price only' : '  ·  ' + (s.sector || 'CORE')}</option>`
+    // STEP 9: the <datalist> is kept filled for backward compatibility (if an old
+    // cached HTML still has list="stockList"), but the new filtered dropdown below
+    // is what the user actually sees.
+    const datalist = $('stockList');
+    if (datalist) datalist.innerHTML = allStocks.map(st =>
+      `<option value="${st.sym}">${st.sym}</option>`
     ).join('');
+
+    initStockSearch();
 
     console.log(`🌐 Search universe: ${allStocks.filter(s => !s.dyn).length} core + ${allStocks.filter(s => s.dyn).length} dynamic`);
   } catch (err) {
     console.error('Failed to load stock list:', err);
   }
+}
+
+// ─── 1b. BROKER-STYLE SYMBOL SEARCH DROPDOWN (STEP 9) ──────
+// Behaviour like a standard broker: empty box = no giant dump, typing = only
+// matching names (starts-with ranked above contains), max 50 rows, keyboard
+// + mouse pick. Data source is the already-loaded `allStocks` array, so this
+// adds ZERO network calls. Selecting a row sets the exact symbol and fires a
+// 'change' event, which is what the existing checkMargin listener expects —
+// so nothing downstream (margin, add order, token lookup) had to be touched.
+const DD_LIMIT = 50;
+let ddBox = null, ddInput = null, ddMatches = [], ddActive = -1, ddTimer = null, ddBound = false;
+
+function ddSearch(raw) {
+  const q = String(raw || '').toUpperCase().trim();
+  if (!q) return [];
+  const starts = [], contains = [];
+  for (const st of allStocks) {
+    const sym = String(st.sym || '').toUpperCase();
+    if (sym.startsWith(q)) starts.push(st);
+    else if (sym.includes(q)) contains.push(st);
+    if (starts.length >= DD_LIMIT) break;
+  }
+  return starts.concat(contains).slice(0, DD_LIMIT);
+}
+
+function ddPaint() {
+  if (!ddBox) return;
+  if (!ddMatches.length) {
+    ddBox.innerHTML = `<div class="stock-dd-hint">No symbol matches “${(ddInput.value || '').toUpperCase()}”</div>`;
+    ddBox.style.display = 'block';
+    return;
+  }
+  ddBox.innerHTML = ddMatches.map((st, i) => `
+    <div class="stock-dd-row${i === ddActive ? ' active' : ''}" data-i="${i}">
+      <span class="sym">${st.sym}</span>
+      <span class="meta${st.dyn ? ' dyn' : ''}">${st.dyn ? '• live price only' : (st.sector || 'CORE')}</span>
+    </div>`).join('');
+  ddBox.style.display = 'block';
+}
+
+function ddOpenWith(q) {
+  ddMatches = ddSearch(q);
+  ddActive = ddMatches.length ? 0 : -1;
+  ddPaint();
+}
+
+function ddClose() {
+  if (!ddBox) return;
+  ddBox.style.display = 'none';
+  ddBox.innerHTML = '';
+  ddMatches = []; ddActive = -1;
+}
+
+function ddMove(step) {
+  if (!ddMatches.length) return;
+  ddActive = (ddActive + step + ddMatches.length) % ddMatches.length;
+  ddPaint();
+  const row = ddBox && ddBox.querySelector('.stock-dd-row.active');
+  if (row && row.scrollIntoView) row.scrollIntoView({ block: 'nearest' });
+}
+
+function ddPick(i) {
+  const st = ddMatches[i];
+  if (!st || !ddInput) return;
+  ddInput.value = st.sym;          // exact symbol → allStocks.find(...) keeps working
+  ddClose();
+  ddInput.blur();
+  // keep the existing margin flow alive: checkMargin is bound to 'change'
+  try { ddInput.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
+}
+
+function initStockSearch() {
+  ddInput = $('wSym');
+  ddBox = $('stockListDD');
+  if (!ddInput || !ddBox) return;   // old HTML without the new div → datalist path still works
+  if (ddBound) return;
+  ddBound = true;
+
+  ddInput.addEventListener('input', () => {
+    clearTimeout(ddTimer);
+    const q = ddInput.value;
+    ddTimer = setTimeout(() => {
+      if (!String(q || '').trim()) { ddClose(); return; }   // empty box shows nothing, not 2816 rows
+      ddOpenWith(q);
+    }, 60);
+  });
+
+  ddInput.addEventListener('focus', () => {
+    if (String(ddInput.value || '').trim()) ddOpenWith(ddInput.value);
+  });
+
+  ddInput.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); ddActive < 0 ? ddOpenWith(ddInput.value) : ddMove(1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); ddMove(-1); }
+    else if (e.key === 'Escape') { ddClose(); }
+    else if (e.key === 'Enter' && ddMatches.length && ddBox.style.display !== 'none') {
+      e.preventDefault();          // stops the panel submitting while picking a symbol
+      ddPick(ddActive < 0 ? 0 : ddActive);
+    }
+  });
+
+  // mousedown (not click) so it wins over blur
+  ddBox.addEventListener('mousedown', (e) => {
+    const row = e.target.closest('.stock-dd-row');
+    if (!row) return;
+    e.preventDefault();
+    ddPick(Number(row.dataset.i));
+  });
+
+  document.addEventListener('click', (e) => {
+    if (e.target !== ddInput && ddBox && !ddBox.contains(e.target)) ddClose();
+  });
 }
 
 // ─── 2. FETCH & RENDER WATCHLIST ──────────────────────────

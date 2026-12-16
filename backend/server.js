@@ -51,7 +51,9 @@ import {
   getJwt as getJwtBS
 } from './brokers/angelone/Angel_BS.js';
 
-import { startWS, stopWS, getWSStatus } from './brokers/angelone/Angel_WS.js';
+import { startWS, stopWS, getWSStatus, addTokens } from './brokers/angelone/Angel_WS.js';
+/* STEP 4 — dynamic watchlist subscriptions (new file, additive only) */
+import { initDynFeed, addDynamicTokens, restoreDynamicTokens, getDynStats } from './brokers/angelone/Angel_DynFeed.js';
 import { startDepthWS, resubscribeDepth, getDepthStatus } from './brokers/angelone/Angel_Depth.js';
 import * as AngelDepth from './brokers/angelone/Angel_Depth.js';
 
@@ -1079,6 +1081,9 @@ app.get('/api/stocks/all', auth, (req, res) => {
   if (!q) return res.json(UNIVERSE_STOCKS);
   res.json(UNIVERSE_STOCKS.filter(s => s.sym.includes(q)).slice(0, 60));
 });
+
+/* STEP 4 — quota visibility: /api/dynfeed/status  (debug only, no logic here) */
+app.get('/api/dynfeed/status', auth, (req, res) => res.json({ ...getDynStats(), ws: getWSStatus() }));
 
 app.get('/api/broker/status', auth, async (req, res) => {
   try {
@@ -2577,6 +2582,21 @@ app.listen(PORT, async () => {
   console.log(`✅ Server on port ${PORT} — v5.53 (Ultra Clean)`);
   
   initMarginService(db, getBrokerSession);
+
+  /* STEP 4 — dynamic feed registry. Reuses the SAME WS connection that
+     startWebSocketForReadyPhase() opens; opens no extra socket, changes no flow.
+     restore runs only after WS is up (guarded inside DynFeed) and is non-blocking. */
+  initDynFeed({
+    db,
+    addWsTokens: addTokens,
+    coreCount: STOCKS.length,
+    isDynToken,
+    isWsReady: () => wsStarted,
+    restoreSQL: 'SELECT DISTINCT token FROM manual_watchlist'
+  });
+  app.addDynamicTokens = addDynamicTokens;   // STEP 7 will call this from /api/watchlist/add
+  app.getDynStats = getDynStats;
+  restoreDynamicTokens();
 
   try { 
     await loginREST(); 

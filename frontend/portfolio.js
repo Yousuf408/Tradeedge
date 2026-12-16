@@ -277,7 +277,7 @@ function renderPositions() {
       <td>${r.brokerM == null ? '<span style="opacity:.5">—</span>' : inr(r.brokerM)}</td>
       <td>${r.lev ? r.lev.toFixed(1) + 'x' : '—'}</td>
       <td>${ageStr(p.ageDays)}</td>
-      <td><button class="btn btn-danger" onclick="exitPosition('${p.sym}', '${r.qty}')">Exit</button></td>
+      <td><button class="btn btn-danger" onclick="exitPosition('${p.sym}', '${r.qty}', '${p.product || 'CNC'}')">Exit</button></td>
     </tr>`;
   }).join('');
 
@@ -422,11 +422,50 @@ function connectSSE() {
 }
 
 // ─── 6. ACTION HANDLERS ───────────────────────────────────
-async function exitPosition(sym, qty) {
-  if (!confirm(`Are you sure you want to square off ${sym}?`)) return;
-  // Note: We will wire this to the backend order placement route in the next step
-  alert(`Order placement to square off ${sym} will be wired in the next step.`);
-  reloadAll();
+async function exitPosition(sym, qty, product) {
+  const prod = (product || 'CNC').toUpperCase();
+  const ok = confirm(
+    `⚠️ Really want to EXIT from this trade?\n\n` +
+    `Symbol : ${sym}\n` +
+    `Qty    : ${qty}\n` +
+    `Product: ${prod}\n\n` +
+    `This will place a MARKET SELL order on Kotak.`
+  );
+  if (!ok) return;
+
+  try {
+    const res = await fetch(`${API}/api/watchlist/exit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + getToken()
+      },
+      body: JSON.stringify({ sym, qty: Math.abs(Number(qty)), product: prod })
+    });
+    const json = await res.json();
+
+    if (json.success) {
+      if (typeof showToast === 'function') {
+        showToast('✅ Exit Order Sent', `${sym} (${prod}) market order placed. ID: ${json.orderId || '—'}`);
+      } else {
+        alert(`✅ Exit order placed for ${sym} (Order ID: ${json.orderId || '—'})`);
+      }
+      setTimeout(() => reloadAll(), 1500);
+    } else {
+      if (typeof showToast === 'function') {
+        showToast('❌ Exit Failed', json.error || 'Kotak rejected the exit order');
+      } else {
+        alert('❌ Exit failed: ' + (json.error || 'Unknown error'));
+      }
+    }
+  } catch (err) {
+    console.error('Exit failed:', err);
+    if (typeof showToast === 'function') {
+      showToast('❌ Network Error', err.message || 'Could not reach server');
+    } else {
+      alert('Exit request failed: ' + err.message);
+    }
+  }
 }
 
 // ─── 7. RELOAD / INIT ─────────────────────────────────────

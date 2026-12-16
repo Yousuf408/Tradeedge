@@ -536,29 +536,50 @@ function connectSSE() {
 }
 
 // ─── 6. ACTION HANDLERS ───────────────────────────────────
-async function exitPosition(sym, qty, product, ltp) {
+// ✅ Modal-driven Exit: single popup with quantity field
+let pendingExit = null; // { sym, product, fullQty, ltp }
+
+function exitPosition(sym, qty, product, ltp) {
   const prod = (product || 'CNC').toUpperCase();
   const fullQty = Math.abs(Number(qty)) || 0;
   if (!fullQty) return alert('Invalid quantity');
 
-  const ok = confirm(
-    `⚠️ Really want to EXIT from this trade?\n\n` +
-    `Symbol : ${sym}\n` +
-    `Qty    : ${fullQty}\n` +
-    `Product: ${prod}\n` +
-        `LTP    : ₹${ltp}\n\n` +
-    `You'll choose quantity on the next step.`
-  );
-  if (!ok) return;
+  pendingExit = { sym, product: prod, fullQty, ltp: Number(ltp) || 0 };
 
-  // ✅ Ask how much qty to exit
-  const input = prompt(`How many shares of ${sym} do you want to exit? (1 – ${fullQty})`, String(fullQty));
-  if (input === null) return; // cancelled
-  const exitQty = Math.floor(Number(input));
+  $('exitModalSym').innerText = sym;
+  $('exitModalProd').innerText = prod;
+  $('exitModalFullQty').innerText = fullQty;
+  $('exitModalMax').innerText = fullQty;
+  $('exitModalLtp').innerText = '₹' + pendingExit.ltp;
+  $('exitModalQty').value = fullQty;
+  $('exitModalQty').max = fullQty;
+  $('exitModalErr').innerText = '';
+  $('exitModalConfirmBtn').disabled = false;
+  $('exitModalConfirmBtn').innerText = '🚪 Confirm Exit';
+
+  $('exitModal').classList.add('show');
+  setTimeout(() => $('exitModalQty').focus(), 50);
+}
+
+function closeExitModal() {
+  pendingExit = null;
+  $('exitModal').classList.remove('show');
+}
+
+async function confirmExitModal() {
+  if (!pendingExit) return;
+  const { sym, product: prod, fullQty, ltp } = pendingExit;
+
+  const rawQty = $('exitModalQty').value;
+  const exitQty = Math.floor(Number(rawQty));
   if (!Number.isFinite(exitQty) || exitQty <= 0 || exitQty > fullQty) {
-    alert(`Invalid quantity. Enter a number between 1 and ${fullQty}.`);
+    $('exitModalErr').innerText = `Enter a valid qty between 1 and ${fullQty}`;
     return;
   }
+
+  const btn = $('exitModalConfirmBtn');
+  btn.disabled = true;
+  btn.innerText = '⏳ Placing...';
 
   try {
     const res = await fetch(`${API}/api/watchlist/exit`, {
@@ -567,31 +588,28 @@ async function exitPosition(sym, qty, product, ltp) {
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + getToken()
       },
-      body: JSON.stringify({ sym, qty: exitQty, product: prod, ltp: Number(ltp) || 0 })
+      body: JSON.stringify({ sym, qty: exitQty, product: prod, ltp })
     });
     const json = await res.json();
 
     if (json.success) {
+      closeExitModal();
       if (typeof showToast === 'function') {
-        showToast('✅ Exit Order Sent', `${sym} (${prod}) limit order placed. ID: ${json.orderId || '—'}`);
+        showToast('✅ Exit Order Sent', `${exitQty} × ${sym} (${prod}) limit order placed. ID: ${json.orderId || '—'}`);
       } else {
-        alert(`✅ Exit order placed for ${sym} (Order ID: ${json.orderId || '—'})`);
+        alert(`✅ Exit order placed: ${exitQty} × ${sym}`);
       }
       setTimeout(() => reloadAll(), 1500);
     } else {
-      if (typeof showToast === 'function') {
-        showToast('❌ Exit Failed', json.error || 'Kotak rejected the exit order');
-      } else {
-        alert('❌ Exit failed: ' + (json.error || 'Unknown error'));
-      }
+      $('exitModalErr').innerText = json.error || 'Kotak rejected the exit order';
+      btn.disabled = false;
+      btn.innerText = '🚪 Confirm Exit';
     }
   } catch (err) {
     console.error('Exit failed:', err);
-    if (typeof showToast === 'function') {
-      showToast('❌ Network Error', err.message || 'Could not reach server');
-    } else {
-      alert('Exit request failed: ' + err.message);
-    }
+    $('exitModalErr').innerText = err.message || 'Network error';
+    btn.disabled = false;
+    btn.innerText = '🚪 Confirm Exit';
   }
 }
 

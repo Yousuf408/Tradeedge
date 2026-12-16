@@ -369,6 +369,26 @@ export function registerWatchlistRoutes(app, deps) {
         return res.status(409).json({ success: false, error: 'Duplicate pending order already exists for this symbol / side / trigger price.' });
       }
 
+      /* ── STEP 7 (2026-12-16) — DYNAMIC UNIVERSE SUBSCRIBE ──────────────
+         Non-Nifty500 symbol from Angel_all_stocks.json: subscribe its Angel
+         token on the EXISTING WS socket so live LTP starts flowing.
+         - one-time, idempotent, and intentionally NEVER unsubscribed
+         - DynFeed owns the quota guard (core + dynamic <= 900)
+         - failure here must not block the order → wrapped, non-fatal
+         Core Nifty 500 tokens are skipped (already subscribed at boot). */
+      let dynFeed = null;
+      try {
+        if (typeof app.isDynToken === 'function' && app.isDynToken(token) && typeof app.addDynamicTokens === 'function') {
+          dynFeed = app.addDynamicTokens([String(token)]);
+          if (dynFeed && dynFeed.ok) app.noteDynSym?.(String(token), sym);
+          console.log(dynFeed && dynFeed.ok
+            ? `🧿 [Watchlist] dynamic feed ${dynFeed.added ? 'SUBSCRIBED' : 'already live'}: ${sym} (token ${token}) | dyn=${dynFeed.total}`
+            : `⚠️  [Watchlist] dynamic feed NOT subscribed for ${sym}: ${dynFeed && dynFeed.reason || 'DynFeed unavailable'}`);
+        }
+      } catch (e) {
+        console.error('⚠️  [Watchlist] dynamic subscribe error (order still saved):', e.message);
+      }
+
       const broker = await getBroker(username);
       const b = await computeBudgets(username, broker, sym, qty, target_price, finalProduct, finalSide);
 
@@ -384,7 +404,7 @@ export function registerWatchlistRoutes(app, deps) {
       await refreshPending(username);
       console.log(`💰 [Watchlist] Added ${sym}: User ${b.userMargin == null ? '—' : '₹' + b.userMargin.toFixed(0)} | Broker ${b.userMargin == null ? '—' : '₹' + b.brokerMargin.toFixed(0)} | Total ₹${b.totalValue.toFixed(0)} (${b.marginSource})`);
 
-      res.json({ success: true, data: rows[0] });
+      res.json({ success: true, data: rows[0], dynFeed: dynFeed ? { ok: !!dynFeed.ok, added: dynFeed.added || 0, total: dynFeed.total || 0, reason: dynFeed.reason || null } : null });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }

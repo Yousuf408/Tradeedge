@@ -872,9 +872,78 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
+   // ─── 6b. EXIT POSITION / HOLDING (Market square-off) ──────
+  router.post('/exit', auth, async (req, res) => {
+    try {
+      const username = getUser(req);
+      const { sym, qty, product, side } = req.body || {};
+      if (!sym || !qty) {
+        return res.status(400).json({ success: false, error: 'sym and qty required' });
+      }
+
+      const broker = await getBroker(username);
+      if (broker !== 'kotak') {
+        return res.status(400).json({ success: false, error: 'Exit is supported only for Kotak right now' });
+      }
+
+      await ensureKotakSession(username, db);
+
+      // Normalize symbol (append -EQ if bare symbol)
+      const cleanSym = String(sym).toUpperCase().trim();
+      const kotakSym = cleanSym.includes('-') ? cleanSym : `${cleanSym}-EQ`;
+
+      // Exit side: opposite of holding. Default: long → SELL, short → BUY
+      const absQty = Math.abs(Number(qty));
+      const exitSide = side
+        ? String(side).toUpperCase()
+        : (Number(qty) < 0 ? 'BUY' : 'SELL');
+
+      const validProducts = ['CNC', 'MIS', 'MTF'];
+      const finalProduct = validProducts.includes(String(product || '').toUpperCase())
+        ? String(product).toUpperCase()
+        : 'CNC';
+
+      console.log(`🚪 [Exit] ${username} squaring off ${kotakSym} qty=${absQty} side=${exitSide} product=${finalProduct} (MKT)`);
+
+      const result = await placeKotakOrder(username, {
+        sym: kotakSym,
+        qty: absQty,
+        side: exitSide,
+        price: 0,          // MKT
+        type: 'MKT',
+        product: finalProduct
+      });
+
+      if (!result.success) {
+        console.error(`❌ [Exit] Kotak order failed for ${sym}: ${result.error}`);
+        return res.json({ success: false, error: result.error || 'Kotak exit order failed' });
+      }
+
+      console.log(`✅ [Exit] Order placed: ${result.orderId} (${kotakSym} ${exitSide} ${absQty})`);
+
+      // Tell portfolio + header budget to refresh immediately
+      pushToUser(username, {
+        type: 'portfolio_updated',
+        reason: 'exit_order_placed',
+        sym: kotakSym,
+        orderId: result.orderId,
+        ts: Date.now()
+      });
+
+      // Confirm fill shortly after
+      setTimeout(() => { syncOrderStatuses(username).catch(() => {}); }, 3000);
+      setTimeout(() => { syncOrderStatuses(username).catch(() => {}); }, 15000);
+
+      return res.json({ success: true, orderId: result.orderId, raw: result.raw || null });
+    } catch (err) {
+      console.error('❌ [Exit] Error:', err.message);
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
   // ─── 7. UNIVERSAL BROKER BALANCE (For Header & Sidebar) ───
   const BALANCE_TTL_MS = 4000; // protect Kotak from header polls; a fill busts it
-
+   
   router.get('/balance', auth, async (req, res) => {
     try {
       const username = getUser(req);

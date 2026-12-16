@@ -144,9 +144,12 @@ const normSym = s => String(s || '').toUpperCase().trim().replace(/-EQ$|-BE$|-BL
 async function loadAngelTokenMap() {
   if (Object.keys(angelTokenBySym).length) return;
   try {
-    const res = await fetch(`${API}/api/stocks`, {
-      headers: { Authorization: 'Bearer ' + getToken() }
-    });
+    // STEP 8 (2026-12-16): use the full universe so watchlist symbols that are
+    // NOT in Nifty 500 still resolve an Angel token → live LTP column updates.
+    // Falls back to /api/stocks if the backend version is older (safe rollback).
+    const headers = { Authorization: 'Bearer ' + getToken() };
+    let res = await fetch(`${API}/api/stocks/all`, { headers });
+    if (!res.ok) res = await fetch(`${API}/api/stocks`, { headers });
     if (!res.ok) return;
     const stocks = await res.json();
     for (const s of stocks) {

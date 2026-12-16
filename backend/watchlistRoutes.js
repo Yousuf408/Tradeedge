@@ -935,10 +935,10 @@ export function registerWatchlistRoutes(app, deps) {
         ? String(product).toUpperCase()
         : 'CNC';
 
-            // Market-like Limit: 0.1% below LTP for SELL, 0.1% above for BUY → instant fill
-      const exitPrice = exitSide === 'SELL'
-        ? +(basePx * 0.999).toFixed(2)
-        : +(basePx * 1.001).toFixed(2);
+      // Market-like Limit + round to NSE tick size (0.05) to avoid error 16283
+      const roundTick = p => Math.round(p / 0.05) * 0.05;
+      const exitPrice = +(roundTick(exitSide === 'SELL' ? basePx * 0.999 : basePx * 1.001)).toFixed(2);
+       
 
       // ✅ Auto AMO when market is closed (outside 09:15–15:30 IST, Mon–Fri)
       const ist = new Date(Date.now() + 5.5 * 3600 * 1000);

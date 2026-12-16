@@ -277,7 +277,7 @@ function renderPositions() {
       <td>${r.brokerM == null ? '<span style="opacity:.5">—</span>' : inr(r.brokerM)}</td>
       <td>${r.lev ? r.lev.toFixed(1) + 'x' : '—'}</td>
       <td>${ageStr(p.ageDays)}</td>
-      <td><button class="btn btn-danger" onclick="exitPosition('${p.sym}', '${r.qty}', '${p.product || 'CNC'}')">Exit</button></td>
+            <td><button class="btn btn-danger" onclick="exitPosition('${p.sym}', '${r.qty}', '${p.product || 'CNC'}', '${r.ltp}')">Exit</button></td>
     </tr>`;
   }).join('');
 
@@ -422,14 +422,15 @@ function connectSSE() {
 }
 
 // ─── 6. ACTION HANDLERS ───────────────────────────────────
-async function exitPosition(sym, qty, product) {
+async function exitPosition(sym, qty, product, ltp) {
   const prod = (product || 'CNC').toUpperCase();
   const ok = confirm(
     `⚠️ Really want to EXIT from this trade?\n\n` +
     `Symbol : ${sym}\n` +
     `Qty    : ${qty}\n` +
-    `Product: ${prod}\n\n` +
-    `This will place a MARKET SELL order on Kotak.`
+    `Product: ${prod}\n` +
+    `LTP    : ₹${ltp}\n\n` +
+    `A LIMIT SELL order will be placed on Kotak at LTP.`
   );
   if (!ok) return;
 
@@ -440,13 +441,13 @@ async function exitPosition(sym, qty, product) {
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + getToken()
       },
-      body: JSON.stringify({ sym, qty: Math.abs(Number(qty)), product: prod })
+      body: JSON.stringify({ sym, qty: Math.abs(Number(qty)), product: prod, ltp: Number(ltp) || 0 })
     });
     const json = await res.json();
 
     if (json.success) {
       if (typeof showToast === 'function') {
-        showToast('✅ Exit Order Sent', `${sym} (${prod}) market order placed. ID: ${json.orderId || '—'}`);
+        showToast('✅ Exit Order Sent', `${sym} (${prod}) limit order placed. ID: ${json.orderId || '—'}`);
       } else {
         alert(`✅ Exit order placed for ${sym} (Order ID: ${json.orderId || '—'})`);
       }

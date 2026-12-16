@@ -538,15 +538,27 @@ function connectSSE() {
 // ─── 6. ACTION HANDLERS ───────────────────────────────────
 async function exitPosition(sym, qty, product, ltp) {
   const prod = (product || 'CNC').toUpperCase();
+  const fullQty = Math.abs(Number(qty)) || 0;
+  if (!fullQty) return alert('Invalid quantity');
+
   const ok = confirm(
     `⚠️ Really want to EXIT from this trade?\n\n` +
     `Symbol : ${sym}\n` +
-    `Qty    : ${qty}\n` +
+    `Qty    : ${fullQty}\n` +
     `Product: ${prod}\n` +
-    `LTP    : ₹${ltp}\n\n` +
-    `A LIMIT SELL order will be placed on Kotak at LTP.`
+        `LTP    : ₹${ltp}\n\n` +
+    `You'll choose quantity on the next step.`
   );
   if (!ok) return;
+
+  // ✅ Ask how much qty to exit
+  const input = prompt(`How many shares of ${sym} do you want to exit? (1 – ${fullQty})`, String(fullQty));
+  if (input === null) return; // cancelled
+  const exitQty = Math.floor(Number(input));
+  if (!Number.isFinite(exitQty) || exitQty <= 0 || exitQty > fullQty) {
+    alert(`Invalid quantity. Enter a number between 1 and ${fullQty}.`);
+    return;
+  }
 
   try {
     const res = await fetch(`${API}/api/watchlist/exit`, {
@@ -555,7 +567,7 @@ async function exitPosition(sym, qty, product, ltp) {
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + getToken()
       },
-      body: JSON.stringify({ sym, qty: Math.abs(Number(qty)), product: prod, ltp: Number(ltp) || 0 })
+      body: JSON.stringify({ sym, qty: exitQty, product: prod, ltp: Number(ltp) || 0 })
     });
     const json = await res.json();
 

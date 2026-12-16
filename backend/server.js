@@ -129,6 +129,51 @@ STOCKS.forEach(s => {
   TOKEN_BY_SYM[key] = s.token;
 });
 
+/* ============================================================
+   STEP 2 — DYNAMIC UNIVERSE CATALOG (added 2026-12-16)
+   Angel_all_stocks.json = SEARCH CATALOG ONLY. Nothing in it is
+   subscribed at boot. A token gets WS-subscribed only when a user
+   adds it to the watchlist (Step 4/7) and then stays subscribed.
+   ⚠️ MASTER symbols must NEVER enter STOCKS loops (minute/15-min
+      DB flush, refreshMargins, computeDepthList) — they are
+      LTP-only and must produce zero DB rows.
+   ============================================================ */
+let MASTER_STOCKS = [];
+try {
+  const RAW_MASTER = JSON.parse(
+    readFileSync(join(__dir, 'brokers/angelone/Angel_all_stocks.json'), 'utf8')
+  );
+  if (Array.isArray(RAW_MASTER)) MASTER_STOCKS = RAW_MASTER;
+} catch (e) {
+  console.warn('⚠️  Angel_all_stocks.json missing — dynamic universe disabled:', e.message);
+}
+
+const CORE_TOKEN_SET = new Set(STOCKS.map(s => String(s.token)));
+const DYN_TOKEN_SET  = new Set(
+  MASTER_STOCKS.map(s => String(s.token)).filter(t => !CORE_TOKEN_SET.has(t))
+);
+// bare symbol -> angel token, dynamic list only (never overrides core)
+const TOKEN_BY_SYM_DYN = {};
+MASTER_STOCKS.forEach(s => {
+  const key = String(s.sym).toUpperCase().trim().replace(/-EQ$|-BE$|-BL$|-BZ$/, '');
+  if (key && !TOKEN_BY_SYM[key]) TOKEN_BY_SYM_DYN[key] = String(s.token);
+});
+
+// single source of truth for "this token is LTP-only, do not persist"
+const isDynToken = t => DYN_TOKEN_SET.has(String(t));
+app.isDynToken = isDynToken;   // STEP 2: watchlistRoutes.js / engines read it from here
+
+const UNIVERSE_STOCKS = [
+  ...STOCKS.map(s => ({
+    sym: s.sym, token: String(s.token), sector: s.sector || 'MISC', dyn: false
+  })),
+  ...MASTER_STOCKS
+    .filter(s => !CORE_TOKEN_SET.has(String(s.token)))
+    .map(s => ({ sym: String(s.sym), token: String(s.token), sector: 'DYNAMIC', dyn: true }))
+];
+
+console.log(`🌐 Universe: ${STOCKS.length} core + ${DYN_TOKEN_SET.size} dynamic = ${UNIVERSE_STOCKS.length} searchable symbols`);
+
 const NIFTY50_TOKEN = '99926000';
 const BANKNIFTY_TOKEN = '99926009';
 const INDIAVIX_TOKEN = '99926017';
@@ -1025,6 +1070,15 @@ async function log(actor, action, details = '', level = 'info') {
    SECTION 7 — SCREENER ROUTES (public)
    ============================================================ */
 app.get('/api/stocks', auth, (req, res) => res.json(STOCKS));
+
+/* STEP 2 — full searchable universe (core Nifty 500 + 2405-stock catalog).
+   /api/stocks is left untouched so screener.js keeps its current behaviour.
+   ?q= is for the frontend if a 2800-item <datalist> ever feels laggy. */
+app.get('/api/stocks/all', auth, (req, res) => {
+  const q = String(req.query.q || '').toUpperCase().trim();
+  if (!q) return res.json(UNIVERSE_STOCKS);
+  res.json(UNIVERSE_STOCKS.filter(s => s.sym.includes(q)).slice(0, 60));
+});
 
 app.get('/api/broker/status', auth, async (req, res) => {
   try {

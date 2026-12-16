@@ -64,11 +64,39 @@
     .summary-strip { display: flex; gap: 24px; padding: 16px 20px; background: var(--bg-main); border-bottom: 1px solid var(--border); font-weight: 500; flex-wrap: wrap; align-items: center; }
     .summary-strip div span { font-weight: 700; margin-left: 6px; }
 
-    /* Error banner (shown by portfolio.js only when a broker feed fails) */
+      /* Error banner (shown by portfolio.js only when a broker feed fails) */
     #pStatus { display: none; padding: 12px 20px; background: rgba(243,156,18,0.12); color: var(--warning); font-weight: 600; border-bottom: 1px solid var(--border); }
     #pStatus a { color: var(--warning); }
+
+    /* ✅ Exit Modal */
+    .exit-modal-overlay {
+      display: none; position: fixed; inset: 0; z-index: 999;
+      background: rgba(0,0,0,0.6); align-items: center; justify-content: center;
+    }
+    .exit-modal-overlay.show { display: flex; }
+    .exit-modal {
+      background: var(--bg-card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 20px; width: 380px; max-width: 92vw;
+      box-shadow: 0 10px 40px rgba(0,0,0,0.4);
+    }
+    .exit-modal h3 { font-size: 15px; margin-bottom: 14px; color: var(--text-main); }
+    .exit-modal-info {
+      background: var(--bg-main); border: 1px solid var(--border);
+      border-radius: 8px; padding: 12px 14px; margin-bottom: 14px;
+      font-size: 13px; line-height: 1.7;
+    }
+    .exit-modal-info div { display: flex; justify-content: space-between; }
+    .exit-modal-info b { color: var(--text-main); }
+    .exit-modal label { display: block; font-size: 11px; font-weight: 700; color: var(--text-muted); text-transform: uppercase; margin-bottom: 6px; }
+    .exit-modal input[type="number"] {
+      width: 100%; background: var(--bg-main); border: 1px solid var(--border);
+      color: var(--text-main); padding: 10px 12px; border-radius: 8px; font-size: 14px; outline: none;
+    }
+    .exit-modal-err { color: var(--danger); font-size: 12px; margin-top: 8px; min-height: 16px; font-weight: 600; }
+    .exit-modal-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 16px; }
   </style>
-</head>
+  
+  </head>
 <body>
 
   <div class="panel">
@@ -130,6 +158,25 @@
       </table>
     </div>
 
+   </div>
+
+  <!-- ✅ Exit Modal -->
+  <div class="exit-modal-overlay" id="exitModal">
+    <div class="exit-modal">
+      <h3>⚠️ Confirm Exit — <span id="exitModalSym">—</span></h3>
+      <div class="exit-modal-info">
+        <div><span>Product</span><b id="exitModalProd">—</b></div>
+        <div><span>Holding Qty</span><b id="exitModalFullQty">—</b></div>
+        <div><span>LTP</span><b id="exitModalLtp">—</b></div>
+      </div>
+      <label>Exit Quantity (1 – <span id="exitModalMax">—</span>)</label>
+      <input type="number" id="exitModalQty" min="1" step="1" />
+      <div class="exit-modal-err" id="exitModalErr"></div>
+      <div class="exit-modal-actions">
+        <button class="btn btn-ghost" onclick="closeExitModal()">Cancel</button>
+        <button class="btn btn-danger" id="exitModalConfirmBtn" onclick="confirmExitModal()">🚪 Confirm Exit</button>
+      </div>
+    </div>
   </div>
 
   <script src="portfolio.js"></script>

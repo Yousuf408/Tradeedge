@@ -53,7 +53,7 @@ import {
 
 import { startWS, stopWS, getWSStatus, addTokens } from './brokers/angelone/Angel_WS.js';
 /* STEP 4 — dynamic watchlist subscriptions (new file, additive only) */
-import { initDynFeed, addDynamicTokens, restoreDynamicTokens, getDynStats } from './brokers/angelone/Angel_DynFeed.js';
+import { initDynFeed, addDynamicTokens, restoreDynamicTokens, getDynStats, noteDynSym } from './brokers/angelone/Angel_DynFeed.js';
 import { startDepthWS, resubscribeDepth, getDepthStatus } from './brokers/angelone/Angel_Depth.js';
 import * as AngelDepth from './brokers/angelone/Angel_Depth.js';
 
@@ -852,6 +852,22 @@ function handleTick(token, ltp, tickMs, extra) {
   if (!Number.isFinite(ltp) || ltp < 1 || ltp > 1000000) return;
   
   const tk = String(token);
+
+  /* ── STEP 6 (2026-12-16) — DYNAMIC catalog symbols = LTP ONLY ──────────
+     Subscribed for live price + direct-buy. Deliberately skipped:
+       ✗ 1-min / 15-min candle Maps   ✗ VWAP accumulators   ✗ BTST engine
+     Still running (must not break):
+       ✓ LTP cache  ✓ SSE broadcast  ✓ position P&L  ✓ watchlist trigger engine
+     DB stays clean because flushWSMinuteClose()/flush15MinClose() iterate STOCKS
+     only and a dynamic token is never in STOCKS. Index path left untouched. */
+  if (isDynToken(tk) && !INDEX_TOKENS.includes(tk)) {
+    setCachedLTP(token, ltp);
+    broadcastLTP(token, ltp);
+    lastLtpAt.set(tk, Date.now());
+    onTickPos(token, ltp);
+    if (app.processWatchlistTick) app.processWatchlistTick(token, ltp);
+    return;
+  }
   if (!currentMinHighs.has(tk) || ltp > currentMinHighs.get(tk)) currentMinHighs.set(tk, ltp);
   if (!currentMinLows.has(tk) || ltp < currentMinLows.get(tk)) currentMinLows.set(tk, ltp);
 
@@ -2594,8 +2610,9 @@ app.listen(PORT, async () => {
     isWsReady: () => wsStarted,
     restoreSQL: 'SELECT DISTINCT token FROM manual_watchlist'
   });
-  app.addDynamicTokens = addDynamicTokens;   // STEP 7 will call this from /api/watchlist/add
+  app.addDynamicTokens = addDynamicTokens;   // STEP 7 calls this from /api/watchlist/add
   app.getDynStats = getDynStats;
+  app.noteDynSym = noteDynSym;
   restoreDynamicTokens();
 
   try { 

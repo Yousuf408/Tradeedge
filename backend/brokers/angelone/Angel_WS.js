@@ -83,6 +83,34 @@ export function resubscribe(newTokens) {
   }
 }
 
+/* ---- Public: addTokens (STEP 4 — purely additive) ----
+   Appends new NSE tokens to the SAME connection and sends one extra
+   subscribe packet. Nothing existing is touched:
+   - connection, heartbeat, reconnect, parseTick, WS_MODE: unchanged
+   - on reconnect the existing sendSubscribe() already flushes the whole
+     subscribedTokens array, so dynamic additions auto-resubscribe
+   - existing resubscribe()/startWS() are left exactly as they were */
+export function addTokens(newTokens) {
+  const clean = Array.from(new Set((newTokens || []).map(String).filter(Boolean)));
+  const fresh = clean.filter(t => !subscribedTokens.includes(t));
+  if (!fresh.length) return { added: 0, total: subscribedTokens.length };
+  subscribedTokens.push(...fresh);
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(JSON.stringify({
+        action: 1,
+        params: { mode: WS_MODE, tokenList: [{ exchangeType: 1, tokens: fresh }] }
+      }));
+      console.log(`📡 +${fresh.length} dynamic tokens (total ${subscribedTokens.length})`);
+    } catch (e) {
+      console.error('📡 dynamic subscribe send failed:', e.message);
+    }
+  } else {
+    console.log(`📡 ${fresh.length} dynamic tokens queued (WS not open — will go out on connect)`);
+  }
+  return { added: fresh.length, total: subscribedTokens.length };
+}
+
 /* ---- Public: status ---- */
 export function getWSStatus() {
   return {

@@ -872,11 +872,11 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
-   // ─── 6b. EXIT POSITION / HOLDING (Market square-off) ──────
+   // ─── 6b. EXIT POSITION / HOLDING (Limit at LTP square-off) ──────
   router.post('/exit', auth, async (req, res) => {
     try {
       const username = getUser(req);
-      const { sym, qty, product, side } = req.body || {};
+      const { sym, qty, product, side, ltp } = req.body || {};
       if (!sym || !qty) {
         return res.status(400).json({ success: false, error: 'sym and qty required' });
       }
@@ -886,31 +886,37 @@ export function registerWatchlistRoutes(app, deps) {
         return res.status(400).json({ success: false, error: 'Exit is supported only for Kotak right now' });
       }
 
+      const basePx = Number(ltp) > 0 ? Number(ltp) : 0;
+      if (!basePx) {
+        return res.status(400).json({ success: false, error: 'ltp required to place exit order' });
+      }
+
       await ensureKotakSession(username, db);
 
-      // Normalize symbol (append -EQ if bare symbol)
       const cleanSym = String(sym).toUpperCase().trim();
       const kotakSym = cleanSym.includes('-') ? cleanSym : `${cleanSym}-EQ`;
 
-      // Exit side: opposite of holding. Default: long → SELL, short → BUY
       const absQty = Math.abs(Number(qty));
-      const exitSide = side
-        ? String(side).toUpperCase()
-        : (Number(qty) < 0 ? 'BUY' : 'SELL');
+      const exitSide = side ? String(side).toUpperCase() : (Number(qty) < 0 ? 'BUY' : 'SELL');
 
       const validProducts = ['CNC', 'MIS', 'MTF'];
       const finalProduct = validProducts.includes(String(product || '').toUpperCase())
         ? String(product).toUpperCase()
         : 'CNC';
 
-      console.log(`🚪 [Exit] ${username} squaring off ${kotakSym} qty=${absQty} side=${exitSide} product=${finalProduct} (MKT)`);
+      // Market-like Limit: 0.1% below LTP for SELL, 0.1% above for BUY → instant fill
+      const exitPrice = exitSide === 'SELL'
+        ? +(basePx * 0.999).toFixed(2)
+        : +(basePx * 1.001).toFixed(2);
+
+      console.log(`🚪 [Exit] ${username} squaring off ${kotakSym} qty=${absQty} side=${exitSide} product=${finalProduct} LMT @ ₹${exitPrice} (LTP ₹${basePx})`);
 
       const result = await placeKotakOrder(username, {
         sym: kotakSym,
         qty: absQty,
         side: exitSide,
-        price: 0,          // MKT
-        type: 'MKT',
+        price: exitPrice,
+        type: 'LMT',
         product: finalProduct
       });
 
@@ -921,7 +927,6 @@ export function registerWatchlistRoutes(app, deps) {
 
       console.log(`✅ [Exit] Order placed: ${result.orderId} (${kotakSym} ${exitSide} ${absQty})`);
 
-      // Tell portfolio + header budget to refresh immediately
       pushToUser(username, {
         type: 'portfolio_updated',
         reason: 'exit_order_placed',
@@ -930,7 +935,6 @@ export function registerWatchlistRoutes(app, deps) {
         ts: Date.now()
       });
 
-      // Confirm fill shortly after
       setTimeout(() => { syncOrderStatuses(username).catch(() => {}); }, 3000);
       setTimeout(() => { syncOrderStatuses(username).catch(() => {}); }, 15000);
 

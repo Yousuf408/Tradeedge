@@ -904,12 +904,19 @@ export function registerWatchlistRoutes(app, deps) {
         ? String(product).toUpperCase()
         : 'CNC';
 
-      // Market-like Limit: 0.1% below LTP for SELL, 0.1% above for BUY → instant fill
+            // Market-like Limit: 0.1% below LTP for SELL, 0.1% above for BUY → instant fill
       const exitPrice = exitSide === 'SELL'
         ? +(basePx * 0.999).toFixed(2)
         : +(basePx * 1.001).toFixed(2);
 
-      console.log(`🚪 [Exit] ${username} squaring off ${kotakSym} qty=${absQty} side=${exitSide} product=${finalProduct} LMT @ ₹${exitPrice} (LTP ₹${basePx})`);
+      // ✅ Auto AMO when market is closed (outside 09:15–15:30 IST, Mon–Fri)
+      const ist = new Date(Date.now() + 5.5 * 3600 * 1000);
+      const day = ist.getUTCDay();
+      const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+      const marketOpen = day !== 0 && day !== 6 && mins >= 555 && mins < 930;
+      const am = marketOpen ? 'NO' : 'YES';
+
+      console.log(`🚪 [Exit] ${username} squaring off ${kotakSym} qty=${absQty} side=${exitSide} product=${finalProduct} LMT @ ₹${exitPrice} (LTP ₹${basePx}) AMO=${am}`);
 
       let result = await placeKotakOrder(username, {
         sym: kotakSym,
@@ -917,9 +924,10 @@ export function registerWatchlistRoutes(app, deps) {
         side: exitSide,
         price: exitPrice,
         type: 'LMT',
-        product: finalProduct
+        product: finalProduct,
+        am: am
       });
-
+       
       // ✅ Fallback: if CNC rejected because holding is actually MTF, retry once as MTF
       if (!result.success && finalProduct === 'CNC' &&
           /insufficient quantity|mtf|pay\s*late|product type/i.test(result.error || '')) {
@@ -930,7 +938,8 @@ export function registerWatchlistRoutes(app, deps) {
           side: exitSide,
           price: exitPrice,
           type: 'LMT',
-          product: 'MTF'
+          product: 'MTF',
+          am: am
         });
       }
 

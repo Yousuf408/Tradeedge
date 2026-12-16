@@ -74,8 +74,13 @@
   <div class="panel">
     <div class="panel-head">
       <span>💼 Portfolio (<span id="pBrokerName">Loading...</span>)</span>
-      <!-- reloadAll = positions + holdings + global budget (loadPortfolio alone skipped the budget) -->
-      <button class="btn btn-ghost" onclick="reloadAll()">🔄 Refresh</button>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <button class="btn btn-danger" id="squareOffAllBtn" onclick="squareOffSelected()" style="display:none; font-weight:700;">
+          ⚡ Square Off Selected (<span id="sqCount">0</span>)
+        </button>
+        <!-- reloadAll = positions + holdings + global budget (loadPortfolio alone skipped the budget) -->
+        <button class="btn btn-ghost" onclick="reloadAll()">🔄 Refresh</button>
+      </div>
     </div>
 
     <!-- Summary Strip -->
@@ -97,8 +102,11 @@
     <!-- Positions Table -->
     <div id="sectionPos" class="table-wrap">
       <table>
-        <thead>
+              <thead>
           <tr>
+            <th style="width:34px; text-align:center;">
+              <input type="checkbox" id="selectAllPortfolio" onclick="toggleSelectAllPortfolio(this.checked)" title="Select All" style="cursor:pointer;" />
+            </th>
             <th>Symbol</th>
             <th>Product</th>
             <th>Qty</th>
@@ -115,8 +123,8 @@
             <th>Action</th>
           </tr>
         </thead>
-        <tbody id="posTbody">
-          <tr><td colspan="14" style="text-align:center; padding: 40px; color: var(--text-muted);">Loading positions...</td></tr>
+               <tbody id="posTbody">
+          <tr><td colspan="15" style="text-align:center; padding: 40px; color: var(--text-muted);">Loading positions...</td></tr>
         </tbody>
         <tfoot></tfoot>
       </table>

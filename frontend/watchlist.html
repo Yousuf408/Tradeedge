@@ -1,4 +1,5 @@
 
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -188,6 +189,25 @@
     .modal-margin b { color: var(--text-main); }
     #eWarn { color: var(--danger); font-weight: 700; width: 100%; display: none; }
     .modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
+
+    /* ── STEP 9: broker-style symbol search dropdown ─────────────── */
+    .stock-dd {
+      position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 60;
+      max-height: 262px; overflow-y: auto; overscroll-behavior: contain;
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px;
+      box-shadow: 0 12px 30px rgba(0,0,0,0.16);
+    }
+    .stock-dd-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 7px 12px; cursor: pointer; font-size: 13px; color: var(--text-main);
+      border-bottom: 1px solid var(--border);
+    }
+    .stock-dd-row:last-child { border-bottom: 0; }
+    .stock-dd-row .sym { font-weight: 600; letter-spacing: .2px; }
+    .stock-dd-row .meta { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+    .stock-dd-row .meta.dyn { color: var(--warning); }
+    .stock-dd-row:hover, .stock-dd-row.active { background: var(--hover-bg); }
+    .stock-dd-hint { padding: 9px 12px; font-size: 12px; color: var(--text-muted); }
   </style>
 </head>
 <body>
@@ -197,9 +217,13 @@
     <div class="panel-body">
       <div class="form-grid">
         
-        <div class="form-group">
+        <div class="form-group" style="position:relative">
           <label>Symbol (e.g. TCS-EQ)</label>
-          <input type="text" id="wSym" list="stockList" placeholder="Type to search..." autocomplete="off" />
+          <!-- STEP 9: list="stockList" removed on purpose -> native datalist popup (which dumped
+               all 2800 names on focus) is replaced by the filtered .stock-dd list below.
+               <datalist> stays so an old cached watchlist.js never hits a null element. -->
+          <input type="text" id="wSym" placeholder="Search symbol…" autocomplete="off" spellcheck="false" />
+          <div id="stockListDD" class="stock-dd" style="display:none"></div>
           <datalist id="stockList"></datalist>
         </div>
         

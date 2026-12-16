@@ -40,6 +40,104 @@ let lastBalance = null;      // ← never blank the budget when a refresh fails
 let lastBudget = null;
 let portfolioError = '';
 
+// ✅ Bulk Square-Off selection state
+let selectedPortfolioKeys = new Set(); // Set of "SYM|PRODUCT"
+
+function makeRowKey(sym, product) {
+  return `${String(sym || '').toUpperCase()}|${String(product || 'CNC').toUpperCase()}`;
+}
+
+function updateSquareOffButton() {
+  const btn = $('squareOffAllBtn');
+  const cnt = $('sqCount');
+  if (cnt) cnt.innerText = String(selectedPortfolioKeys.size);
+  if (btn) btn.style.display = selectedPortfolioKeys.size > 0 ? 'inline-flex' : 'none';
+}
+
+function toggleSelectAllPortfolio(checked) {
+  selectedPortfolioKeys.clear();
+  if (checked) {
+    for (const p of currentPositions) {
+      const prod = (p.product || 'CNC').toUpperCase();
+      if (/MTF|MIS|CNC|NRML/i.test(prod)) {
+        selectedPortfolioKeys.add(makeRowKey(p.sym, prod));
+      }
+    }
+  }
+  renderPositions();
+  updateSquareOffButton();
+}
+
+function toggleRowSelect(sym, product, checked) {
+  const key = makeRowKey(sym, product);
+  if (checked) selectedPortfolioKeys.add(key);
+  else selectedPortfolioKeys.delete(key);
+  updateSquareOffButton();
+  const master = $('selectAllPortfolio');
+  if (master) {
+    const totalEligible = currentPositions.length;
+    master.checked = totalEligible > 0 && selectedPortfolioKeys.size >= totalEligible;
+  }
+}
+
+async function squareOffSelected() {
+  if (selectedPortfolioKeys.size === 0) return;
+
+  const targets = currentPositions.filter(p => {
+    const prod = (p.product || 'CNC').toUpperCase();
+    return selectedPortfolioKeys.has(makeRowKey(p.sym, prod));
+  });
+
+  if (!targets.length) return;
+
+  const lines = targets.map(t => `• ${t.sym} (${t.product || 'CNC'}) Qty: ${Math.abs(Number(t.qty))} @ LTP ₹${t.ltp}`).join('\n');
+  const ok = confirm(
+    `⚠️ Really want to SQUARE OFF ${targets.length} position(s)?\n\n${lines}\n\n` +
+    `A LIMIT order will be placed on Kotak for each selected stock.`
+  );
+  if (!ok) return;
+
+  const btn = $('squareOffAllBtn');
+  if (btn) { btn.disabled = true; btn.innerText = '⏳ Placing...'; }
+
+  let okCount = 0, failCount = 0;
+  const failures = [];
+
+  for (const t of targets) {
+    const prod = (t.product || 'CNC').toUpperCase();
+    try {
+      const res = await fetch(`${API}/api/watchlist/exit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
+        body: JSON.stringify({
+          sym: t.sym,
+          qty: Math.abs(Number(t.qty)),
+          product: prod,
+          ltp: Number(t.ltp) || 0
+        })
+      });
+      const json = await res.json();
+      if (json.success) okCount++;
+      else { failCount++; failures.push(`${t.sym}: ${json.error || 'failed'}`); }
+    } catch (e) {
+      failCount++; failures.push(`${t.sym}: ${e.message}`);
+    }
+    await new Promise(r => setTimeout(r, 400)); // small gap so Kotak isn't hammered
+  }
+
+  selectedPortfolioKeys.clear();
+  updateSquareOffButton();
+
+  if (typeof showToast === 'function') {
+    if (failCount === 0) showToast('✅ Square Off Sent', `${okCount} exit order(s) placed on Kotak.`);
+    else showToast('⚠️ Partial Square Off', `Success: ${okCount}, Failed: ${failCount}. ${failures[0] || ''}`);
+  } else {
+    alert(`Square off done: Success ${okCount}, Failed ${failCount}`);
+  }
+
+  setTimeout(() => reloadAll(), 1500);
+}
+
 // ✅ Angel One token map — SSE ticks are keyed by Angel token, not Kotak token
 let angelTokenBySym = {};
 const normSym = s => String(s || '').toUpperCase().trim().replace(/-EQ$|-BE$|-BL$|-BZ$/, '');
@@ -187,7 +285,7 @@ const ageStr = d => (d == null ? '—' : d === 0 ? '<1d' : `${d}d`);
 const stacked = (rupees, percent, cls) =>
   `<td class="${cls || ''}" style="font-weight:700">${rupees}<div style="font-size:11px;opacity:.75;font-weight:600">${percent}</div></td>`;
 
-const POS_COLS = ['SYMBOL', 'PRODUCT', 'QTY', 'AVG PRICE', 'LTP',
+const POS_COLS = ['SELECT', 'SYMBOL', 'PRODUCT', 'QTY', 'AVG PRICE', 'LTP',
   'OVERALL P&L', 'DAY P&L', 'INVESTED', 'CUR. VALUE',
   'USER MARGIN', 'BROKER FUNDED', 'LEV', 'AGE', 'ACTION'];
 
@@ -204,7 +302,13 @@ function syncPosHeader() {
     if (table.parentElement) table.parentElement.style.overflowX = 'auto';
     return;
   }
-  thead.innerHTML = `<tr>${POS_COLS.map(c => `<th>${c}</th>`).join('')}</tr>`;
+  thead.innerHTML = `<tr>
+    <th style="width:34px; text-align:center;">
+      <input type="checkbox" id="selectAllPortfolio" onclick="toggleSelectAllPortfolio(this.checked)" title="Select All" style="cursor:pointer;" />
+    </th>
+    ${POS_COLS.slice(1).map(c => `<th>${c}</th>`).join('')}
+  </tr>`;
+   
   table.style.minWidth = '1080px';
   if (table.parentElement) table.parentElement.style.overflowX = 'auto';
 }
@@ -216,8 +320,9 @@ function renderPositions() {
 
   // Only say "no positions" when the feed is actually healthy.
   if (currentPositions.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="${POS_COLS.length}" style="text-align:center; padding: 40px; color: var(--text-muted);">
+    tbody.innerHTML = `<tr><td colspan="${POS_COLS.length + 1}" style="text-align:center; padding: 40px; color: var(--text-muted);">
       ${portfolioError ? 'Position feed unavailable — retrying…' : 'No open positions.'}</td></tr>`;
+     
     $('pPosCount').innerText = '0';
     $('pHoldCount').innerText = '0';
     const tf = tbody.closest('table') && tbody.closest('table').tFoot;
@@ -263,9 +368,18 @@ function renderPositions() {
     const tag = (p.provisional && p.confirmed === false)
       ? ' <span title="Placed, awaiting broker confirmation">⏳</span>' : '';
 
+     const prod = (p.product || 'MIS').toUpperCase();
+    const rowKey = makeRowKey(p.sym, prod);
+    const isChecked = selectedPortfolioKeys.has(rowKey) ? 'checked' : '';
+
     return `<tr>
+      <td style="text-align:center;">
+        <input type="checkbox" class="port-sel-cb" data-key="${rowKey}" ${isChecked}
+               onclick="toggleRowSelect('${p.sym}', '${prod}', this.checked)" style="cursor:pointer;" />
+      </td>
       <td><span class="sym">${p.sym}</span>${tag}</td>
       <td>${p.product || 'MIS'}</td>
+      
       <td style="font-weight:600">${r.qty}</td>
       <td>${inr(r.avg)}</td>
       <td id="ltp-pos-${liveTok}" style="font-weight:600">${inr(r.ltp)}</td>
@@ -287,7 +401,7 @@ function renderPositions() {
   if (table && !tf) { tf = table.createTFoot(); }
   if (tf) {
     tf.innerHTML = `<tr style="font-weight:700">
-      <td>BOOK TOTAL</td><td></td><td></td><td></td><td></td>
+      <td></td><td>BOOK TOTAL</td><td></td><td></td><td></td><td></td>
       ${stacked(inr(t.pnl), pct(totalInvested > 0 ? (t.pnl / totalInvested) * 100 : null), t.pnl >= 0 ? 'pos' : 'neg')}
       ${anyDay ? stacked(inr(t.day), '', t.day >= 0 ? 'pos' : 'neg') : '<td>—</td>'}
       <td>${inr(t.invested)}</td>

@@ -277,6 +277,14 @@ async function addOrder() {
     });
     const json = await res.json();
     
+    // STEP 8: if this was a dynamic (non-Nifty 500) symbol and the live feed
+    // could not be subscribed (quota full / WS down), tell the user instead of
+    // showing a dead ₹— in the LTP column.
+    if (json.dynFeed && json.dynFeed.ok === false) {
+      console.warn('⚠️ Live feed not subscribed:', json.dynFeed.reason);
+      alert(`Order saved, but live price is unavailable for ${symInput} right now.\n\n${json.dynFeed.reason || 'Feed quota full or WebSocket offline.'}`);
+    }
+
     if (json.success) {
       $('wSym').value = '';
       $('wPrice').value = '';

@@ -44,19 +44,37 @@ let lastRows = [];   // Last loaded watchlist rows (for edit modal)
 let editingId = null;
 
 // ─── 1. LOAD STOCK LIST (For Autocomplete) ────────────────
+// STEP 2 (2026-12-16): search now covers the dynamic universe too.
+//   /api/stocks/all = core Nifty 500 (dyn:false) + ~2405 catalog symbols (dyn:true).
+//   dyn:true symbols are LIVE-LTP-ONLY: no candles, no VWAP, no screener entry —
+//   they exist so a user can search a scrip and buy it straight away.
+//   Falls back to /api/stocks if the backend is not deployed yet (safe rollback).
 async function loadStockList() {
   try {
-    const res = await fetch(`${API}/api/stocks`, {
-      headers: { Authorization: 'Bearer ' + getToken() }
-    });
-    if (res.ok) {
-      allStocks = await res.json();
-      
-      const datalist = $('stockList');
-      datalist.innerHTML = allStocks.map(s => 
-        `<option value="${s.sym}">${s.sym}</option>`
-      ).join('');
-    }
+    const headers = { Authorization: 'Bearer ' + getToken() };
+    let res = await fetch(`${API}/api/stocks/all`, { headers });
+    if (!res.ok) res = await fetch(`${API}/api/stocks`, { headers });
+    if (!res.ok) return;
+
+    const list = await res.json();
+
+    // one row per symbol, core wins if a symbol ever appears in both lists
+    const seen = new Set();
+    allStocks = list
+      .slice()
+      .sort((a, b) => (a.dyn === b.dyn ? 0 : a.dyn ? 1 : -1))
+      .filter(s => {
+        const k = String(s.sym || '').toUpperCase().trim();
+        if (!k || seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+
+    $('stockList').innerHTML = allStocks.map(s =>
+      `<option value="${s.sym}">${s.sym}${s.dyn ? '  •  live price only' : '  ·  ' + (s.sector || 'CORE')}</option>`
+    ).join('');
+
+    console.log(`🌐 Search universe: ${allStocks.filter(s => !s.dyn).length} core + ${allStocks.filter(s => s.dyn).length} dynamic`);
   } catch (err) {
     console.error('Failed to load stock list:', err);
   }

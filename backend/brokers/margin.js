@@ -1085,6 +1085,7 @@ export function startKotakMarginScheduler(priceSources = {}) {
     }
   };
 
+  scheduleBootRun(priceSources);
   kmcTimer = setInterval(() => { tick().catch(e => console.error('❌ [kotak-margin] scheduler tick:', e.message)); }, CHECK_MS);
   if (kmcTimer.unref) kmcTimer.unref();
   console.log('🗓️ [kotak-margin] weekly scheduler armed — Sat 02:30 IST = MIS only, Sun 03:30 IST = MTF only (1st Sun = full re-scan), never merged');
@@ -1093,6 +1094,47 @@ export function startKotakMarginScheduler(priceSources = {}) {
 
 export function stopKotakMarginScheduler() {
   if (kmcTimer) { clearInterval(kmcTimer); kmcTimer = null; console.log('🗓️ [kotak-margin] scheduler stopped'); }
+}
+
+/* ───────────────────────────── BOOT TRIGGER (no JWT / no console) ─────────────────────────────
+   Set in the PM2 env (ecosystem.config.js → env) and restart:
+
+     KOTAK_MARGIN_BOOT_RUN=1        → scope 'all' (MIS + MTF, sab 2816)  ← aaj ke liye ye
+     KOTAK_MARGIN_BOOT_RUN=25       → scope 'all', sirf pehle 25 symbols (smoke test)
+     KOTAK_MARGIN_BOOT_RUN=mtf      → scope 'mtf'
+     KOTAK_MARGIN_BOOT_DELAY_SEC=90 → kitni der baad start ho (default 90s, taaki WS/login/settle ho jaye)
+     KOTAK_MARGIN_USER=admin        → kis account ke Kotak session se chalega
+
+   Double-run guard: pichla run KOTAK_MARGIN_BOOT_FRESH_HOURS (default 12) ghante ke andar
+   hua hai toh trigger skip — matlab PM2 restart/reboot se Kotak pe dobara 5632 calls nahi jayenge.
+   Aaj ka run khatam hone ke baad ye var hata dena (weekly Sat/Sun scheduler already armed hai). */
+function scheduleBootRun(priceSources = {}) {
+  const flag = String(process.env.KOTAK_MARGIN_BOOT_RUN || '').trim();
+  if (!flag || flag === '0' || flag === 'false' || flag === 'off') return;
+  const isNum = /^\d+$/.test(flag);
+  const scope = isNum ? 'all' : (['all', 'mis', 'mtf', 'mtf_full'].includes(flag) ? flag : 'all');
+  const limit = isNum ? Number(flag) : 0;
+  const delaySec = Number(process.env.KOTAK_MARGIN_BOOT_DELAY_SEC) || 90;
+  const freshH = Number(process.env.KOTAK_MARGIN_BOOT_FRESH_HOURS) || 12;
+
+  const timer = setTimeout(async () => {
+    try {
+      if (kmcRun.running) { console.log('⏳ [kotak-margin] boot-run skipped (already running)'); return; }
+      const col = scope === 'mis' ? 'intraday_fetched_at' : 'mtf_fetched_at';
+      const { rows } = await dbPool.query(`SELECT MAX(${col}) AS last, COUNT(*)::int AS n FROM ${KMC}`).catch(() => ({ rows: [] }));
+      const last = rows?.[0]?.last ? new Date(rows[0].last) : null;
+      const hours = last ? (Date.now() - last.getTime()) / 3600000 : null;
+      if (last && hours < freshH) {
+        console.log(`⏭️  [kotak-margin] boot-run skipped — ${scope} already fetched ${Math.round(hours)}h ago (< ${freshH}h guard). Remove KOTAK_MARGIN_BOOT_RUN to arm only the weekly job.`);
+        return;
+      }
+      console.log(`🔥 [kotak-margin] boot trigger: scope=${scope}${limit ? ` limit=${limit}` : ''} user=${KMC_DEFAULT_USER} symbols=${rows?.[0]?.n ?? '?'} (${istStamp()} IST)`);
+      await refreshKotakMargins({ userId: KMC_DEFAULT_USER, scope, limit, ...priceSources });
+      console.log('ℹ️  [kotak-margin] boot run khatam. Ab PM2 env se KOTAK_MARGIN_BOOT_RUN hata do — aage sirf Sat/Sun weekly job chalega.');
+    } catch (e) { console.error('❌ [kotak-margin] boot run failed:', e.message); }
+  }, delaySec * 1000);
+  if (timer.unref) timer.unref();
+  console.log(`🔥 [kotak-margin] BOOT RUN ARMED — scope=${scope}${limit ? ` limit=${limit}` : ''} in ${delaySec}s (KOTAK_MARGIN_BOOT_RUN=${flag})`);
 }
 
 /** Table is empty? Borrow every (token, sym) the app already knows from watchlists. */

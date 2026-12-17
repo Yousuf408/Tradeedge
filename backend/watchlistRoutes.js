@@ -24,6 +24,9 @@
 import express from 'express';
 import { placeOrder as placeKotakOrder, modifyOrder as modifyKotakOrder, getOrderBook as getKotakOrderBook } from './brokers/kotak/Kotak_Orders.js';
 import { calculateOrderMargin, getMargins, getHoldings, getPositions, KotakSessionExpiredError } from './brokers/kotak/Kotak_Portfolio.js';
+/* STEP 10 (2026-12-17): Kotak MIS/MTF leverage cache — weekly-fetched real RMS
+   numbers, so typing qty/price in the watchlist tab costs 0 Kotak calls. */
+import { computeKotakMarginBySym, upsertKotakMarginCache, registerKotakSessionEnsurer } from './brokers/margin.js';
 import { loginKotak, getKotakSession, logoutKotak } from './brokers/kotak/Kotak_Auth.js';
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
@@ -63,6 +66,14 @@ async function ensureKotakSession(userId, db, force = false) {
 export function registerWatchlistRoutes(app, deps) {
   const { db, auth } = deps;
   const router = express.Router();
+
+  /* STEP 10: hand the weekly Kotak margin job our existing auto-login instead of
+     duplicating auth logic. Safe no-op if margin.js is an older version. */
+  try {
+    if (typeof registerKotakSessionEnsurer === 'function') {
+      registerKotakSessionEnsurer((userId, force) => ensureKotakSession(userId, db, !!force));
+    }
+  } catch (e) { console.warn('kotak session ensurer not registered:', e.message); }
 
   // ─── 0. DB MIGRATION (safe, runs once at boot) ───────────
   (async () => {
@@ -145,15 +156,44 @@ export function registerWatchlistRoutes(app, deps) {
   // Budget bifurcation: User = own funds (REAL Kotak RMS ordMrgn), Broker = extra funding.
   // NO estimates anywhere: when real margin is unavailable we store NULL and
   // the /list backfill auto-heals the row as soon as Kotak responds again.
-  async function computeBudgets(username, broker, sym, qty, price, product, side) {
+  async function computeBudgets(username, broker, sym, qty, price, product, side, tokenForCache) {
     const totalValue = Number(price) * Number(qty);
 
     if (broker === 'kotak') {
+      /* ── STEP 10 — WEEKLY CACHE FIRST ─────────────────────────────────
+         CNC is never cached (needs full contract value) → falls through to
+         the live call. marginSource stays 'kotak' so every existing caller,
+         the /list backfill and the DB write keep working untouched; only a
+         new optional `marginBasis` field tells the UI it came from cache. */
+      if (String(product || '').toUpperCase() !== 'CNC') {
+        const cached = computeKotakMarginBySym(sym, qty, price, product);
+        if (cached) {
+          return {
+            userMargin: cached.requiredMargin,
+            brokerMargin: Math.max(0, cached.notional - cached.requiredMargin),
+            totalValue: cached.notional,
+            marginSource: 'kotak',
+            marginBasis: 'cache',
+            leverage: cached.leverage,
+            cacheAge: cached.refAgeDays
+          };
+        }
+      }
       try {
         const m = await withKotakSession(username, () =>
           calculateOrderMargin(username, sym, qty, price, product, side || 'B'));
         if (m.success && m.marginAvailable && Number(m.requiredMargin) > 0) {
           const userMargin = Number(m.requiredMargin);
+          /* STEP 10: cache-miss → store what we just paid a round-trip for, so the
+             next keystroke is instant. Fire-and-forget, never blocks the response. */
+          if (String(product || '').toUpperCase() !== 'CNC') {
+            const q = Number(qty) || 0;
+            upsertKotakMarginCache({
+              angelToken: tokenForCache || null, sym, product,
+              price: Number(price), marginPerShare: q > 0 ? userMargin / q : null,
+              eligible: true
+            }).catch(() => {});
+          }
           return { userMargin, brokerMargin: Math.max(0, totalValue - userMargin), totalValue, marginSource: 'kotak' };
         }
         console.error(`❌ [Watchlist] Real margin unavailable for ${sym}: ${m.error || 'Kotak sent no usable margin'} — storing NULL, auto-heals on next load`);
@@ -261,7 +301,7 @@ export function registerWatchlistRoutes(app, deps) {
             if (Date.now() - last < 120000) return; // 1 Kotak try / 2 min per row
             marginCheckCooldown.set(r.id, Date.now());
             try {
-              const b = await computeBudgets(username, broker, r.sym, r.qty, r.target_price, r.product, r.side);
+              const b = await computeBudgets(username, broker, r.sym, r.qty, r.target_price, r.product, r.side, r.token);
               if (b.marginSource !== 'kotak') return; // leave NULL — retried on a later load
               await db.query(
                 `UPDATE manual_watchlist SET user_margin = $1, broker_margin = $2, total_value = $3 WHERE id = $4`,
@@ -290,6 +330,38 @@ export function registerWatchlistRoutes(app, deps) {
       const totalValue = Number(ltp) * Number(qty);
 
       if (broker === 'kotak') {
+        /* ── STEP 10 — CACHE FIRST (the actual speed fix) ─────────────────────
+           Weekly Kotak RMS leverage → margin computed locally, 0 network calls,
+           so qty/price keystrokes answer in ~1ms instead of a 300-1500ms round-trip.
+           We only take this path when we also have a reasonably fresh available
+           balance (from /balance), so the box never shows a fake ₹0.
+           CNC and cache misses fall through to the real call below, unchanged. */
+        if (String(product || '').toUpperCase() !== 'CNC') {
+          const bal = balanceCache.get(username);
+          const cached = computeKotakMarginBySym(sym, qty, ltp, product);
+          if (cached && bal && Date.now() - Number(bal.at) < 5 * 60 * 1000) {
+            const brokerMargin = Math.max(0, cached.notional - cached.requiredMargin);
+            console.log(`⚡ [Margin] ${sym} ${product}: from Kotak weekly cache (leverage ${cached.leverage}, ${cached.refAgeDays}d old) — no API call`);
+            return res.json({
+              success: true,
+              source: 'kotak',                  // unchanged contract → old UI keeps rendering
+              marginBasis: 'cache', cacheAge: cached.refAgeDays,
+              requiredMargin: cached.requiredMargin.toFixed(2),
+              availableBalance: Number(bal.value).toFixed(2),
+              leverage: String(cached.leverage),
+              userMargin: cached.requiredMargin.toFixed(2),
+              brokerMargin: brokerMargin.toFixed(2),
+              totalValue: cached.notional.toFixed(2),
+              insufficientFunds: Number(cached.requiredMargin) > Number(bal.value)
+                ? (cached.requiredMargin - Number(bal.value)).toFixed(2) : '0.00',
+              rmsValidated: false,
+              marginPerShare: cached.marginPerShare,
+              token: cached.kotakToken || null,
+              cached: true
+            });
+          }
+        }
+
         const t0 = Date.now();
         await ensureKotakSession(username, db);
         const t1 = Date.now();
@@ -304,6 +376,17 @@ export function registerWatchlistRoutes(app, deps) {
         if (marginRes.success && marginRes.marginAvailable && Number(marginRes.requiredMargin) > 0) {
           const userMargin = Number(marginRes.requiredMargin);   // real RMS ordMrgn
           const lev = (totalValue / userMargin).toFixed(1);
+
+          /* STEP 10: this symbol was not in the weekly cache — save what we just
+             paid a round-trip for, so the next keystroke is instant. Never blocks. */
+          if (String(product || '').toUpperCase() !== 'CNC') {
+            const q = Number(qty) || 0;
+            upsertKotakMarginCache({
+              angelToken: token || null, sym, product,
+              kotakToken: marginRes.token || null,
+              price: Number(ltp), marginPerShare: q > 0 ? userMargin / q : null, eligible: true
+            }).catch(() => {});
+          }
           const brokerMargin = Math.max(0, totalValue - userMargin);
 
           return res.json({
@@ -390,7 +473,7 @@ export function registerWatchlistRoutes(app, deps) {
       }
 
       const broker = await getBroker(username);
-      const b = await computeBudgets(username, broker, sym, qty, target_price, finalProduct, finalSide);
+      const b = await computeBudgets(username, broker, sym, qty, target_price, finalProduct, finalSide, token);
 
       const { rows } = await db.query(
         `INSERT INTO manual_watchlist

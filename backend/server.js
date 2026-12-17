@@ -74,7 +74,12 @@ import {
   computeMaxQty,
   shouldRefresh,
   loadCachedMargins,
-  getMarginStatus
+  getMarginStatus,
+  /* STEP 10 — Kotak weekly leverage cache */
+  loadKotakMarginCache,
+  startKotakMarginScheduler,
+  refreshKotakMargins,
+  getKotakMarginStatus
 } from './brokers/margin.js';
 
 
@@ -940,6 +945,15 @@ function startWebSocketForReadyPhase() {
     wsStarted = true;
     console.log(`🔌 WS started for ${tokens.length} tokens`);
 
+    /* STEP 4 patch (2026-12-16): recover dynamic watchlist subs the moment the
+       socket is actually up. Earlier this only ran at boot, so a restart done
+       outside market hours (evening/weekend/PM2 crash-restart) let the boot
+       attempt expire and yesterday's dynamic symbols stayed unsubscribed all
+       next session → blank LTP + pending watchlist targets never firing.
+       restoreDynamicTokens() is idempotent (runs once per process) and is a
+       no-op when the boot call already restored, so nothing double-subscribes. */
+    restoreDynamicTokens();
+
     if (String(process.env.DEPTH_LIVE || 'true') === 'true' && !depthStarted) {
       depthStarted = true;
       setTimeout(() => startDepthLive(feedToken), 45000);
@@ -1100,6 +1114,42 @@ app.get('/api/stocks/all', auth, (req, res) => {
 
 /* STEP 4 — quota visibility: /api/dynfeed/status  (debug only, no logic here) */
 app.get('/api/dynfeed/status', auth, (req, res) => res.json({ ...getDynStats(), ws: getWSStatus() }));
+
+/* ── STEP 10 — Kotak margin cache admin ──────────────────────────────────────
+   GET  /api/kotak-margin/status      → progress + coverage (how many have MIS/MTF)
+   POST /api/kotak-margin/refresh     → { scope: all|mis|mtf|mtf_full, limit?, userId? }
+   Runs in the background, ~350ms/call, DB checkpoint every 100 symbols. */
+app.get('/api/kotak-margin/status', auth, (req, res) => {
+  try { res.json(getKotakMarginStatus()); } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/kotak-margin/refresh', auth, async (req, res) => {
+  try {
+    if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+    const scope  = ['all', 'mis', 'mtf', 'mtf_full'].includes(req.body?.scope) ? req.body.scope : 'all';
+    const limit  = Number(req.body?.limit) || 0;
+    const userId = req.body?.userId || req.user.username;
+
+    res.json({ ok: true, started: true, scope, limit: limit || 'all symbols', note: 'background job — poll GET /api/kotak-margin/status' });
+
+    refreshKotakMargins({
+      userId, scope, limit,
+      getPrice: (t) => getCachedLTP(String(t)) || prevCloseCache.get(String(t)) || null,
+      prefetchPrices: async (tokens) => {
+        const out = {};
+        try {
+          const quotes = await fetchQuotesForTokens(tokens.map(String));
+          for (const q of quotes || []) {
+            const v = Number(q.ltp) > 0 ? Number(q.ltp) : Number(q.close) || 0;
+            if (v > 0) out[String(q.token)] = v;
+          }
+        } catch (e) { console.warn('⚠️ [kotak-margin] bulk quote failed:', e.message); }
+        return out;
+      }
+    }).then(r => console.log(`📊 [kotak-margin] run ended ok=${r.ok} done=${r.done}/${r.total} (${r.elapsedMin}min)`))
+      .catch(e => console.error('❌ [kotak-margin] run crashed:', e.message));
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
 
 app.get('/api/broker/status', auth, async (req, res) => {
   try {
@@ -2614,6 +2664,32 @@ app.listen(PORT, async () => {
   app.getDynStats = getDynStats;
   app.noteDynSym = noteDynSym;
   restoreDynamicTokens();
+
+  /* ── STEP 10 (2026-12-17) — KOTAK MARGIN CACHE BOOT ──────────────────────
+     Loads public.kotak_margin_cache into RAM so /api/watchlist/margin can answer
+     from memory, and arms the weekly job (Saturday = MIS, Sunday = MTF,
+     1st Sunday = full MTF re-scan). The Angel margin flow above is untouched.
+     Price source: live WS/REST LTP → prevClose cache → Angel Quote API (batch). */
+  const kotakPriceSources = {
+    getPrice: (t) => {
+      const tk = String(t);
+      return getCachedLTP(tk) || prevCloseCache.get(tk) || null;
+    },
+    prefetchPrices: async (tokens) => {
+      const out = {};
+      try {
+        const quotes = await fetchQuotesForTokens(tokens.map(String));
+        for (const q of quotes || []) {
+          const px = Number(q.ltp) > 0 ? Number(q.ltp) : Number(q.close) || 0;
+          if (px > 0) out[String(q.token)] = px;
+        }
+      } catch (e) { console.warn('⚠️ [kotak-margin] bulk quote failed:', e.message); }
+      return out;
+    }
+  };
+  loadKotakMarginCache()
+    .then(() => startKotakMarginScheduler(kotakPriceSources))
+    .catch(e => console.error('⚠️ [kotak-margin] boot load failed (watchlist still works via live Kotak):', e.message));
 
   try { 
     await loginREST(); 

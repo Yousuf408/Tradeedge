@@ -1,9 +1,12 @@
 /* ============================================================
-   brokers/margin.js — Multi-Broker Margin Service  |  v1.0
+   brokers/margin.js — Multi-Broker Margin Service  |  v1.1
    ============================================================
    Broker-level margin/leverage cache + MAXQTY computation.
-   v1.1 (2026-12-17): + SECTION 6 — Kotak MIS/MTF weekly leverage cache
-   (public.kotak_margin_cache). Sections 1-5 unchanged.
+
+   v1.1 (2026-12-17) — STEP 10: added SECTION 6 (Kotak MIS/MTF weekly leverage
+   cache, public.kotak_margin_cache). Sections 1-5 (Angel/Dhan) are byte-identical
+   to v1.0. If your server.js uses loadKotakMarginCache / refreshKotakMargins and
+   this file says v1.0, the deploy missed brokers/margin.js.
 
    - Cache key = (broker, token) — shared across all users
    - First user of a broker triggers fetch → saved to DB
@@ -29,9 +32,6 @@
    ============================================================ */
 
 import pg from 'pg';
-/* STEP 10 (2026-12-17): Kotak cache reuses the exact Kotak helpers watchlistRoutes.js
-   already uses — same session, same /quick/user/check-margin endpoint. */
-import { calculateOrderMargin } from './kotak/Kotak_Portfolio.js';
 
 /* ============================================================
    SECTION 1 — BROKER CONFIG
@@ -423,161 +423,166 @@ export function getMarginStatus() {
 
 
 /* ============================================================
-   SECTION 6 — KOTAK MARGIN / LEVERAGE CACHE   (STEP 10 — v1.0)
+   SECTION 6 — KOTAK MIS / MTF WEEKLY LEVERAGE CACHE  (Step 10)
    ============================================================
-   Why: the watchlist tab used to ask Kotak /quick/user/check-margin on EVERY
-   keystroke (qty and price inputs), and Kotak has no batch endpoint → slow
-   entries, missed trades.
+   WHY: Kotak has no batch margin endpoint and the watchlist margin box was
+   hitting POST /quick/user/check-margin on every qty/price keystroke.
+   Fix: fetch the REAL Kotak RMS margin once a week per symbol, store the
+   leverage, and compute `margin = qty × price ÷ leverage` locally →
+   0 network calls while the user types.
 
-   What: one row per NSE symbol in public.kotak_margin_cache holding the
-   leverage (= notional / margin) for MIS and for MTF, fetched once a week.
-   The UI then computes margin locally:   margin = qty × price ÷ leverage
-   so typing qty/price costs ZERO network calls. CNC is deliberately absent —
-   CNC needs the full contract value, there is no leverage to cache.
+   Table: public.kotak_margin_cache  (1 row per symbol, PK = angel_token)
+     intraday_* → MIS   |   mtf_* → MTF
+     *_eligible: NULL = never tested, TRUE = Kotak gives leverage,
+                 FALSE = Kotak blocked/rejected it → skipped in later runs
 
-   Schedule (kept strictly separated, never merged):
-     Saturday  ~02:30 IST → MIS only  (all symbols)
-     Sunday    ~03:30 IST → MTF only  (eligible symbols; 1st Sunday = full re-scan)
-     Today's first run  → POST /api/kotak-margin/refresh  { scope: "all" }
+   Schedule (Saturday and Sunday are NEVER merged into one run):
+     Saturday  ~02:30 IST → scope 'mis'       (intraday_eligible IS DISTINCT FROM FALSE)
+     Sunday    ~03:30 IST → scope 'mtf'       (mtf_eligible = TRUE only → short run)
+     1st Sunday          → scope 'mtf_full'   (all symbols, catches newly MTF-allowed scrips)
+     First ever run      → scope 'all'        (MIS + MTF for every symbol, ~33 min)
 
-   Everything in Sections 1-5 (Angel/Dhan) above is untouched — this only ADDS.
+   Nothing in Sections 1-5 (Angel / Dhan flow) is touched by this code.
    ============================================================ */
 
+import { calculateOrderMargin, KotakSessionExpiredError } from './kotak/Kotak_Portfolio.js';
+import { getKotakSession } from './kotak/Kotak_Auth.js';
+
 const KMC = 'public.kotak_margin_cache';
-const KMC_GAP_MS  = Number(process.env.KOTAK_MARGIN_GAP_MS || 350);   // ~2.8 calls/sec
-const KMC_CHUNK   = Number(process.env.KOTAK_MARGIN_CHUNK  || 100);   // DB checkpoint every 100 symbols
-const KMC_STALE_MS = 6 * 24 * 3600 * 1000;                            // "older than 6 days = refresh due"
+const KMC_DEFAULT_GAP_MS = Number(process.env.KOTAK_MARGIN_GAP_MS) || 350;  // ~2.9 calls/sec
+const KMC_DEFAULT_CHUNK = Number(process.env.KOTAK_MARGIN_CHUNK) || 100;    // DB checkpoint every N symbols
+const KMC_DEFAULT_USER = process.env.KOTAK_MARGIN_USER || 'admin';
 
-/* Map<angel_token, { misLev, mtfLev, misMps, mtfMps, misOk, mtfOk, refPrice, refDate }> */
+/* Map<angelToken, entry> and Map<BARE_SYMBOL, same entry object> */
 const kmcCache = new Map();
-const kmcBySym = new Map();   // bare symbol (no -EQ) -> same entry object
+const kmcBySym = new Map();
 let kmcEnsured = false;
-let ktcEnsurer = null;   // (userId, force) => bool — registered by watchlistRoutes.js (owns Kotak login)
-let ktcRun = null;       // current job state
-let ktcTimer = null;
 
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-const kNum  = v => { const n = Number(v); return Number.isFinite(n) ? n : null; };
-const istStamp = () => new Date(Date.now() + 5.5 * 3600 * 1000).toISOString();
+/* watchlistRoutes hands us its own auto-login so we never duplicate auth logic */
+let kotakSessionEnsurer = null;
 
-/** watchlistRoutes.js hands us its Kotak auto-login, so this job never duplicates auth code. */
+/* live job state (surfaced by GET /api/kotak-margin/status) */
+const kmcRun = {
+  running: false, paused: false, startedAt: null, finishedAt: null,
+  scope: null, userId: null,
+  total: 0, done: 0, ok: 0, blocked: 0, ineligible: 0, noPrice: 0, errors: 0,
+  lastError: null, current: null, lastCheckpointAt: null,
+  scheduledRuns: { mis: null, mtf: null }
+};
+let kmcTimer = null;
+
+const kNum = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const istParts = (d = new Date()) => new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', weekday: 'short', hour12: false
+}).formatToParts(d).reduce((a, p) => (a[p.type] = p.value, a), {});
+const istStamp = (d = new Date()) => {
+  const p = istParts(d);
+  return `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}`;
+};
+const stripSuffix = (s) => String(s || '').toUpperCase().trim().replace(/-EQ$|-BE$|-BL$|-BZ$/, '');
+
+/**
+ * Give the weekly Kotak job our existing "login if needed" helper.
+ * Called once from watchlistRoutes: registerKotakSessionEnsurer((user, force) => ensureKotakSession(user, db, force))
+ */
 export function registerKotakSessionEnsurer(fn) {
   if (typeof fn === 'function') {
-    ktcEnsurer = fn;
-    console.log('📊 Kotak margin job: session ensurer registered');
+    kotakSessionEnsurer = fn;
+    console.log('🔐 [kotak-margin] session ensurer registered (reuses watchlist auto-login)');
   }
 }
+
+/* ───────────────────────────── TABLE ───────────────────────────── */
 
 async function ensureKmcTable() {
   if (kmcEnsured || !dbPool) return;
   try {
     await dbPool.query(`
       CREATE TABLE IF NOT EXISTS ${KMC} (
-        id BIGSERIAL PRIMARY KEY,
-        sym TEXT NOT NULL,
-        kotak_sym TEXT NOT NULL,
-        angel_token TEXT NOT NULL,
-        kotak_token TEXT,
-        sector TEXT,
-        intraday_leverage NUMERIC(10,4),
-        mtf_leverage NUMERIC(10,4),
-        intraday_margin_per_share NUMERIC(12,4),
-        mtf_margin_per_share NUMERIC(12,4),
-        ref_price NUMERIC(12,4),
-        ref_date DATE,
-        intraday_fetched_at TIMESTAMPTZ,
-        mtf_fetched_at TIMESTAMPTZ,
-        intraday_eligible BOOLEAN,
-        mtf_eligible BOOLEAN,
-        last_error TEXT,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-        CONSTRAINT uq_kotak_margin_token UNIQUE (angel_token)
-      )`);
-    await dbPool.query(`ALTER TABLE ${KMC} ADD COLUMN IF NOT EXISTS intraday_eligible BOOLEAN`).catch(() => {});
-    await dbPool.query(`ALTER TABLE ${KMC} ADD COLUMN IF NOT EXISTS mtf_eligible BOOLEAN`).catch(() => {});
-    await dbPool.query(`CREATE INDEX IF NOT EXISTS idx_kmc_sym ON ${KMC} (upper(sym))`).catch(() => {});
+        angel_token                TEXT PRIMARY KEY,
+        sym                        TEXT UNIQUE,
+        kotak_sym                  TEXT,
+        kotak_token                TEXT,
+        intraday_leverage          NUMERIC(10,4),
+        intraday_margin_per_share  NUMERIC(14,4),
+        intraday_eligible          BOOLEAN,
+        intraday_fetched_at        TIMESTAMPTZ,
+        mtf_leverage               NUMERIC(10,4),
+        mtf_margin_per_share       NUMERIC(14,4),
+        mtf_eligible               BOOLEAN,
+        mtf_fetched_at             TIMESTAMPTZ,
+        ref_price                  NUMERIC(14,4),
+        ref_date                   DATE,
+        last_error                 TEXT,
+        created_at                 TIMESTAMPTZ DEFAULT NOW(),
+        updated_at                 TIMESTAMPTZ DEFAULT NOW()
+      );
+      ALTER TABLE ${KMC} ADD COLUMN IF NOT EXISTS intraday_eligible BOOLEAN;
+      ALTER TABLE ${KMC} ADD COLUMN IF NOT EXISTS mtf_eligible BOOLEAN;
+      CREATE INDEX IF NOT EXISTS idx_kmc_mtf_eligible     ON ${KMC} (sym) WHERE mtf_eligible = TRUE;
+      CREATE INDEX IF NOT EXISTS idx_kmc_intraday_eligible ON ${KMC} (sym) WHERE intraday_eligible IS DISTINCT FROM FALSE;
+    `);
     kmcEnsured = true;
   } catch (e) {
     console.error('❌ [kotak-margin] table ensure failed:', e.message);
   }
 }
 
-/** Load the whole Kotak cache into RAM — call once at boot (~2.8k rows). */
+/* ───────────────────────────── LOAD / READ ───────────────────────────── */
+
+/** Boot: pull the whole cache into RAM. Also proves (via logs) which margin.js is live. */
 export async function loadKotakMarginCache() {
-  if (!dbPool) return { ok: false, reason: 'margin service not initialised' };
+  if (!dbPool) { console.warn('⚠️ [kotak-margin] no DB pool — cache disabled'); return { ok: false, rows: 0 }; }
   await ensureKmcTable();
   try {
     const { rows } = await dbPool.query(
-      `SELECT angel_token, sym, kotak_sym, kotak_token, intraday_leverage, mtf_leverage,
-              intraday_margin_per_share, mtf_margin_per_share, intraday_eligible, mtf_eligible,
+      `SELECT angel_token, sym, kotak_sym, kotak_token,
+              intraday_leverage, intraday_margin_per_share, intraday_eligible,
+              mtf_leverage, mtf_margin_per_share, mtf_eligible,
               ref_price, ref_date, updated_at
        FROM ${KMC}`);
-    kmcCache.clear();
-    kmcBySym.clear();
+    kmcCache.clear(); kmcBySym.clear();
     for (const r of rows) {
-      kmcCache.set(String(r.angel_token), {
-        sym: r.sym, kotakSym: r.kotak_sym, kotakToken: r.kotak_token,
-        misLev: kNum(r.intraday_leverage), mtfLev: kNum(r.mtf_leverage),
-        misMps: kNum(r.intraday_margin_per_share), mtfMps: kNum(r.mtf_margin_per_share),
-        misOk: r.intraday_eligible, mtfOk: r.mtf_eligible,
+      const entry = {
+        sym: stripSuffix(r.sym), angelToken: String(r.angel_token),
+        kotakSym: r.kotak_sym || `${stripSuffix(r.sym)}-EQ`, kotakToken: r.kotak_token || null,
+        misLev: kNum(r.intraday_leverage), misMps: kNum(r.intraday_margin_per_share), misOk: r.intraday_eligible,
+        mtfLev: kNum(r.mtf_leverage), mtfMps: kNum(r.mtf_margin_per_share), mtfOk: r.mtf_eligible,
         refPrice: kNum(r.ref_price), refDate: r.ref_date, fetchedAt: r.updated_at
-      });
-      const e = kmcCache.get(String(r.angel_token));
-      e.angelToken = String(r.angel_token);
-      if (r.sym) kmcBySym.set(String(r.sym).toUpperCase(), e);
+      };
+      kmcCache.set(entry.angelToken, entry);
+      kmcBySym.set(entry.sym, entry);
     }
-    const mis = rows.filter(r => r.intraday_leverage != null).length;
-    const mtf = rows.filter(r => r.mtf_leverage != null).length;
-    console.log(`📊 Kotak margin cache loaded: ${rows.length} symbols | MIS ${mis} | MTF ${mtf}`);
-    return { ok: true, symbols: rows.length, mis, mtf };
+    const mis = rows.filter(r => kNum(r.intraday_leverage) > 0).length;
+    const mtf = rows.filter(r => kNum(r.mtf_leverage) > 0).length;
+    console.log(`📦 [kotak-margin] SECTION 6 loaded — ${rows.length} symbols | MIS ${mis} | MTF ${mtf}`);
+    if (!rows.length) console.warn('⚠️ [kotak-margin] kotak_margin_cache is EMPTY — paste the seed SQL (2816 rows), then POST /api/kotak-margin/refresh');
+    return { ok: true, rows: rows.length };
   } catch (e) {
     console.error('❌ [kotak-margin] load failed:', e.message);
-    return { ok: false, reason: e.message };
+    return { ok: false, rows: 0, error: e.message };
   }
 }
 
-/* ───────────── READ PATH — this is what makes the watchlist instant ───────────── */
-
-export function getKotakMarginRow(token) {
-  return kmcCache.get(String(token)) || null;
-}
-
-/** product: 'MIS' | 'MTF' → cached leverage number, or null when unknown. */
-export function getKotakLeverage(token, product = 'MIS') {
-  const r = kmcCache.get(String(token));
-  if (!r) return null;
-  const lev = String(product).toUpperCase() === 'MTF' ? r.mtfLev : r.misLev;
-  return lev && lev > 0 ? lev : null;
-}
-
-/**
- * Margin straight from the weekly cache — no network call at all.
- * Returns null when we have no leverage for that (token, product), and the
- * caller (watchlistRoutes) then makes ONE live Kotak call and stores it.
- */
 function marginFromRow(row, qty, price, product) {
   const prod = String(product || 'MIS').toUpperCase();
-  const lev  = prod === 'MTF' ? row.mtfLev : row.misLev;
+  const lev = prod === 'MTF' ? row.mtfLev : row.misLev;
   if (!lev || lev <= 0) return null;
   const q = Number(qty) || 0, p = Number(price) || 0;
   if (q <= 0 || p <= 0) return null;
   const notional = q * p;
   const ageDays = row.refDate
-    ? Math.max(0, Math.round((Date.now() - new Date(row.refDate).getTime()) / 86400000))
-    : null;
+    ? Math.max(0, Math.round((Date.now() - new Date(row.refDate).getTime()) / 86400000)) : null;
   return {
-    ok: true,
-    source: 'kotak_cache',            // real Kotak RMS value, ≤ 7 days old
-    product: prod,
+    ok: true, source: 'kotak_cache', product: prod,
     leverage: +lev.toFixed(4),
     marginPerShare: +(p / lev).toFixed(4),
     requiredMargin: +(notional / lev).toFixed(2),
     notional: +notional.toFixed(2),
-    sym: row.sym ?? null,
-    angelToken: row.angelToken ?? null,
-    kotakToken: row.kotakToken ?? null,
-    refPrice: row.refPrice ?? null,
-    refAgeDays: ageDays
+    sym: row.sym ?? null, angelToken: row.angelToken ?? null, kotakToken: row.kotakToken ?? null,
+    refPrice: row.refPrice ?? null, refAgeDays: ageDays
   };
 }
 
@@ -587,289 +592,71 @@ export function computeKotakMargin(token, qty, price, product = 'MIS') {
   return row ? marginFromRow(row, qty, price, product) : null;
 }
 
-/** Same thing keyed by SYMBOL — for computeBudgets(), which only has `sym`. */
+/** Same thing keyed by SYMBOL — what watchlistRoutes uses (it only has `sym`). */
 export function computeKotakMarginBySym(sym, qty, price, product = 'MIS') {
-  const bare = String(sym || '').toUpperCase().trim().replace(/-EQ$|-BE$|-BL$|-BZ$/, '');
-  const row = kmcBySym.get(bare);
+  const row = kmcBySym.get(stripSuffix(sym));
   return row ? marginFromRow(row, qty, price, product) : null;
 }
 
-/* ───────────────────────────── FETCH JOB ───────────────────────────── */
-
-/* Kotak says "token not found / not allowed" for scrips that cannot be traded
-   in that product → remember it so we stop wasting calls on them. */
-const INELIGIBLE_RE = /not found|invalid|not allowed|not permitted|not permitted|unsupported|no data|blocked|stale/i;
-
-function scopeWhere(scope) {
-  if (scope === 'mis')      return `WHERE intraday_eligible IS DISTINCT FROM FALSE`;
-  if (scope === 'mtf')      return `WHERE mtf_eligible IS DISTINCT FROM FALSE`;
-  return '';   // 'all' (first run) and 'mtf_full' (monthly re-scan) → every symbol
+export function getKotakMarginRow(symOrToken) {
+  const k = String(symOrToken || '').toUpperCase().trim();
+  return kmcCache.get(k) || kmcBySym.get(stripSuffix(k)) || null;
 }
-function scopeProducts(scope) {
-  if (scope === 'mis') return ['MIS'];
-  if (scope === 'mtf' || scope === 'mtf_full') return ['MTF'];
-  return ['MIS', 'MTF'];
-}
+
+/* ───────────────────────────── WRITE ───────────────────────────── */
 
 /**
- * Fetch Kotak MIS/MTF leverage for the cached universe.
- * @param {string}   userId         app user whose Kotak session is used (or env KOTAK_MARGIN_USER)
- * @param {string}   scope          'all' | 'mis' | 'mtf' | 'mtf_full'
- * @param {Function} getPrice       (angelToken) => price|null        — single-symbol price source
- * @param {Function} prefetchPrices (tokens[]) => ({token:price})     — bulk quote loader (recommended)
- * @param {number}   limit          cap rows, for a test batch
- * @param {number}   gapMs          throttle between calls
- */
-export async function refreshKotakMargins({ userId, scope = 'all', getPrice, prefetchPrices, limit = 0, gapMs = KMC_GAP_MS } = {}) {
-  if (!dbPool) return { ok: false, reason: 'margin service not initialised' };
-  if (ktcRun?.running) return { ok: false, reason: 'a Kotak margin run is already in progress', progress: getKotakMarginStatus() };
-
-  await ensureKmcTable();
-  const uid = userId || process.env.KOTAK_MARGIN_USER;
-  if (!uid) return { ok: false, reason: 'no Kotak user — pass userId or set KOTAK_MARGIN_USER' };
-
-  const products = scopeProducts(scope);
-  const cap = Number(limit) > 0 ? ` LIMIT ${Number(limit)}` : '';
-  const { rows } = await dbPool.query(
-    `SELECT angel_token, sym, kotak_sym FROM ${KMC} ${scopeWhere(scope)} ORDER BY sym${cap}`);
-
-  if (!rows.length) return { ok: false, reason: 'kotak_margin_cache is empty — run the seed SQL first' };
-
-  ktcRun = {
-    running: true, scope, userId: uid, products,
-    total: rows.length, done: 0, ok: 0, ineligible: 0, noPrice: 0, failed: 0,
-    startedAt: Date.now(), finishedAt: null, current: null, paused: false, errors: []
-  };
-  const etaMin = Math.round(rows.length * products.length * gapMs / 60000);
-  console.log(`📊 [kotak-margin] START scope=${scope} rows=${rows.length} products=${products.join('+')} gap=${gapMs}ms → ETA ~${etaMin} min`);
-
-  // one login for the whole run
-  try {
-    if (ktcEnsurer) { const live = await ktcEnsurer(uid, false); if (!live) await ktcEnsurer(uid, true); }
-  } catch (e) { console.warn('⚠️  [kotak-margin] session ensure:', e.message); }
-
-  let buffer = [];
-  const flush = async () => {
-    if (!buffer.length) return;
-    const client = await dbPool.connect();
-    try {
-      await client.query('BEGIN');
-      for (const p of buffer) {
-        await client.query(
-          `UPDATE ${KMC} SET
-             kotak_token                 = COALESCE($2, kotak_token),
-             intraday_leverage           = COALESCE($3, intraday_leverage),
-             mtf_leverage                = COALESCE($4, mtf_leverage),
-             intraday_margin_per_share   = COALESCE($5, intraday_margin_per_share),
-             mtf_margin_per_share        = COALESCE($6, mtf_margin_per_share),
-             intraday_eligible           = COALESCE($7, intraday_eligible),
-             mtf_eligible                = COALESCE($8, mtf_eligible),
-             ref_price                   = COALESCE($9, ref_price),
-             ref_date                    = COALESCE($10, ref_date),
-             intraday_fetched_at         = CASE WHEN $3::numeric IS NOT NULL THEN NOW() ELSE intraday_fetched_at END,
-             mtf_fetched_at              = CASE WHEN $4::numeric IS NOT NULL THEN NOW() ELSE mtf_fetched_at END,
-             last_error                  = $11,
-             updated_at                  = NOW()
-           WHERE angel_token = $1`,
-          p);
-      }
-      await client.query('COMMIT');
-      console.log(`💾 [kotak-margin] checkpoint saved: ${buffer.length} symbols`);
-    } catch (e) {
-      await client.query('ROLLBACK').catch(() => {});
-      console.error('❌ [kotak-margin] checkpoint failed:', e.message);
-    } finally {
-      client.release();
-      buffer = [];
-    }
-  };
-
-  try {
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      ktcRun.current = row.sym;
-      ktcRun.done++;
-
-      // bulk-warm prices once per checkpoint so we do 1 quote call per 100 symbols
-      let priceMap = null;
-      if (i % KMC_CHUNK === 0 && typeof prefetchPrices === 'function') {
-        try { priceMap = await prefetchPrices(rows.slice(i, i + KMC_CHUNK).map(r => r.angel_token)); }
-        catch (e) { priceMap = null; }
-      }
-      let price = priceMap ? kNum(priceMap[String(row.angel_token)]) : null;
-      if (price == null && typeof getPrice === 'function') price = kNum(getPrice(row.angel_token));
-
-      if (!price || price <= 0) {
-        ktcRun.noPrice++;
-        buffer.push([row.angel_token, null, null, null, null, null, null, null, null, null, 'no_price']);
-        if (buffer.length >= KMC_CHUNK) await flush();
-        continue;
-      }
-
-      const patch = { kotakToken: null, misLev: null, mtfLev: null, misMps: null, mtfMps: null, misOk: null, mtfOk: null };
-      let err = null;
-
-      for (let pi = 0; pi < products.length; pi++) {
-        const product = products[pi];
-        try {
-          const res = await calculateOrderMargin(uid, row.kotak_sym, 1, price, product, 'B', null);
-          if (res && res.token) patch.kotakToken = String(res.token);
-          const mps = kNum(res && res.requiredMargin);
-
-          if (res && res.success && res.marginAvailable && mps > 0) {
-            const lev = +(price / mps).toFixed(4);
-            if (product === 'MTF') { patch.mtfMps = mps; patch.mtfLev = lev; patch.mtfOk = true; }
-            else                   { patch.misMps = mps; patch.misLev = lev; patch.misOk = true; }
-            ktcRun.ok++;
-          } else if (res && res.sessionExpired) {
-            throw Object.assign(new Error('Kotak session expired'), { sessionExpired: true });
-          } else {
-            const msg = String((res && res.error) || 'no usable margin').slice(0, 180);
-            if (INELIGIBLE_RE.test(msg)) {
-              if (product === 'MTF') patch.mtfOk = false; else patch.misOk = false;
-              ktcRun.ineligible++;
-            } else ktcRun.failed++;
-            err = msg;
-          }
-        } catch (e) {
-          if (e && e.sessionExpired) throw e;
-          const msg = String(e.message || 'error').slice(0, 180);
-          if (INELIGIBLE_RE.test(msg)) {
-            if (product === 'MTF') patch.mtfOk = false; else patch.misOk = false;
-            ktcRun.ineligible++;
-          } else ktcRun.failed++;
-          err = msg;
-        }
-        if (pi < products.length - 1) await sleep(gapMs);
-      }
-
-      if (err) {
-        ktcRun.errors.push(`${row.sym}/${products.join('+')}: ${err}`);
-        if (ktcRun.errors.length > 25) ktcRun.errors.shift();
-      }
-
-      buffer.push([
-        row.angel_token, patch.kotakToken, patch.misLev, patch.mtfLev,
-        patch.misMps, patch.mtfMps, patch.misOk, patch.mtfOk,
-        price, istStamp().slice(0, 10), err
-      ]);
-
-      // RAM cache stays hot → UI sees fresh values with no restart
-      const c = kmcCache.get(String(row.angel_token)) || {};
-      kmcCache.set(String(row.angel_token), {
-        sym: c.sym ?? row.sym,
-        kotakSym: c.kotakSym ?? row.kotak_sym,
-        kotakToken: patch.kotakToken ?? c.kotakToken,
-        misLev: patch.misLev ?? c.misLev,   mtfLev: patch.mtfLev ?? c.mtfLev,
-        misMps: patch.misMps ?? c.misMps,   mtfMps: patch.mtfMps ?? c.mtfMps,
-        misOk:  patch.misOk  ?? c.misOk,    mtfOk:  patch.mtfOk  ?? c.mtfOk,
-        refPrice: price, refDate: istStamp().slice(0, 10), fetchedAt: new Date()
-      });
-      kmcCache.get(String(row.angel_token)).angelToken = String(row.angel_token);
-      kmcBySym.set(String(row.sym).toUpperCase(), kmcCache.get(String(row.angel_token)));
-
-      if (buffer.length >= KMC_CHUNK) await flush();
-      if (i && i % 200 === 0) {
-        console.log(`📊 [kotak-margin] ${ktcRun.done}/${rows.length} | ok=${ktcRun.ok} ineligible=${ktcRun.ineligible} no_price=${ktcRun.noPrice} fail=${ktcRun.failed}`);
-      }
-
-      await sleep(gapMs);
-    }
-  } catch (e) {
-    const msg = String(e.message || e);
-    if (e && e.sessionExpired) {
-      ktcRun.paused = true;
-      ktcRun.errors.push('Kotak session expired — login, then POST /api/kotak-margin/refresh again (it resumes from what is still missing)');
-      console.error('⏸️  [kotak-margin] PAUSED: Kotak session expired. Saved progress is kept.');
-    } else {
-      ktcRun.errors.push(msg);
-      console.error('❌ [kotak-margin] aborted:', msg);
-    }
-  } finally {
-    await flush();
-    ktcRun.running = false;
-    ktcRun.finishedAt = Date.now();
-    console.log(`📊 [kotak-margin] ${ktcRun.paused ? 'PAUSED' : 'DONE'} scope=${scope} done=${ktcRun.done}/${ktcRun.total} ok=${ktcRun.ok} ineligible=${ktcRun.ineligible} no_price=${ktcRun.noPrice} fail=${ktcRun.failed} in ${Math.round((Date.now() - ktcRun.startedAt) / 60000)} min`);
-    await loadKotakMarginCache().catch(() => {});
-  }
-  return { ok: !ktcRun.paused, ...getKotakMarginStatus() };
-}
-
-export function getKotakMarginStatus() {
-  return {
-    running: !!(ktcRun && ktcRun.running),
-    scope: ktcRun ? ktcRun.scope : null,
-    total: ktcRun ? ktcRun.total : 0,
-    done: ktcRun ? ktcRun.done : 0,
-    ok: ktcRun ? ktcRun.ok : 0,
-    ineligible: ktcRun ? ktcRun.ineligible : 0,
-    noPrice: ktcRun ? ktcRun.noPrice : 0,
-    failed: ktcRun ? ktcRun.failed : 0,
-    paused: ktcRun ? !!ktcRun.paused : false,
-    current: ktcRun ? ktcRun.current : null,
-    elapsedMin: ktcRun ? Math.round((Date.now() - ktcRun.startedAt) / 60000) : 0,
-    recentErrors: ktcRun ? ktcRun.errors.slice(-8) : [],
-    cachedSymbols: kmcCache.size,
-    withMis: Array.from(kmcCache.values()).filter(v => v.misLev).length,
-    withMtf: Array.from(kmcCache.values()).filter(v => v.mtfLev).length,
-    mtfEligible: Array.from(kmcCache.values()).filter(v => v.mtfOk === true).length,
-    nowIST: istStamp().slice(0, 19).replace('T', ' ')
-  };
-}
-
-/**
- * Cache-miss helper — watchlistRoutes made a REAL Kotak call for a symbol that
- * was not in the weekly cache (new listing, or a row the seed missed).
- * Store it so every later keystroke is instant. Never throws.
+ * Cache-miss helper: watchlistRoutes made a REAL Kotak call for a symbol that
+ * was not in the weekly cache. Store it so every later keystroke is instant.
+ * Never throws, never blocks the response.
  */
 export async function upsertKotakMarginCache({ angelToken, sym, kotakSym, kotakToken, product, price, marginPerShare, eligible = true }) {
   if (!dbPool) return { ok: false, reason: 'no db' };
-  const prod  = String(product || 'MIS').toUpperCase();
-  const mps   = kNum(marginPerShare);
-  const px    = kNum(price);
-  const lev   = (mps > 0 && px > 0) ? +(px / mps).toFixed(4) : null;
-  const bare  = String(sym || '').toUpperCase().trim().replace(/-EQ$|-BE$|-BL$|-BZ$/, '');
+  const prod = String(product || 'MIS').toUpperCase();
+  const isMtf = prod === 'MTF';
+  const mps = kNum(marginPerShare);
+  const px = kNum(price);
+  const lev = (mps > 0 && px > 0) ? +(px / mps).toFixed(4) : null;
+  const bare = stripSuffix(sym);
   const token = angelToken ? String(angelToken) : (bare ? `sym:${bare}` : null);
   if (!token) return { ok: false, reason: 'need angelToken or sym' };
-
   await ensureKmcTable();
-  const isMtf = prod === 'MTF';
   try {
-    await dbPool.query(
-      `INSERT INTO ${KMC}
-         (sym, kotak_sym, angel_token, kotak_token,
-          intraday_leverage, intraday_margin_per_share, intraday_eligible,
-          mtf_leverage, mtf_margin_per_share, mtf_eligible,
-          ref_price, ref_date, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
-       ON CONFLICT (angel_token) DO UPDATE SET
-         sym         = EXCLUDED.sym,
-         kotak_sym   = EXCLUDED.kotak_sym,
-         kotak_token = COALESCE(EXCLUDED.kotak_token, ${KMC}.kotak_token),
-         intraday_leverage         = COALESCE(EXCLUDED.intraday_leverage, ${KMC}.intraday_leverage),
-         intraday_margin_per_share = COALESCE(EXCLUDED.intraday_margin_per_share, ${KMC}.intraday_margin_per_share),
-         intraday_eligible         = COALESCE(EXCLUDED.intraday_eligible, ${KMC}.intraday_eligible),
-         mtf_leverage              = COALESCE(EXCLUDED.mtf_leverage, ${KMC}.mtf_leverage),
-         mtf_margin_per_share      = COALESCE(EXCLUDED.mtf_margin_per_share, ${KMC}.mtf_margin_per_share),
-         mtf_eligible              = COALESCE(EXCLUDED.mtf_eligible, ${KMC}.mtf_eligible),
-         ref_price = COALESCE(EXCLUDED.ref_price, ${KMC}.ref_price),
-         ref_date  = COALESCE(EXCLUDED.ref_date, ${KMC}.ref_date),
-         intraday_fetched_at = CASE WHEN EXCLUDED.intraday_leverage IS NOT NULL THEN NOW() ELSE ${KMC}.intraday_fetched_at END,
-         mtf_fetched_at      = CASE WHEN EXCLUDED.mtf_leverage      IS NOT NULL THEN NOW() ELSE ${KMC}.mtf_fetched_at END,
-         updated_at = NOW()`,
-      [bare || token, kotakSym || `${bare}-EQ`, token, kotakToken ? String(kotakToken) : null,
-       isMtf ? null : lev,   isMtf ? null : mps,  isMtf ? null : eligible,
-       isMtf ? lev : null,   isMtf ? mps : null,  isMtf ? eligible : null,
+    await dbPool.query(`
+      INSERT INTO ${KMC} (angel_token, sym, kotak_sym, kotak_token,
+        intraday_leverage, intraday_margin_per_share, intraday_eligible, intraday_fetched_at,
+        mtf_leverage, mtf_margin_per_share, mtf_eligible, mtf_fetched_at,
+        ref_price, ref_date, updated_at)
+      VALUES ($1,$2,$3,$4, $5,$6,$7,CASE WHEN $5 IS NULL THEN NULL ELSE NOW() END,
+              $8,$9,$10,CASE WHEN $8 IS NULL THEN NULL ELSE NOW() END,
+              $11,$12,NOW())
+      ON CONFLICT (angel_token) DO UPDATE SET
+        sym = EXCLUDED.sym,
+        kotak_sym = COALESCE(EXCLUDED.kotak_sym, ${KMC}.kotak_sym),
+        kotak_token = COALESCE(EXCLUDED.kotak_token, ${KMC}.kotak_token),
+        intraday_leverage = COALESCE(EXCLUDED.intraday_leverage, ${KMC}.intraday_leverage),
+        intraday_margin_per_share = COALESCE(EXCLUDED.intraday_margin_per_share, ${KMC}.intraday_margin_per_share),
+        intraday_eligible = COALESCE(EXCLUDED.intraday_eligible, ${KMC}.intraday_eligible),
+        intraday_fetched_at = CASE WHEN EXCLUDED.intraday_leverage IS NOT NULL THEN NOW() ELSE ${KMC}.intraday_fetched_at END,
+        mtf_leverage = COALESCE(EXCLUDED.mtf_leverage, ${KMC}.mtf_leverage),
+        mtf_margin_per_share = COALESCE(EXCLUDED.mtf_margin_per_share, ${KMC}.mtf_margin_per_share),
+        mtf_eligible = COALESCE(EXCLUDED.mtf_eligible, ${KMC}.mtf_eligible),
+        mtf_fetched_at = CASE WHEN EXCLUDED.mtf_leverage IS NOT NULL THEN NOW() ELSE ${KMC}.mtf_fetched_at END,
+        ref_price = COALESCE(EXCLUDED.ref_price, ${KMC}.ref_price),
+        ref_date = COALESCE(EXCLUDED.ref_date, ${KMC}.ref_date),
+        updated_at = NOW()`,
+      [token, bare || token, kotakSym || `${bare}-EQ`, kotakToken ? String(kotakToken) : null,
+       isMtf ? null : lev, isMtf ? null : mps, isMtf ? null : !!eligible,
+       isMtf ? lev : null, isMtf ? mps : null, isMtf ? !!eligible : null,
        px, istStamp().slice(0, 10)]);
-
-    const entry = kmcCache.get(token) || { sym: bare || token, kotakSym: kotakSym || `${bare}-EQ` };
-    if (isMtf) { entry.mtfLev = lev; entry.mtfMps = mps; entry.mtfOk = eligible; }
-    else       { entry.misLev = lev; entry.misMps = mps; entry.misOk = eligible; }
+    const entry = kmcCache.get(token) || { sym: bare || token, angelToken: token, kotakSym: kotakSym || `${bare}-EQ` };
+    if (isMtf) { entry.mtfLev = lev; entry.mtfMps = mps; entry.mtfOk = !!eligible; }
+    else { entry.misLev = lev; entry.misMps = mps; entry.misOk = !!eligible; }
     if (kotakToken) entry.kotakToken = String(kotakToken);
-    entry.refPrice = px ?? entry.refPrice;
-    entry.refDate  = istStamp().slice(0, 10);
+    if (px) entry.refPrice = px;
+    entry.refDate = istStamp().slice(0, 10);
     kmcCache.set(token, entry);
-    if (bare) kmcBySym.set(bare, entry);
+    if (entry.sym) kmcBySym.set(entry.sym, entry);
     return { ok: true, leverage: lev, product: prod };
   } catch (e) {
     console.error('❌ [kotak-margin] upsert failed:', e.message);
@@ -877,40 +664,426 @@ export async function upsertKotakMarginCache({ angelToken, sym, kotakSym, kotakT
   }
 }
 
-/* ──────── WEEKLY SCHEDULER — Saturday = MIS, Sunday = MTF, never merged ──────── */
-
-export function startKotakMarginScheduler({ getPrice, prefetchPrices, userId } = {}) {
-  if (ktcTimer) return;
-  ktcTimer = setInterval(() => {
-    tickKotakScheduler({ getPrice, prefetchPrices, userId }).catch(e => console.error('kotak scheduler tick:', e.message));
-  }, 30 * 60 * 1000);
-  ktcTimer.unref?.();
-  console.log('📅 Kotak margin scheduler armed (Sat ~02:30 IST = MIS, Sun ~03:30 IST = MTF, 1st Sun = full MTF re-scan)');
+/** Chunked UPSERT used by the fetch job (checkpoint every 100 symbols). */
+async function kmcBulkWrite(updates) {
+  if (!updates.length) return;
+  const cols = {
+    intraday_leverage: [], intraday_margin_per_share: [], intraday_eligible: [],
+    mtf_leverage: [], mtf_margin_per_share: [], mtf_eligible: [],
+    kotak_token: [], ref_price: [], last_error: []
+  };
+  const tokens = [];
+  const push = (arr, v) => { arr.push(v); };
+  for (const u of updates) {
+    tokens.push(String(u.angelToken));
+    push(cols.intraday_leverage, u.misLev ?? null);
+    push(cols.intraday_margin_per_share, u.misMps ?? null);
+    push(cols.intraday_eligible, u.misOk ?? null);
+    push(cols.mtf_leverage, u.mtfLev ?? null);
+    push(cols.mtf_margin_per_share, u.mtfMps ?? null);
+    push(cols.mtf_eligible, u.mtfOk ?? null);
+    push(cols.kotak_token, u.kotakToken ?? null);
+    push(cols.ref_price, u.refPrice ?? null);
+    push(cols.last_error, u.error ?? null);
+  }
+  try {
+    await dbPool.query(`
+      WITH u AS (
+        SELECT * FROM unnest(
+          $1::text[], $2::numeric[], $3::numeric[], $4::boolean[],
+          $5::numeric[], $6::numeric[], $7::boolean[],
+          $8::text[], $9::numeric[], $10::text[]
+        ) AS x(tok, mis_lev, mis_mps, mis_ok, mtf_lev, mtf_mps, mtf_ok, k_tok, ref_px, err)
+      )
+      INSERT INTO ${KMC} (angel_token, sym,
+        intraday_leverage, intraday_margin_per_share, intraday_eligible,
+        mtf_leverage, mtf_margin_per_share, mtf_eligible, kotak_token, ref_price, last_error)
+      SELECT u.tok, NULL, u.mis_lev, u.mis_mps, u.mis_ok,
+             u.mtf_lev, u.mtf_mps, u.mtf_ok, u.k_tok, u.ref_px, u.err
+      FROM u
+      ON CONFLICT (angel_token) DO UPDATE SET
+        intraday_leverage         = COALESCE(EXCLUDED.intraday_leverage, ${KMC}.intraday_leverage),
+        intraday_margin_per_share = COALESCE(EXCLUDED.intraday_margin_per_share, ${KMC}.intraday_margin_per_share),
+        intraday_eligible         = COALESCE(EXCLUDED.intraday_eligible, ${KMC}.intraday_eligible),
+        intraday_fetched_at       = CASE WHEN EXCLUDED.intraday_leverage IS NOT NULL
+             OR EXCLUDED.intraday_eligible IS NOT NULL THEN NOW() ELSE ${KMC}.intraday_fetched_at END,
+        mtf_leverage              = COALESCE(EXCLUDED.mtf_leverage, ${KMC}.mtf_leverage),
+        mtf_margin_per_share      = COALESCE(EXCLUDED.mtf_margin_per_share, ${KMC}.mtf_margin_per_share),
+        mtf_eligible              = COALESCE(EXCLUDED.mtf_eligible, ${KMC}.mtf_eligible),
+        mtf_fetched_at            = CASE WHEN EXCLUDED.mtf_leverage IS NOT NULL
+             OR EXCLUDED.mtf_eligible IS NOT NULL THEN NOW() ELSE ${KMC}.mtf_fetched_at END,
+        kotak_token               = COALESCE(EXCLUDED.kotak_token, ${KMC}.kotak_token),
+        ref_price                 = COALESCE(EXCLUDED.ref_price, ${KMC}.ref_price),
+        last_error                = COALESCE(EXCLUDED.last_error, ${KMC}.last_error),
+        ref_date                  = CURRENT_DATE,
+        updated_at                = NOW()`,
+      [tokens, cols.intraday_leverage, cols.intraday_margin_per_share, cols.intraday_eligible,
+       cols.mtf_leverage, cols.mtf_margin_per_share, cols.mtf_eligible,
+       cols.kotak_token, cols.ref_price, cols.last_error]);
+  } catch (e) {
+    console.error('❌ [kotak-margin] checkpoint failed:', e.message);
+  }
 }
 
-async function tickKotakScheduler(opts) {
-  if (!dbPool || (ktcRun && ktcRun.running)) return;
-  const now = new Date(Date.now() + 5.5 * 3600 * 1000);   // IST fields via getUTC*
-  const day = now.getUTCDay(), hour = now.getUTCHours(), dom = now.getUTCDate();
+/* ───────────────────────────── ONE KOTAK CALL ───────────────────────────── */
 
-  let scope = null;
-  if (day === 6 && hour >= 2 && hour < 5) scope = 'mis';                                  // Saturday
-  else if (day === 0 && hour >= 3 && hour < 6) scope = (dom <= 7) ? 'mtf_full' : 'mtf';   // Sunday
+/**
+ * Ask Kotak RMS for 1 share of `prod` and turn ordMrgn into leverage.
+ * Returns { prod, ok, lev, mps, kTok, error, blocked, ineligible, deadSession }
+ * Never lets a bad number into the cache: no usable margin → we keep the old value.
+ */
+async function probeKotak(userId, row, price, prod) {
+  const out = { prod, ok: false, lev: null, mps: null, kTok: null, error: null, blocked: false, ineligible: false };
+  /* Kotak's product code for MTF funding is what the UI already sends; the extras are
+     cheap fallbacks in case an account uses the short form. NRML/CNC are deliberately
+     NOT tried — they ask for the full contract value and would poison the leverage. */
+  const aliases = prod === 'MTF' ? ['MTF', 'M'] : ['MIS', 'I', 'INTRADAY'];
+  let lastErr = null;
 
-  if (!scope) return;
-
-  // restart-safe: ask the DB when that scope was last fetched, so a PM2 restart
-  // on the same morning cannot fire a second 30-minute Kotak storm
-  const col = scope === 'mis' ? 'intraday_fetched_at' : 'mtf_fetched_at';
-  try {
-    const { rows } = await dbPool.query(`SELECT MAX(${col}) AS last FROM ${KMC}`);
-    const last = rows[0] && rows[0].last ? new Date(rows[0].last).getTime() : 0;
-    if (last && Date.now() - last < KMC_STALE_MS) {
-      console.log(`📅 [kotak-margin] ${scope} skipped — last fetch ${Math.round((Date.now() - last) / 86400000)}d ago`);
-      return;
+  for (const alias of aliases) {
+    let r;
+    try {
+      r = await calculateOrderMargin(userId, row.sym, 1, price, alias, 'B', row.angelToken);
+    } catch (e) {
+      if (e instanceof KotakSessionExpiredError || e.sessionExpired || /session/i.test(e.message || '')) {
+        return { ...out, deadSession: true, error: e.message };
+      }
+      lastErr = e.message;
+      continue;
     }
-  } catch (e) { console.error('kotak scheduler check failed:', e.message); return; }
+    if (!r) { lastErr = 'empty response'; continue; }
 
-  console.log(`📅 [kotak-margin] scheduled ${scope} run starting`);
-  await refreshKotakMargins({ scope, ...opts });
+    // Kotak answers 200 with a Not_Ok body for "not allowed in this product"
+    const st = String(r.status_code ?? '');
+    const msg = String(r.error || r.emsg || r.message || '');
+    if (!r.success || !r.marginAvailable || !(Number(r.requiredMargin) > 0)) {
+      lastErr = msg || `no margin (stCode ${(r.stCode ?? st) || '-'})`;
+      // only Kotak's own words count as a rejection → eligible = FALSE
+      if (/not allowed|margi[nz] is not available|margin not available|margi[nz] unavailable|blocked|invalid symbol|invalid scrip|not.*margi[nz]able|mtf.*not|reject/i.test(msg)) {
+        out.ineligible = true; out.error = msg.slice(0, 90);
+        return out;
+      }
+      continue;   // try the next product-code alias
+
+    }
+
+    const mps = kNum(r.requiredMargin);           // ordMrgn for qty=1 = per-share margin
+    const lev = mps > 0 ? +(Number(price) / mps).toFixed(4) : null;
+    if (!lev || lev <= 0) { lastErr = 'unusable leverage'; continue; }
+
+    out.ok = true; out.lev = lev; out.mps = mps; out.kTok = r.token ? String(r.token) : null;
+    // lev ≈ 1 → full contract value asked. For MTF that normally means "not an MTF
+    // scrip", but only if Kotak also said so; otherwise record it as retryable so the
+    // weekly run re-checks instead of skipping the symbol forever.
+    if (lev <= 1.05) { out.ok = false; out.error = 'leverage_1x'; out.ineligible = prod === 'MTF'; return out; }
+    return out;
+  }
+
+  out.error = lastErr || 'failed';
+  out.blocked = true;   // never silently succeeded, but never an explicit rejection either
+  return out;
+}
+
+/* ───────────────────────────── FETCH JOB ───────────────────────────── */
+
+function kmcWhereFor(scope) {
+  switch (scope) {
+    case 'mis':
+      return `angel_token !~ '^sym:' AND intraday_eligible IS DISTINCT FROM FALSE
+              AND (intraday_leverage IS NULL OR intraday_fetched_at < NOW() - INTERVAL '6 days')`;
+    case 'mtf':
+      return `angel_token !~ '^sym:' AND mtf_eligible = TRUE
+              AND (mtf_leverage IS NULL OR mtf_fetched_at < NOW() - INTERVAL '6 days')`;
+    case 'mtf_full':
+      return `angel_token !~ '^sym:' AND (mtf_leverage IS NULL OR mtf_fetched_at < NOW() - INTERVAL '6 days')`;
+    case 'all':
+    default:
+      return `angel_token !~ '^sym:' AND (
+                intraday_leverage IS NULL OR mtf_leverage IS NULL
+                OR intraday_fetched_at < NOW() - INTERVAL '6 days'
+                OR mtf_fetched_at < NOW() - INTERVAL '6 days')`;
+  }
+}
+
+/**
+ * @param {Object} o
+ *   userId  — which account's Kotak session to use
+ *   scope   — 'all' | 'mis' | 'mtf' | 'mtf_full'
+ *   limit   — 0 = all
+ *   gapMs, chunk — throttling / checkpoint size
+ *   getPrice(token), prefetchPrices(tokens[]) → { token: price }   (optional)
+ */
+export async function refreshKotakMargins(o = {}) {
+  const scope = ['all', 'mis', 'mtf', 'mtf_full'].includes(o.scope) ? o.scope : 'all';
+  if (!dbPool) return { ok: false, reason: 'no db', done: 0, total: 0, elapsedMin: 0 };
+  if (kmcRun.running) {
+    console.warn(`⏳ [kotak-margin] a run (${kmcRun.scope}) is already in progress — trigger ignored`);
+    return { ok: false, reason: 'already_running', done: kmcRun.done, total: kmcRun.total, elapsedMin: 0 };
+  }
+  await ensureKmcTable();
+
+  const userId = o.userId || KMC_DEFAULT_USER;
+  const gapMs = Number(o.gapMs) || KMC_DEFAULT_GAP_MS;
+  const chunk = Number(o.chunk) || KMC_DEFAULT_CHUNK;
+  const limit = Number(o.limit) || 0;
+
+  const { rows } = await dbPool.query(
+    `SELECT angel_token, sym, kotak_sym, kotak_token,
+            intraday_leverage, mtf_leverage, intraday_eligible, mtf_eligible
+     FROM ${KMC} WHERE ${kmcWhereFor(scope)} ORDER BY updated_at NULLS FIRST${limit ? ` LIMIT ${limit}` : ''}`);
+
+  Object.assign(kmcRun, {
+    running: true, paused: false, scope, userId, total: rows.length, done: 0,
+    ok: 0, blocked: 0, ineligible: 0, noPrice: 0, errors: 0,
+    startedAt: new Date().toISOString(), finishedAt: null, lastError: null, current: null
+  });
+  const t0 = Date.now();
+  console.log(`🚀 [kotak-margin] run STARTED scope=${scope} symbols=${rows.length} gap=${gapMs}ms chunk=${chunk} user=${userId} @ ${istStamp()} IST`);
+
+  if (!rows.length) {
+    kmcRun.running = false; kmcRun.finishedAt = new Date().toISOString();
+    console.log('✅ [kotak-margin] nothing to fetch — cache is already fresh');
+    return { ok: true, done: 0, total: 0, elapsedMin: 0 };
+  }
+
+  /* Kotak session first — one login for the whole run */
+  if (kotakSessionEnsurer) {
+    try {
+      const live = await kotakSessionEnsurer(userId, false);
+      if (!live && !getKotakSession(userId)) {
+        console.error(`❌ [kotak-margin] no Kotak session for ${userId} (check broker_credentials). Aborting run.`);
+        kmcRun.running = false; kmcRun.paused = true;
+        kmcRun.lastError = 'kotak_session_unavailable';
+        return { ok: false, reason: 'no_kotak_session', done: 0, total: rows.length, elapsedMin: 0 };
+      }
+      console.log(`🔐 [kotak-margin] Kotak session ready for ${userId}`);
+    } catch (e) {
+      console.error('❌ [kotak-margin] session ensure failed:', e.message);
+      kmcRun.running = false; kmcRun.paused = true; kmcRun.lastError = e.message;
+      return { ok: false, reason: e.message, done: 0, total: rows.length, elapsedMin: 0 };
+    }
+  } else {
+    console.warn('⚠️ [kotak-margin] no session ensurer registered — using whatever session already exists');
+  }
+
+  const needMis = scope === 'all' || scope === 'mis';
+  const needMtf = scope === 'all' || scope === 'mtf' || scope === 'mtf_full';
+  let pending = [];
+  let sessionDrops = 0;
+
+  for (let i = 0; i < rows.length; i += chunk) {
+    const batch = rows.slice(i, i + chunk);
+
+    /* batch price warm-up: WS LTP → prevClose → Angel Quote API (never Kotak) */
+    let priceMap = {};
+    if (typeof o.prefetchPrices === 'function') {
+      try { priceMap = (await o.prefetchPrices(batch.map(r => String(r.angel_token)))) || {}; }
+      catch (e) { console.warn('⚠️ [kotak-margin] prefetch failed:', e.message); }
+    }
+
+    for (const row of batch) {
+      if (kmcRun.paused) break;
+      const sym = stripSuffix(row.sym);
+      const price = kNum(priceMap[String(row.angel_token)])
+        || (typeof o.getPrice === 'function' ? kNum(o.getPrice(String(row.angel_token))) : null)
+        || (kmcCache.get(String(row.angel_token))?.refPrice)
+        || kNum(row.ref_price ?? null);
+      kmcRun.current = `${sym} (${i + pending.length + 1}/${rows.length})`;
+
+      if (!price || price <= 0) {
+        kmcRun.noPrice++; pending.push({ angelToken: row.angel_token, error: 'no_price' });
+        kmcRun.done++; continue;
+      }
+
+      const upd = { angelToken: String(row.angel_token), refPrice: price };
+      let dead = false;
+      /* a symbol Kotak already said NO to is not asked again — that is the whole
+         point of the eligibility flags (a FALSE row drops out of future runs). */
+      const probes = [];
+      if (needMis && row.intraday_eligible !== false) probes.push('MIS');
+      if (needMtf && row.mtf_eligible !== false) probes.push('MTF');
+      if (!probes.length) {
+        kmcRun.done++;
+        // nothing left to ask = permanently blocked in both products; otherwise it is
+        // just already-covered work for this scope and should not be counted as a rejection
+        if ((needMis ? row.intraday_eligible === false : true) && (needMtf ? row.mtf_eligible === false : true)) kmcRun.ineligible++;
+        continue;
+      }
+
+      for (let pi = 0; pi < probes.length; pi++) {
+        if (pi) await sleep(gapMs);          // 350ms between MIS and MTF of the same symbol
+        const prod = probes[pi];
+        const r = await probeKotak(userId, { ...row, sym }, price, prod);
+        if (r.deadSession) { dead = true; break; }
+        const set = prod === 'MIS'
+          ? { lev: 'misLev', mps: 'misMps', ok: 'misOk' }
+          : { lev: 'mtfLev', mps: 'mtfMps', ok: 'mtfOk' };
+        if (r.ok) { upd[set.lev] = r.lev; upd[set.mps] = r.mps; upd[set.ok] = true; if (r.kTok) upd.kotakToken = r.kTok; }
+        else if (r.ineligible) { upd[set.lev] = null; upd[set.ok] = false; upd.error = r.error; }
+        else { upd.error = r.error; }
+      }
+
+      if (dead) {
+        sessionDrops++;
+        kmcRun.lastError = 'kotak_session_expired';
+        console.error(`🛑 [kotak-margin] session died at ${sym} (${kmcRun.done}/${rows.length}). Progress checkpointed below — login Kotak again then re-trigger; only the remaining symbols will be fetched.`);
+        pending.push(upd);
+        await kmcBulkWrite(pending); pending = [];
+        kmcRun.lastCheckpointAt = new Date().toISOString();
+        kmcRun.paused = true;
+        break;
+      }
+
+      if (upd.misLev || upd.mtfLev) kmcRun.ok++;
+      else if (upd.misOk === false || upd.mtfOk === false) kmcRun.ineligible++;
+      else kmcRun.blocked++;
+      if (upd.error) kmcRun.errors++;
+
+      /* keep RAM in sync immediately — no need to wait for the checkpoint */
+      const e = kmcCache.get(upd.angelToken) || { sym, angelToken: upd.angelToken };
+      if (upd.misLev) { e.misLev = upd.misLev; e.misMps = upd.misMps; e.misOk = true; }
+      if (upd.misOk === false) { e.misOk = false; }
+      if (upd.mtfLev) { e.mtfLev = upd.mtfLev; e.mtfMps = upd.mtfMps; e.mtfOk = true; }
+      if (upd.mtfOk === false) { e.mtfOk = false; }
+      if (upd.kotakToken) e.kotakToken = upd.kotakToken;
+      if (upd.refPrice) e.refPrice = upd.refPrice;
+      e.refDate = istStamp().slice(0, 10);
+      kmcCache.set(upd.angelToken, e); kmcBySym.set(sym, e);
+
+      pending.push(upd);
+      kmcRun.done++;
+
+      const t = (kmcRun.done / rows.length * 100).toFixed(1);
+      if (kmcRun.done % 50 === 0 || kmcRun.done === rows.length) {
+        console.log(`📊 [kotak-margin] ${kmcRun.done}/${rows.length} (${t}%) ok=${kmcRun.ok} no-mtf=${kmcRun.ineligible} retry=${kmcRun.blocked} no_price=${kmcRun.noPrice} | ${Math.round((Date.now() - t0) / 1000)}s`);
+      }
+
+      if (pending.length >= chunk) {
+        await kmcBulkWrite(pending); pending = [];
+        kmcRun.lastCheckpointAt = new Date().toISOString();
+      }
+      await sleep(gapMs);
+    }
+
+    if (kmcRun.paused) break;
+    if (pending.length) { await kmcBulkWrite(pending); pending = []; kmcRun.lastCheckpointAt = new Date().toISOString(); }
+  }
+
+  if (pending.length) await kmcBulkWrite(pending);
+  try { await loadKotakMarginCache(); } catch (e) { /* RAM already correct; DB reload is a nicety */ }
+
+  const elapsedMin = +((Date.now() - t0) / 60000).toFixed(1);
+  kmcRun.running = false;
+  kmcRun.finishedAt = new Date().toISOString();
+  if (!kmcRun.paused) {
+    if (needMis) kmcRun.scheduledRuns.mis = new Date().toISOString();
+    if (needMtf) kmcRun.scheduledRuns.mtf = new Date().toISOString();
+  }
+  console.log(`🏁 [kotak-margin] run ${kmcRun.paused ? 'PAUSED' : 'DONE'} scope=${scope} ${kmcRun.done}/${kmcRun.total} in ${elapsedMin}min | ok=${kmcRun.ok} ineligible=${kmcRun.ineligible} retry=${kmcRun.blocked} no_price=${kmcRun.noPrice} sessionDrops=${sessionDrops}`);
+  return { ok: !kmcRun.paused, done: kmcRun.done, total: kmcRun.total, elapsedMin, paused: kmcRun.paused };
+}
+
+/* ───────────────────────────── STATUS ───────────────────────────── */
+
+export function getKotakMarginStatus() {
+  const now = new Date();
+  return {
+    version: 'SECTION-6 (2026-12-17)',
+    table: KMC,
+    inMemory: { symbols: kmcBySym.size, tokens: kmcCache.size,
+                 mis: [...kmcCache.values()].filter(v => v.misLev > 0).length,
+                 mtf: [...kmcCache.values()].filter(v => v.mtfLev > 0).length },
+    run: { ...kmcRun, elapsedMin: kmcRun.startedAt ? +((now - new Date(kmcRun.startedAt)) / 60000).toFixed(1) : 0,
+           etaMin: (kmcRun.running && kmcRun.done > 0)
+             ? Math.round(((Date.now() - new Date(kmcRun.startedAt)) / 60000) / kmcRun.done * (kmcRun.total - kmcRun.done)) : null },
+    session: { ensurer: !!kotakSessionEnsurer, liveForDefault: !!getKotakSession(KMC_DEFAULT_USER), defaultUser: KMC_DEFAULT_USER },
+    serverTimeIST: istStamp(now), db: null
+  };
+}
+
+/** DB-side coverage — the honest progress number (survives restarts). */
+export async function getKotakMarginCoverage() {
+  if (!dbPool) return null;
+  try {
+    const { rows } = await dbPool.query(`
+      SELECT COUNT(*)::int AS symbols,
+             COUNT(*) FILTER (WHERE intraday_leverage IS NOT NULL)::int AS mis_ok,
+             COUNT(*) FILTER (WHERE intraday_eligible = FALSE)::int     AS mis_blocked,
+             COUNT(*) FILTER (WHERE intraday_fetched_at IS NOT NULL)::int AS mis_fetched,
+             COUNT(*) FILTER (WHERE mtf_leverage IS NOT NULL)::int      AS mtf_ok,
+             COUNT(*) FILTER (WHERE mtf_eligible = FALSE)::int          AS mtf_blocked,
+             COUNT(*) FILTER (WHERE mtf_fetched_at IS NOT NULL)::int    AS mtf_fetched,
+             MAX(intraday_fetched_at) AS mis_at, MAX(mtf_fetched_at) AS mtf_at
+      FROM ${KMC}`);
+    return rows[0];
+  } catch (e) { return { error: e.message }; }
+}
+
+/* ───────────────────────────── WEEKLY SCHEDULER ───────────────────────────── */
+
+/**
+ * Saturday = Intraday only, Sunday = MTF only. They are separate runs and are
+ * never merged. 1st Sunday of the month = full MTF re-scan (catches newly
+ * MTF-allowed scrips). Day-level dedupe is read from the DB, so a PM2 restart
+ * on the same morning will not fire a second run.
+ */
+export function startKotakMarginScheduler(priceSources = {}) {
+  if (kmcTimer) return { ok: true, already: true };
+  const CHECK_MS = 5 * 60 * 1000;
+  let lastFire = { misDay: null, mtfDay: null };
+
+  const tick = async () => {
+    if (kmcRun.running) return;
+    const p = istParts();                       // { weekday:'Sat', hour:'02', minute:'31', ... }
+    const day = `${p.year}-${p.month}-${p.day}`;
+    const hh = Number(p.hour), mm = Number(p.minute);
+    const wd = p.weekday;
+
+    const fire = async (scope) => {
+      lastFire[scope === 'mis' ? 'misDay' : 'mtfDay'] = day;
+      try {
+        const { rows } = await dbPool.query(`SELECT MAX(${scope === 'mis' ? 'intraday' : 'mtf'}_fetched_at) AS at FROM ${KMC}`).catch(() => ({ rows: [] }));
+        const last = rows?.[0]?.at ? new Date(rows[0].at) : null;
+        if (last && (Date.now() - last.getTime()) < 6 * 3600 * 1000) {
+          console.log(`📅 [kotak-margin] ${scope}: already fetched ${Math.round((Date.now() - last) / 60000)}min ago — skipping this trigger`);
+          return;
+        }
+        console.log(`📅 [kotak-margin] scheduled ${scope} run firing (${istStamp()} IST)`);
+        await refreshKotakMargins({ scope, userId: KMC_DEFAULT_USER, ...priceSources });
+      } catch (e) { console.error('❌ [kotak-margin] scheduled run failed:', e.message); }
+    };
+
+    /* Intraday → every Saturday 02:30+ IST */
+    if (wd === 'Sat' && (hh > 2 || (hh === 2 && mm >= 30)) && lastFire.misDay !== day) await fire('mis');
+    /* MTF → every Sunday 03:30+ IST (full re-scan on the 1st Sunday) */
+    if (wd === 'Sun' && (hh > 3 || (hh === 3 && mm >= 30)) && lastFire.mtfDay !== day) {
+      await fire(Number(p.day) <= 7 ? 'mtf_full' : 'mtf');
+    }
+  };
+
+  kmcTimer = setInterval(() => { tick().catch(e => console.error('❌ [kotak-margin] scheduler tick:', e.message)); }, CHECK_MS);
+  if (kmcTimer.unref) kmcTimer.unref();
+  console.log('🗓️ [kotak-margin] weekly scheduler armed — Sat 02:30 IST = MIS only, Sun 03:30 IST = MTF only (1st Sun = full re-scan), never merged');
+  return { ok: true };
+}
+
+export function stopKotakMarginScheduler() {
+  if (kmcTimer) { clearInterval(kmcTimer); kmcTimer = null; console.log('🗓️ [kotak-margin] scheduler stopped'); }
+}
+
+/** Table is empty? Borrow every (token, sym) the app already knows from watchlists. */
+export async function backfillKotakUniverseFromWatchlist() {
+  if (!dbPool) return { ok: false, reason: 'no db' };
+  await ensureKmcTable();
+  try {
+    const { rows } = await dbPool.query(`
+      INSERT INTO ${KMC} (angel_token, sym, kotak_sym)
+      SELECT DISTINCT ON (token) token, UPPER(REGEXP_REPLACE(sym, '-(EQ|BE|BL|BZ)$', '', 'g')) AS sym,
+             UPPER(REGEXP_REPLACE(sym, '-(EQ|BE|BL|BZ)$', '', 'g')) || '-EQ'
+      FROM manual_watchlist WHERE token IS NOT NULL AND sym IS NOT NULL
+      ON CONFLICT (angel_token) DO NOTHING
+      RETURNING angel_token`);
+    console.log(`🧩 [kotak-margin] universe backfilled from manual_watchlist: +${rows.length} symbols`);
+    return { ok: true, added: rows.length };
+  } catch (e) { console.error('❌ [kotak-margin] backfill failed:', e.message); return { ok: false, reason: e.message }; }
 }

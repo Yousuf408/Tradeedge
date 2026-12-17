@@ -294,7 +294,13 @@ function renderMarginBox(json) {
     $('mAvail').innerText = inr2(json.availableBalance);
 
     const src = $('mSrc');
-    src.innerText = 'LIVE'; src.className = 'badge b-executed';
+    // STEP 10: honest badge — the number is a real Kotak RMS figure, just weekly-fresh
+    if (json.marginBasis === 'cache') {
+      src.innerText = json.cacheAge != null ? `CACHE ${json.cacheAge}d` : 'CACHE';
+      src.className = 'badge b-pending';
+    } else {
+      src.innerText = 'LIVE'; src.className = 'badge b-executed';
+    }
 
     if (Number(json.availableBalance) > 0 && Number(json.availableBalance) < Number(json.userMargin)) {
       $('mAvail').style.color = 'var(--danger)';

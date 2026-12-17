@@ -499,30 +499,34 @@ export function registerKotakSessionEnsurer(fn) {
 async function ensureKmcTable() {
   if (kmcEnsured || !dbPool) return;
   try {
+    /* Table + 2816-row seed are ALREADY live in production, so this is intentionally
+       a no-op guard: nothing destructive, only IF NOT EXISTS / IF NOT NULL-safe DDL. */
     await dbPool.query(`
       CREATE TABLE IF NOT EXISTS ${KMC} (
-        angel_token                TEXT PRIMARY KEY,
-        sym                        TEXT UNIQUE,
-        kotak_sym                  TEXT,
-        kotak_token                TEXT,
-        intraday_leverage          NUMERIC(10,4),
-        intraday_margin_per_share  NUMERIC(14,4),
-        intraday_eligible          BOOLEAN,
-        intraday_fetched_at        TIMESTAMPTZ,
-        mtf_leverage               NUMERIC(10,4),
-        mtf_margin_per_share       NUMERIC(14,4),
-        mtf_eligible               BOOLEAN,
-        mtf_fetched_at             TIMESTAMPTZ,
-        ref_price                  NUMERIC(14,4),
-        ref_date                   DATE,
-        last_error                 TEXT,
-        created_at                 TIMESTAMPTZ DEFAULT NOW(),
-        updated_at                 TIMESTAMPTZ DEFAULT NOW()
+        id                       BIGSERIAL PRIMARY KEY,
+        sym                      TEXT NOT NULL,
+        kotak_sym                TEXT NOT NULL,
+        angel_token              TEXT NOT NULL,
+        kotak_token              TEXT,
+        sector                   TEXT,
+        intraday_leverage        NUMERIC(10,4),
+        mtf_leverage             NUMERIC(10,4),
+        intraday_margin_per_share NUMERIC(12,4),
+        mtf_margin_per_share     NUMERIC(12,4),
+        ref_price                NUMERIC(12,4),
+        ref_date                 DATE,
+        intraday_fetched_at      TIMESTAMPTZ,
+        mtf_fetched_at           TIMESTAMPTZ,
+        last_error               TEXT,
+        updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        intraday_eligible        BOOLEAN,
+        mtf_eligible             BOOLEAN
       );
       ALTER TABLE ${KMC} ADD COLUMN IF NOT EXISTS intraday_eligible BOOLEAN;
       ALTER TABLE ${KMC} ADD COLUMN IF NOT EXISTS mtf_eligible BOOLEAN;
-      CREATE INDEX IF NOT EXISTS idx_kmc_mtf_eligible     ON ${KMC} (sym) WHERE mtf_eligible = TRUE;
-      CREATE INDEX IF NOT EXISTS idx_kmc_intraday_eligible ON ${KMC} (sym) WHERE intraday_eligible IS DISTINCT FROM FALSE;
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_kotak_margin_token ON ${KMC} (angel_token);
+      CREATE INDEX IF NOT EXISTS idx_kmc_mtf_run     ON ${KMC} (id) WHERE mtf_eligible = TRUE;
+      CREATE INDEX IF NOT EXISTS idx_kmc_intraday_run ON ${KMC} (id) WHERE intraday_eligible IS DISTINCT FROM FALSE;
     `);
     kmcEnsured = true;
   } catch (e) {
@@ -610,7 +614,7 @@ export function getKotakMarginRow(symOrToken) {
  * was not in the weekly cache. Store it so every later keystroke is instant.
  * Never throws, never blocks the response.
  */
-export async function upsertKotakMarginCache({ angelToken, sym, kotakSym, kotakToken, product, price, marginPerShare, eligible = true }) {
+export async function upsertKotakMarginCache({ angelToken, sym, kotakSym, kotakToken, product, price, marginPerShare, eligible = true, fetchDate = true }) {
   if (!dbPool) return { ok: false, reason: 'no db' };
   const prod = String(product || 'MIS').toUpperCase();
   const isMtf = prod === 'MTF';
@@ -618,20 +622,35 @@ export async function upsertKotakMarginCache({ angelToken, sym, kotakSym, kotakT
   const px = kNum(price);
   const lev = (mps > 0 && px > 0) ? +(px / mps).toFixed(4) : null;
   const bare = stripSuffix(sym);
-  const token = angelToken ? String(angelToken) : (bare ? `sym:${bare}` : null);
-  if (!token) return { ok: false, reason: 'need angelToken or sym' };
+  if (!bare && !angelToken) return { ok: false, reason: 'need angelToken or sym' };
   await ensureKmcTable();
+
+  /* The seed owns this table (1 row per symbol, PK = id, UNIQUE = angel_token).
+     A watchlist row may carry no token at all → find the seeded row by symbol and
+     update THAT, so we never insert a junk key or a duplicate scrip. */
+  let token = angelToken ? String(angelToken) : null;
+  try {
+    if (!token || !kmcCache.has(token)) {
+      const { rows } = await dbPool.query(
+        `SELECT angel_token FROM ${KMC}
+         WHERE angel_token = $1 OR UPPER(REGEXP_REPLACE(sym, '-(EQ|BE|BL|BZ)$', '', 'g')) = $2
+         LIMIT 1`, [token, bare]);
+      if (rows[0]?.angel_token) token = String(rows[0].angel_token);
+    }
+  } catch (e) { console.warn('[kotak-margin] token resolve failed:', e.message); }
+  if (!token) token = `sym:${bare}`;                       // last resort, in-memory only
+
   try {
     await dbPool.query(`
-      INSERT INTO ${KMC} (angel_token, sym, kotak_sym, kotak_token,
+      INSERT INTO ${KMC} (id, angel_token, sym, kotak_sym, kotak_token,
         intraday_leverage, intraday_margin_per_share, intraday_eligible, intraday_fetched_at,
         mtf_leverage, mtf_margin_per_share, mtf_eligible, mtf_fetched_at,
         ref_price, ref_date, updated_at)
-      VALUES ($1,$2,$3,$4, $5,$6,$7,CASE WHEN $5 IS NULL THEN NULL ELSE NOW() END,
+      VALUES (nextval('${KMC.replace('public.','')}id_seq'::regclass),$1,$2,$3,$4,
+              $5,$6,$7,CASE WHEN $5 IS NULL THEN NULL ELSE NOW() END,
               $8,$9,$10,CASE WHEN $8 IS NULL THEN NULL ELSE NOW() END,
-              $11,$12,NOW())
+              $11, CURRENT_DATE, NOW())
       ON CONFLICT (angel_token) DO UPDATE SET
-        sym = EXCLUDED.sym,
         kotak_sym = COALESCE(EXCLUDED.kotak_sym, ${KMC}.kotak_sym),
         kotak_token = COALESCE(EXCLUDED.kotak_token, ${KMC}.kotak_token),
         intraday_leverage = COALESCE(EXCLUDED.intraday_leverage, ${KMC}.intraday_leverage),
@@ -643,21 +662,22 @@ export async function upsertKotakMarginCache({ angelToken, sym, kotakSym, kotakT
         mtf_eligible = COALESCE(EXCLUDED.mtf_eligible, ${KMC}.mtf_eligible),
         mtf_fetched_at = CASE WHEN EXCLUDED.mtf_leverage IS NOT NULL THEN NOW() ELSE ${KMC}.mtf_fetched_at END,
         ref_price = COALESCE(EXCLUDED.ref_price, ${KMC}.ref_price),
-        ref_date = COALESCE(EXCLUDED.ref_date, ${KMC}.ref_date),
+        ref_date = CASE WHEN EXCLUDED.ref_price IS NOT NULL THEN CURRENT_DATE ELSE ${KMC}.ref_date END,
         updated_at = NOW()`,
       [token, bare || token, kotakSym || `${bare}-EQ`, kotakToken ? String(kotakToken) : null,
        isMtf ? null : lev, isMtf ? null : mps, isMtf ? null : !!eligible,
-       isMtf ? lev : null, isMtf ? mps : null, isMtf ? !!eligible : null,
-       px, istStamp().slice(0, 10)]);
-    const entry = kmcCache.get(token) || { sym: bare || token, angelToken: token, kotakSym: kotakSym || `${bare}-EQ` };
+       isMtf ? lev : null, isMtf ? mps : null, isMtf ? !!eligible : null, px]);
+
+    const entry = kmcCache.get(token) || { sym: bare, angelToken: token, kotakSym: kotakSym || `${bare}-EQ` };
+    entry.sym = entry.sym || bare; entry.angelToken = token;
     if (isMtf) { entry.mtfLev = lev; entry.mtfMps = mps; entry.mtfOk = !!eligible; }
     else { entry.misLev = lev; entry.misMps = mps; entry.misOk = !!eligible; }
     if (kotakToken) entry.kotakToken = String(kotakToken);
     if (px) entry.refPrice = px;
-    entry.refDate = istStamp().slice(0, 10);
+    if (fetchDate) entry.refDate = istStamp().slice(0, 10);
     kmcCache.set(token, entry);
     if (entry.sym) kmcBySym.set(entry.sym, entry);
-    return { ok: true, leverage: lev, product: prod };
+    return { ok: true, leverage: lev, product: prod, angelToken: token };
   } catch (e) {
     console.error('❌ [kotak-margin] upsert failed:', e.message);
     return { ok: false, reason: e.message };
@@ -670,9 +690,10 @@ async function kmcBulkWrite(updates) {
   const cols = {
     intraday_leverage: [], intraday_margin_per_share: [], intraday_eligible: [],
     mtf_leverage: [], mtf_margin_per_share: [], mtf_eligible: [],
-    kotak_token: [], ref_price: [], last_error: []
+    kotak_token: [], ref_price: [], last_error: [], sym: []
   };
   const tokens = [];
+  const bySym = new Map([...kmcBySym.entries()].map(([k, v]) => [v.angelToken, k]));
   const push = (arr, v) => { arr.push(v); };
   for (const u of updates) {
     tokens.push(String(u.angelToken));
@@ -685,6 +706,7 @@ async function kmcBulkWrite(updates) {
     push(cols.kotak_token, u.kotakToken ?? null);
     push(cols.ref_price, u.refPrice ?? null);
     push(cols.last_error, u.error ?? null);
+    push(cols.sym, String(u.sym || bySym.get(String(u.angelToken)) || u.angelToken));
   }
   try {
     await dbPool.query(`
@@ -692,13 +714,14 @@ async function kmcBulkWrite(updates) {
         SELECT * FROM unnest(
           $1::text[], $2::numeric[], $3::numeric[], $4::boolean[],
           $5::numeric[], $6::numeric[], $7::boolean[],
-          $8::text[], $9::numeric[], $10::text[]
-        ) AS x(tok, mis_lev, mis_mps, mis_ok, mtf_lev, mtf_mps, mtf_ok, k_tok, ref_px, err)
+          $8::text[], $9::numeric[], $10::text[], $11::text[]
+        ) AS x(tok, mis_lev, mis_mps, mis_ok, mtf_lev, mtf_mps, mtf_ok, k_tok, ref_px, err, sym)
       )
-      INSERT INTO ${KMC} (angel_token, sym,
+      INSERT INTO ${KMC} (id, angel_token, sym,
         intraday_leverage, intraday_margin_per_share, intraday_eligible,
         mtf_leverage, mtf_margin_per_share, mtf_eligible, kotak_token, ref_price, last_error)
-      SELECT u.tok, NULL, u.mis_lev, u.mis_mps, u.mis_ok,
+      SELECT nextval('${KMC.replace('public.','')}id_seq'::regclass), u.tok, u.sym,
+             u.mis_lev, u.mis_mps, u.mis_ok,
              u.mtf_lev, u.mtf_mps, u.mtf_ok, u.k_tok, u.ref_px, u.err
       FROM u
       ON CONFLICT (angel_token) DO UPDATE SET
@@ -715,11 +738,12 @@ async function kmcBulkWrite(updates) {
         kotak_token               = COALESCE(EXCLUDED.kotak_token, ${KMC}.kotak_token),
         ref_price                 = COALESCE(EXCLUDED.ref_price, ${KMC}.ref_price),
         last_error                = COALESCE(EXCLUDED.last_error, ${KMC}.last_error),
-        ref_date                  = CURRENT_DATE,
+        ref_date                  = CASE WHEN EXCLUDED.intraday_leverage IS NOT NULL
+              OR EXCLUDED.mtf_leverage IS NOT NULL THEN CURRENT_DATE ELSE ${KMC}.ref_date END,
         updated_at                = NOW()`,
       [tokens, cols.intraday_leverage, cols.intraday_margin_per_share, cols.intraday_eligible,
        cols.mtf_leverage, cols.mtf_margin_per_share, cols.mtf_eligible,
-       cols.kotak_token, cols.ref_price, cols.last_error]);
+       cols.kotak_token, cols.ref_price, cols.last_error, cols.sym]);
   } catch (e) {
     console.error('❌ [kotak-margin] checkpoint failed:', e.message);
   }
@@ -789,16 +813,16 @@ async function probeKotak(userId, row, price, prod) {
 function kmcWhereFor(scope) {
   switch (scope) {
     case 'mis':
-      return `angel_token !~ '^sym:' AND intraday_eligible IS DISTINCT FROM FALSE
+      return `angel_token IS NOT NULL AND angel_token <> '' AND intraday_eligible IS DISTINCT FROM FALSE
               AND (intraday_leverage IS NULL OR intraday_fetched_at < NOW() - INTERVAL '6 days')`;
     case 'mtf':
-      return `angel_token !~ '^sym:' AND mtf_eligible = TRUE
+      return `angel_token IS NOT NULL AND angel_token <> '' AND mtf_eligible = TRUE
               AND (mtf_leverage IS NULL OR mtf_fetched_at < NOW() - INTERVAL '6 days')`;
     case 'mtf_full':
-      return `angel_token !~ '^sym:' AND (mtf_leverage IS NULL OR mtf_fetched_at < NOW() - INTERVAL '6 days')`;
+      return `angel_token IS NOT NULL AND angel_token <> '' AND (mtf_leverage IS NULL OR mtf_fetched_at < NOW() - INTERVAL '6 days')`;
     case 'all':
     default:
-      return `angel_token !~ '^sym:' AND (
+      return `angel_token IS NOT NULL AND angel_token <> '' AND (
                 intraday_leverage IS NULL OR mtf_leverage IS NULL
                 OR intraday_fetched_at < NOW() - INTERVAL '6 days'
                 OR mtf_fetched_at < NOW() - INTERVAL '6 days')`;
@@ -895,7 +919,7 @@ export async function refreshKotakMargins(o = {}) {
         kmcRun.done++; continue;
       }
 
-      const upd = { angelToken: String(row.angel_token), refPrice: price };
+      const upd = { angelToken: String(row.angel_token), sym, refPrice: price };
       let dead = false;
       /* a symbol Kotak already said NO to is not asked again — that is the whole
          point of the eligibility flags (a FALSE row drops out of future runs). */

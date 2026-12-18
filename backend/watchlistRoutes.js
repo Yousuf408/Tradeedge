@@ -716,12 +716,25 @@ export function registerWatchlistRoutes(app, deps) {
             await ensureKotakSession(userId, db);
             const fireQty = Number(order.qty);
 
-            console.log(`💸 [Watchlist] Firing REAL Kotak LIMIT order for ${order.sym} qty=${fireQty} @ ₹${target}...`);
+            // ── v5d: EXECUTE-ON-TOUCH ──────────────────────────────────
+            // Requirement: price target ko touch kare = order fill ho.
+            // Old bug: limit was placed AT the target — if the tick jumped
+            // past it (390 → 391), a 390 buy limit sits below the market and
+            // never fills (PARAGMILK: 0/100 while LTP ran to 398). Now the
+            // limit goes slightly BEYOND the live trigger price (±0.2%, tick
+            // rounded), so it crosses the spread and fills instantly while
+            // still capping slippage.
+            const roundTick = p => Math.round(p / 0.05) * 0.05;
+            const isBuyOrder = String(order.side).toUpperCase() !== 'SELL';
+            const livePx = Number(price) > 0 ? Number(price) : target;
+            const firePx = +(roundTick(isBuyOrder ? livePx * 1.003 : livePx * 0.997)).toFixed(2);
+
+            console.log(`💸 [Watchlist] Firing REAL Kotak LIMIT order for ${order.sym} qty=${fireQty} @ ₹${firePx} (triggered ₹${livePx}, target ₹${target})...`);
             const result = await placeKotakOrder(userId, {
               sym: order.sym,
               qty: fireQty,
               side: order.side,
-              price: target,
+              price: firePx,
               type: 'LMT',
               product: order.product
             });
@@ -729,13 +742,13 @@ export function registerWatchlistRoutes(app, deps) {
 
             if (result.success) {
               order.status = 'EXECUTED';
-              const totalVal = fireQty * price;
+              const totalVal = fireQty * firePx;
 
-              // Prefer a FRESH real margin at the trigger price; fall back to
+              // Prefer a FRESH real margin at the firing price; fall back to
               // proportional scaling of the stored snapshot only if Kotak is down.
               let userMargin = null;
               try {
-                const b = await computeBudgets(userId, broker, order.sym, fireQty, price, order.product, order.side);
+                const b = await computeBudgets(userId, broker, order.sym, fireQty, firePx, order.product, order.side);
                 if (b.marginSource === 'kotak') userMargin = b.userMargin;
               } catch (e) { /* keep fallback below */ }
               if (userMargin == null) {
@@ -856,7 +869,11 @@ export function registerWatchlistRoutes(app, deps) {
       const heldKeys = new Set(holdRows.map(h => normSym(h.sym)));
       for (const [k, mine] of orderBySym.entries()) {
         if (seen.has(k) || heldKeys.has(k)) continue;
-        const buys = mine.filter(isEntryRow);
+        // v5d: FAKE P&L fix — provisional row ONLY from broker-confirmed
+        // FILLED buys. EXECUTED/OPEN = order placed but NOT filled yet
+        // (unfilled limit sitting in the market) — showing it as a position
+        // invents P&L that doesn't exist (the PARAGMILK ₹680 ghost).
+        const buys = mine.filter(isEntryRow).filter(m => m.status === 'FILLED');
         if (!buys.length) continue;
         const boughtQty = buys.reduce((s, m) => s + Number(m.qty || 0), 0);
         const cost = buys.reduce((s, m) => s + Number(m.fill_price || m.target_price || 0) * Number(m.qty || 0), 0);

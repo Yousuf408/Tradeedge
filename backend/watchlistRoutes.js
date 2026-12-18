@@ -596,6 +596,33 @@ export function registerWatchlistRoutes(app, deps) {
   });
 
   // ─── 4b. BUDGET SUMMARY (pending user margin vs cash) ─────
+  // ─── EOD CLOSE (Angel "get quote" OHLC saved by your EOD job) ──────────
+  // Portfolio page uses this AFTER market close: the Angel WS cache only holds
+  // the last intraday tick (a few paisa/rupree above/below the official close).
+  // Latest available date per symbol → weekend/holiday safe. Missing row = {}
+  // and the frontend simply falls back to the feed tick. No strategy filter:
+  // day_close is identical across strategies.
+  router.get('/eod-closes', auth, async (req, res) => {
+    try {
+      const syms = String(req.query.syms || '')
+        .split(',').map(normSym).filter(Boolean);
+      if (!syms.length) return res.json({ success: true, closes: {} });
+      const { rows } = await db.query(
+        `SELECT DISTINCT ON (sym) sym, day_close, date
+         FROM strategy_bs_snapshot
+         WHERE sym = ANY($1::text[]) AND day_close IS NOT NULL
+         ORDER BY sym, date DESC`,
+        [syms]
+      );
+      const closes = {};
+      for (const r of rows) closes[normSym(r.sym)] = Number(r.day_close);
+      res.json({ success: true, closes });
+    } catch (e) {
+      console.error('⚠️ [Watchlist] eod-closes failed:', e.message);
+      res.json({ success: true, closes: {} });   // frontend falls back gracefully
+    }
+  });
+
   router.get('/budget-summary', auth, async (req, res) => {
     try {
       const username = getUser(req);

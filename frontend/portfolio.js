@@ -160,10 +160,15 @@ async function loadAngelTokenMap() {
 }
 
 // ─── 1. TAB SWITCHING ─────────────────────────────────────
-function switchTab(tab) {   // only one tab now; kept so old callers don't break
-  const sec = $('sectionPos');  if (sec) sec.style.display = 'block';
-  const hold = $('sectionHold'); if (hold) hold.style.display = 'none';
-  const t = $('tabPos'); if (t) t.classList.add('active');
+// Section 1 = All Portfolio (open book), Section 2 = Exit Trades (history).
+function switchTab(tab) {
+  const pos = tab !== 'closed';
+  const secP = $('sectionPos'), secC = $('sectionClosed');
+  if (secP) secP.style.display = pos ? 'block' : 'none';
+  if (secC) secC.style.display = pos ? 'none' : 'block';
+  const tP = $('tabPos'), tC = $('tabClosed');
+  if (tP) tP.classList.toggle('active', pos);
+  if (tC) tC.classList.toggle('active', !pos);
 }
 
 // ─── 2. FETCH PORTFOLIO DATA ──────────────────────────────
@@ -459,13 +464,15 @@ const fmtDT = d => d ? new Date(d).toLocaleString('en-IN', {
 }) : '—';
 
 function renderClosedTrades() {
-  const panel = $('closedPanel'), tbody = $('closedTbody');
-  if (!panel || !tbody) return;
-  if (!currentClosed.length) { panel.style.display = 'none'; return; }
-  panel.style.display = 'block';
+  const tbody = $('closedTbody');
+  if (!tbody) return;
+  const cnt = $('tabClosedCount'); if (cnt) cnt.innerText = String(currentClosed.length);
+  if (!currentClosed.length) {
+    tbody.innerHTML = '<tr><td colspan="12" style="text-align:center; padding: 40px; color: var(--text-muted);">No closed trades yet.</td></tr>';
+    return;
+  }
 
   const tot = currentClosed.reduce((s, t) => s + (Number(t.realized) || 0), 0);
-  const cnt = $('pClosedCount'); if (cnt) cnt.innerText = String(currentClosed.length);
 
   tbody.innerHTML = currentClosed.map(t => {
     const r = Number(t.realized) || 0;

@@ -300,7 +300,7 @@ const stacked = (rupees, percent, cls) =>
 
 const POS_COLS = ['SELECT', 'SYMBOL', 'PRODUCT', 'QTY', 'AVG PRICE', 'LTP',
   'OVERALL P&L', 'DAY P&L', 'INVESTED', 'CUR. VALUE',
-  'USER MARGIN', 'BROKER FUNDED', 'LEV', 'AGE', 'ACTION'];
+  'USER MARGIN', 'BROKER FUNDED', 'LEV', 'MY ROI %', 'AGE', 'ACTION'];
 
 // Keeps the <thead> in your HTML in sync with the columns we render below,
 // and makes the now-wider table scroll horizontally on small screens.
@@ -358,7 +358,10 @@ function renderPositions() {
     const userM = p.userMargin != null ? Number(p.userMargin) : null;
     const brokerM = p.brokerMargin != null ? Number(p.brokerMargin) : null;
     const lev = userM > 0 ? invested / userM : null;
-    return { p, ltp, qty, avg, invested, curValue, pnl, pnlPct, dayPnl, dayPct, userM, brokerM, lev };
+    // v5c: ROI on OWN capital — the real "my money" return after leverage.
+    // (221,800 ke position pe ₹2,350 = 1.06%... but user margin ₹44,360 pe = 5.3%!)
+    const roiOwn = (userM > 0 && invested > 0) ? (pnl / userM) * 100 : null;
+    return { p, ltp, qty, avg, invested, curValue, pnl, pnlPct, dayPnl, dayPct, userM, brokerM, lev, roiOwn };
   });
 
   const totalInvested = rows.reduce((s, r) => s + r.invested, 0);
@@ -403,6 +406,9 @@ function renderPositions() {
       <td>${r.userM == null ? '<span style="opacity:.5">—</span>' : inr(r.userM)}</td>
       <td>${r.brokerM == null ? '<span style="opacity:.5">—</span>' : inr(r.brokerM)}</td>
       <td>${r.lev ? r.lev.toFixed(1) + 'x' : '—'}</td>
+      <td class="${cls}" style="font-weight:700"
+          title="P&L ${inr(r.pnl)} on own capital ${r.userM == null ? '—' : inr(r.userM)}">
+        ${r.roiOwn == null ? '<span style="opacity:.5">—</span>' : pct(r.roiOwn)}</td>
       <td>${ageStr(p.ageDays)}</td>
             <td><button class="btn btn-danger" onclick="exitPosition('${p.sym}', '${r.qty}', '${p.product || 'CNC'}', '${r.ltp}')">Exit</button></td>
     </tr>`;
@@ -419,7 +425,10 @@ function renderPositions() {
       ${anyDay ? stacked(inr(t.day), '', t.day >= 0 ? 'pos' : 'neg') : '<td>—</td>'}
       <td>${inr(t.invested)}</td>
       <td class="${t.cur >= t.invested ? 'pos' : 'neg'}">${inr(t.cur)}</td>
-      <td>${inr(t.userM)}</td><td>${inr(t.brokerM)}</td><td></td><td></td><td></td>
+      <td>${inr(t.userM)}</td><td>${inr(t.brokerM)}</td><td></td>
+      <td class="${t.pnl >= 0 ? 'pos' : 'neg'}" title="Book P&L ${inr(t.pnl)} on own capital ${inr(t.userM)}">
+        ${t.userM > 0 ? pct((t.pnl / t.userM) * 100) : '—'}</td>
+      <td></td><td></td>
     </tr>`;
   }
 
@@ -468,7 +477,7 @@ function renderClosedTrades() {
   if (!tbody) return;
   const cnt = $('tabClosedCount'); if (cnt) cnt.innerText = String(currentClosed.length);
   if (!currentClosed.length) {
-    tbody.innerHTML = '<tr><td colspan="12" style="text-align:center; padding: 40px; color: var(--text-muted);">No closed trades yet.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="14" style="text-align:center; padding: 40px; color: var(--text-muted);">No closed trades yet.</td></tr>';
     return;
   }
 
@@ -492,15 +501,23 @@ function renderClosedTrades() {
       <td>${t.sellQty}</td>
       <td>${inr(t.sellAvg)}</td>
       <td>${inr(t.invested)}</td>
+      <td style="font-weight:600">${t.ownCapital != null ? inr(t.ownCapital) : '<span style="opacity:.5">—</span>'}</td>
       <td>${inr(t.proceeds)}</td>
       <td class="${cls}" style="font-weight:700">${inr(r)}${pctStr}</td>
+      <td class="${cls}" style="font-weight:700"
+          title="Realized ${inr(r)} on own capital ${t.ownCapital != null ? inr(t.ownCapital) : '—'}">
+        ${t.roiOnCapital == null ? '<span style="opacity:.5">—</span>' : pct(t.roiOnCapital)}</td>
       <td>${t.daysHeld == null ? '—' : t.daysHeld + 'd'}</td>
     </tr>`;
   }).join('');
 
+  const totCap = currentClosed.reduce((s, t) => s + (Number(t.ownCapital) || 0), 0);
   tbody.innerHTML += `<tr style="font-weight:700;background:var(--bg-main);">
-      <td colspan="10">TOTAL REALIZED (30d)</td>
+      <td colspan="9">TOTAL REALIZED (30d)</td>
+      <td>${totCap ? inr(totCap) : '—'}</td>
+      <td></td>
       <td class="${tot >= 0 ? 'pos' : 'neg'}">${inr(tot)}</td>
+      <td class="${tot >= 0 ? 'pos' : 'neg'}">${totCap ? pct((tot / totCap) * 100) : '—'}</td>
       <td></td>
     </tr>`;
 }

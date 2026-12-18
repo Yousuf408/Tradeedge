@@ -32,6 +32,26 @@ const $ = id => document.getElementById(id);
 const inr = n => '₹' + Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
 
 let livePrices = {};
+let eodCloseBySym = {};   // DB me saved Angel EOD close (market closed ke liye official price)
+
+// ── Session check (IST) — sirf LTP SOURCE choose karne ke liye. Market timings unchanged. ──
+// Open  = Mon-Fri 09:15-15:30 IST  → Angel live tick preferred
+// Closed= baaki sab (raat/weekend) → Kotak official close (p.ltp) preferred,
+//         warna Angel feed ka purana intraday tick close ke upar chha jata hai.
+function isMarketOpenIST() {
+  const ist = new Date(Date.now() + (330 + new Date().getTimezoneOffset()) * 60000);
+  const day = ist.getDay();
+  if (day === 0 || day === 6) return false;
+  const mins = ist.getHours() * 60 + ist.getMinutes();
+  return mins >= 555 && mins <= 930;   // 09:15 = 555, 15:30 = 930
+}
+function pickLtp(tok, sym, fallbackLtp) {
+  const live = livePrices[tok] != null && livePrices[tok] !== '' ? Number(livePrices[tok]) : null;
+  const kot  = fallbackLtp != null && fallbackLtp !== '' ? Number(fallbackLtp) : null;
+  const eod  = eodCloseBySym[normSym(sym)] != null ? Number(eodCloseBySym[normSym(sym)]) : null;
+  if (isMarketOpenIST()) return live || kot || 0;      // live session: Angel WS tick
+  return eod || live || kot || 0;                      // closed: DB EOD close (official)
+}
 let currentPositions = [];   // COMBINED: positions + holdings, one list
 let currentHoldings = [];
 let currentClosed = [];      // v5b: closed trade history from /portfolio/data
@@ -347,7 +367,7 @@ function renderPositions() {
   // ── derived per-row numbers (all from data the backend already sends) ──
   const rows = currentPositions.map(p => {
     const liveTok = p.angelToken || p.token;
-    const ltp = livePrices[liveTok] || p.ltp || 0;
+    const ltp = pickLtp(liveTok, p.sym, p.ltp);
     const qty = Number(p.qty) || 0;
     const avg = Number(p.avgPrice) || 0;
     const invested = avg * qty;
@@ -451,7 +471,7 @@ function renderHoldings() {
 
   tbody.innerHTML = currentHoldings.map(h => {
     const liveTok = angelTokenBySym[normSym(h.sym)] || h.token;
-    const ltp = livePrices[liveTok] || h.ltp || 0;
+    const ltp = pickLtp(liveTok, h.sym, h.ltp);
     const pnl = (ltp && h.avgPrice) ? (ltp - h.avgPrice) * h.qty : (h.pnl || 0);
     const pnlClass = pnl >= 0 ? 'pos' : 'neg';
 
@@ -526,12 +546,12 @@ function renderClosedTrades() {
 function updateTotalPnl() {
   let total = 0, invested = 0;
   currentPositions.forEach(p => {
-    const ltp = livePrices[p.angelToken || p.token] || p.ltp || 0;
+    const ltp = pickLtp(p.angelToken || p.token, p.sym, p.ltp);
      total += (ltp && p.avgPrice) ? (ltp - p.avgPrice) * p.qty : (p.pnl || 0);
     invested += (Number(p.avgPrice) || 0) * (Number(p.qty) || 0);
   });
   currentHoldings.forEach(h => {
-    const ltp = livePrices[angelTokenBySym[normSym(h.sym)] || h.token] || h.ltp || 0;
+    const ltp = pickLtp(angelTokenBySym[normSym(h.sym)] || h.token, h.sym, h.ltp);
      total += (ltp && h.avgPrice) ? (ltp - h.avgPrice) * h.qty : (h.pnl || 0);
     invested += (Number(h.avgPrice) || 0) * (Number(h.qty) || 0);
   });
@@ -619,6 +639,18 @@ function connectSSE() {
 // subscribed, so their LTP was frozen at the old broker snapshot. This pulls the
 // latest LTP for every position/holding token and merges it into livePrices.
 // Works while market is open AND after close (returns last traded price).
+async function fetchEodCloses() {
+  const syms = [...new Set(currentPositions.map(p => normSym(p.sym)).filter(Boolean))];
+  if (!syms.length) return;
+  try {
+    const res = await fetch(`${API}/api/watchlist/eod-closes?syms=${encodeURIComponent(syms.join(','))}`, {
+      headers: { Authorization: 'Bearer ' + getToken() }
+    });
+    const json = await res.json();
+    if (json && json.closes) Object.assign(eodCloseBySym, json.closes);
+  } catch (e) { console.error('EOD close fetch failed (keeping last values):', e.message); }
+}
+
 async function fetchLtpSnapshot() {
   const toks = [...new Set(currentPositions
     .map(p => String(p.angelToken || p.token || ''))
@@ -635,9 +667,11 @@ async function fetchLtpSnapshot() {
       for (const r of json.results) {
         if (r && r.ltp) livePrices[String(r.token)] = Number(r.ltp);
       }
-      renderPositions();   // P&L / Day P&L / BOOK TOTAL recompute with fresh LTP
     }
   } catch (e) { console.error('LTP snapshot failed (keeping last values):', e.message); }
+  // Market closed → DB ka EOD close official price hai; WS cache ka last tick nahi.
+  if (!isMarketOpenIST()) await fetchEodCloses();
+  renderPositions();   // P&L / Day P&L / BOOK TOTAL recompute with fresh LTP
 }
 window.fetchLtpSnapshot = fetchLtpSnapshot;
 

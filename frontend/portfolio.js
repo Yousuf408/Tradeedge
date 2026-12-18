@@ -34,6 +34,7 @@ const inr = n => '₹' + Number(n || 0).toLocaleString('en-IN', { maximumFractio
 let livePrices = {};
 let currentPositions = [];   // COMBINED: positions + holdings, one list
 let currentHoldings = [];
+let currentClosed = [];      // v5b: closed trade history from /portfolio/data
 let posOnlyCount = 0, holdOnlyCount = 0;
 let activeBroker = '';
 let lastBalance = null;      // ← never blank the budget when a refresh fails
@@ -197,6 +198,10 @@ async function loadPortfolio(showLoading = true) {
 
     portfolioError = (json.errors && json.errors.length)
       ? `Broker feed problem: ${json.errors.join(' | ')}` : '';
+
+    // v5b: exit history — group by parent BUY + confirmed SELL legs
+    currentClosed = Array.isArray(json.closedTrades) ? json.closedTrades : [];
+    renderClosedTrades();
 
     renderPositions();
     renderHoldings();
@@ -445,6 +450,52 @@ function renderHoldings() {
   }).join('');
 
   $('pHoldCount').innerText = currentHoldings.length;
+}
+
+// ─── v5b: CLOSED TRADES TABLE ─────────────────────────────
+const fmtDT = d => d ? new Date(d).toLocaleString('en-IN', {
+  day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit',
+  timeZone: 'Asia/Kolkata'
+}) : '—';
+
+function renderClosedTrades() {
+  const panel = $('closedPanel'), tbody = $('closedTbody');
+  if (!panel || !tbody) return;
+  if (!currentClosed.length) { panel.style.display = 'none'; return; }
+  panel.style.display = 'block';
+
+  const tot = currentClosed.reduce((s, t) => s + (Number(t.realized) || 0), 0);
+  const cnt = $('pClosedCount'); if (cnt) cnt.innerText = String(currentClosed.length);
+
+  tbody.innerHTML = currentClosed.map(t => {
+    const r = Number(t.realized) || 0;
+    const cls = r >= 0 ? 'pos' : 'neg';
+    const pctStr = (t.invested > 0 && t.realized != null)
+      ? ` <span style="opacity:.65;font-size:11px">(${pct((t.realized / t.invested) * 100)})</span>` : '';
+    const part = t.partial
+      ? ` <span title="Partial exit — remaining qty still open" style="font-size:10px;color:var(--warning);font-weight:700;">partial</span>` : '';
+    const multi = t.sellCount > 1 ? ` <span style="opacity:.6;font-size:11px">×${t.sellCount}</span>` : '';
+    return `<tr>
+      <td><span class="sym">${t.sym}</span>${part}</td>
+      <td>${t.product || '—'}</td>
+      <td>${fmtDT(t.buyAt)}</td>
+      <td>${t.buyQty}</td>
+      <td>${inr(t.buyPx)}</td>
+      <td>${fmtDT(t.sellAt)}${multi}</td>
+      <td>${t.sellQty}</td>
+      <td>${inr(t.sellAvg)}</td>
+      <td>${inr(t.invested)}</td>
+      <td>${inr(t.proceeds)}</td>
+      <td class="${cls}" style="font-weight:700">${inr(r)}${pctStr}</td>
+      <td>${t.daysHeld == null ? '—' : t.daysHeld + 'd'}</td>
+    </tr>`;
+  }).join('');
+
+  tbody.innerHTML += `<tr style="font-weight:700;background:var(--bg-main);">
+      <td colspan="10">TOTAL REALIZED (30d)</td>
+      <td class="${tot >= 0 ? 'pos' : 'neg'}">${inr(tot)}</td>
+      <td></td>
+    </tr>`;
 }
 
 function updateTotalPnl() {

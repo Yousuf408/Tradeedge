@@ -1028,7 +1028,7 @@ export function registerWatchlistRoutes(app, deps) {
       try {
         const { rows: closedRows } = await db.query(
           `SELECT id, sym, token, qty, side, product, status, fill_price, target_price,
-                  total_value, realized_pnl, executed_at, parent_id, note
+                  total_value, user_margin, realized_pnl, executed_at, parent_id, note
            FROM manual_watchlist
            WHERE user_id = $1
              AND ( status = 'EXITED'
@@ -1073,6 +1073,10 @@ export function registerWatchlistRoutes(app, deps) {
             buyQty, buyPx, buyAt: buy.executed_at, buyNote: buy.note,
             sellQty, sellAvg, sellAt, sellCount: sells.length,
             proceeds, invested,
+            // v5c: own budget used + return on that budget (leverage-adjusted truth)
+            ownCapital: Number(buy.user_margin) || null,
+            roiOnCapital: (Number(buy.user_margin) > 0 && realized != null && isFinite(realized))
+              ? Number(((realized / Number(buy.user_margin)) * 100).toFixed(1)) : null,
             realized: isFinite(realized) ? Number(realized.toFixed(2)) : null,
             daysHeld,
             partial: sellQty < buyQty,               // remaining lot still open

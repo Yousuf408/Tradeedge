@@ -1020,6 +1020,68 @@ export function registerWatchlistRoutes(app, deps) {
         }
       } catch (e) { console.warn('daily_pc lookup failed:', e.message); }
 
+      // ── v5b: CLOSED TRADES (exit history) ──────────────────────────
+      // Every /exit lives in the DB now: SELL legs + parent BUY that flips
+      // to EXITED. Group the legs by parent → one row per completed trade.
+      // Partial exits appear too (flagged) so the realized-so-far is visible.
+      let closedTrades = [];
+      try {
+        const { rows: closedRows } = await db.query(
+          `SELECT id, sym, token, qty, side, product, status, fill_price, target_price,
+                  total_value, realized_pnl, executed_at, parent_id, note
+           FROM manual_watchlist
+           WHERE user_id = $1
+             AND ( status = 'EXITED'
+                   OR (UPPER(side) = 'SELL' AND status = 'FILLED' AND parent_id IS NOT NULL)
+                   -- parents of confirmed sells (partial exits: parent still FILLED)
+                   OR id IN (SELECT parent_id FROM manual_watchlist
+                             WHERE user_id = $1 AND UPPER(side) = 'SELL'
+                               AND status = 'FILLED' AND parent_id IS NOT NULL) )`,
+          [username]
+        );
+        const buyParents = new Map();
+        for (const r of closedRows) {
+          if (String(r.side || 'BUY').toUpperCase() !== 'SELL') buyParents.set(r.id, r);
+        }
+        const byParent = new Map();
+        for (const s of closedRows) {
+          if (String(s.side).toUpperCase() !== 'SELL') continue;
+          if (!buyParents.has(s.parent_id)) continue;   // legacy orphan sell — no buy info
+          if (!byParent.has(s.parent_id)) byParent.set(s.parent_id, []);
+          byParent.get(s.parent_id).push(s);
+        }
+
+        closedTrades = [...byParent.entries()].map(([pid, sells]) => {
+          const buy = buyParents.get(pid);
+          const buyQty = Number(buy.qty) || 0;
+          const sellQty = sells.reduce((x, s) => x + Number(s.qty || 0), 0);
+          const proceeds = sells.reduce((x, s) =>
+            x + (Number(s.fill_price) || Number(s.target_price) || 0) * Number(s.qty || 0), 0);
+          const sellAvg = sellQty > 0 ? proceeds / sellQty : 0;
+          const buyPx = Number(buy.fill_price) > 0 ? Number(buy.fill_price)
+                      : Number(buy.target_price) || 0;
+          const invested = Number(buy.total_value) > 0 ? Number(buy.total_value) : buyPx * buyQty;
+          let realized = buy.realized_pnl != null ? Number(buy.realized_pnl)
+                       : sells.reduce((x, s) => x + (Number(s.realized_pnl) || 0), 0);
+          if (!realized && sellAvg > 0 && buyPx > 0) realized = (sellAvg - buyPx) * sellQty;
+          const sellAt = sells.map(s => s.executed_at).filter(Boolean).sort().pop() || null;
+          const daysHeld = (buy.executed_at && sellAt)
+            ? Math.max(0, Math.round((new Date(sellAt) - new Date(buy.executed_at)) / 86400000))
+            : null;
+          return {
+            sym: buy.sym, product: buy.product, token: buy.token,
+            buyQty, buyPx, buyAt: buy.executed_at, buyNote: buy.note,
+            sellQty, sellAvg, sellAt, sellCount: sells.length,
+            proceeds, invested,
+            realized: isFinite(realized) ? Number(realized.toFixed(2)) : null,
+            daysHeld,
+            partial: sellQty < buyQty,               // remaining lot still open
+            buyStatus: buy.status
+          };
+        }).sort((a, b) => new Date(b.sellAt || 0) - new Date(a.sellAt || 0))
+          .slice(0, 50);
+      } catch (e) { console.warn('closedTrades build failed:', e.message); }
+
       res.json({
         success: true,
         broker: 'Kotak',
@@ -1028,6 +1090,7 @@ export function registerWatchlistRoutes(app, deps) {
         collateral: marginData.success ? (marginData.collateral || 0) : null,
         positions,
         holdings,          // ← enriched (was the raw holdRows)
+        closedTrades,      // v5b: exit history for the Closed Trades panel
         errors,
         stale: errors.length > 0,
         asOf: Date.now()

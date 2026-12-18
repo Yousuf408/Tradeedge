@@ -1,6 +1,21 @@
 /* ============================================================
    watchlistRoutes.js — Manual Watchlist & Execution Engine
    ------------------------------------------------------------
+   v5 (2026-12-18) — EXIT LIFECYCLE (the "ghost position" fix)
+   - POST /exit now PERSISTS the exit as its own SELL row in
+     manual_watchlist (side='SELL', parent_id → the BUY row). Before v5
+     the exit order id was thrown away, so nothing ever marked the trade
+     closed and /portfolio/data resurrected it from the stale FILLED BUY.
+   - syncOrderStatuses picks SELL rows up with ZERO new matching logic
+     (they have their own order_id). On a confirmed sell fill it writes
+     realized_pnl and flips the parent BUY to 'EXITED' once the full qty
+     is sold (partial exits reduce qty, parent stays live).
+   - /portfolio/data nets confirmed SELL qty against BUY qty before
+     creating a provisional row → fully-exited symbols vanish from the
+     book; margin sums ignore exit children (parent_id IS NULL).
+   - /list adds status_label: FILLED shows as BUY / SELL (per your ask),
+     fully closed trades show EXITED.
+   - Boot migration adds: parent_id, realized_pnl.
    v4 (2026-12-14) — MTF/holdings + global budget fixes
    - /portfolio/data: real errors surfaced (was silently rendering
      "No open positions" whenever Kotak calls failed), positions now
@@ -76,7 +91,12 @@ export function registerWatchlistRoutes(app, deps) {
           ADD COLUMN IF NOT EXISTS fill_price    NUMERIC,
           ADD COLUMN IF NOT EXISTS broker_status TEXT,
           ADD COLUMN IF NOT EXISTS rej_reason    TEXT,
-          ADD COLUMN IF NOT EXISTS note          TEXT
+          ADD COLUMN IF NOT EXISTS note          TEXT,
+          ADD COLUMN IF NOT EXISTS parent_id     INTEGER,
+          ADD COLUMN IF NOT EXISTS realized_pnl  NUMERIC(12,2)
+      `);
+      await db.query(`
+        CREATE INDEX IF NOT EXISTS idx_mw_parent ON manual_watchlist (parent_id)
       `);
       // First-seen price of the day per symbol → DAY P&L reference ("vs open").
       // Written once per symbol per day by /portfolio/data; survives restarts.
@@ -166,6 +186,68 @@ export function registerWatchlistRoutes(app, deps) {
     return { userMargin: null, brokerMargin: null, totalValue, marginSource: 'unavailable' };
   }
 
+  /* ─── v5: EXIT BOOKKEEPING ─────────────────────────────────────
+     Called from syncOrderStatuses when a SELL exit row (created by
+     POST /exit, linked via parent_id) confirms as FILLED at Kotak.
+     1. realized = (sellFill − buyFill) × fillQty × dir  → stamped on the
+        SELL row (dir=+1 for long exits; parent-side decides).
+     2. Once Σ(filled sibling sells) ≥ parent qty → parent flips to
+        'EXITED'. That single status change is what removes the ghost row
+        from /portfolio/data and from /budget-summary live margin.
+     Partial exits: parent stays FILLED, portfolio nets the qty instead. */
+  async function applyExitFill(username, sellRow, sellPx, sellQty) {
+    try {
+      const { rows: parents } = await db.query(
+        `SELECT * FROM manual_watchlist WHERE id = $1 AND user_id = $2`,
+        [sellRow.parent_id, username]
+      );
+      if (!parents.length) return null;
+      const parent = parents[0];
+
+      // realized on THIS fill (needs both prices)
+      const buyPx = Number(parent.fill_price) > 0 ? Number(parent.fill_price)
+                  : Number(parent.target_price) || 0;
+      const dir = String(parent.side).toUpperCase() === 'BUY' ? 1 : -1;
+      let realized = null;
+      if (buyPx > 0 && Number(sellPx) > 0 && Number(sellQty) > 0) {
+        realized = (Number(sellPx) - buyPx) * Number(sellQty) * dir;
+        await db.query(
+          `UPDATE manual_watchlist SET realized_pnl = $1, modified_at = NOW() WHERE id = $2`,
+          [realized.toFixed(2), sellRow.id]
+        );
+      }
+
+      // has the parent been FULLY squared off by confirmed sells?
+      const { rows: sums } = await db.query(
+        `SELECT COALESCE(SUM(qty),0) AS sold, COALESCE(SUM(realized_pnl),0) AS pnl
+         FROM manual_watchlist
+         WHERE parent_id = $1 AND user_id = $2 AND side = 'SELL' AND status = 'FILLED'`,
+        [parent.id, username]
+      );
+      const sold = Number(sums[0].sold);
+      const pnl = Number(sums[0].pnl);
+      const full = sold >= Number(parent.qty || 0) && Number(parent.qty || 0) > 0;
+
+      if (full && String(parent.status).toUpperCase() !== 'EXITED') {
+        await db.query(
+          `UPDATE manual_watchlist
+           SET status = 'EXITED', broker_status = 'exited',
+               realized_pnl = $1, modified_at = NOW()
+           WHERE id = $2 AND status <> 'EXITED'`,
+          [pnl.toFixed(2), parent.id]
+        );
+        balanceCache.delete(username);
+        console.log(`🚪 [Exit] ${username}: ${parent.sym} FULLY EXITED — realized ₹${pnl.toFixed(2)} (sold ${sold}/${parent.qty})`);
+      } else {
+        console.log(`🧾 [Exit] ${username}: ${parent.sym} partial exit booked — ${sold}/${parent.qty} sold, realized ₹${pnl.toFixed(2)}`);
+      }
+      return { soldQty: sold, realized: pnl, fullyExited: full };
+    } catch (e) {
+      console.error(`❌ [Exit] applyExitFill failed for sell #${sellRow.id}:`, e.message);
+      return null;
+    }
+  }
+
   /* ✅ Extracted from /sync-status so it can also run right after a fill.
      FIXED: broker statuses come back UPPERCASE ("COMPLETED", "TRADED",
      "REJECTED BY EXCHANGE") — the old `s.includes('complete')` never matched,
@@ -185,7 +267,9 @@ export function registerWatchlistRoutes(app, deps) {
     const { rows } = await db.query(
       `SELECT * FROM manual_watchlist
        WHERE user_id = $1 AND order_id IS NOT NULL AND order_id <> 'PAPER'
-         AND status NOT IN ('FILLED', 'REJECTED', 'CANCELLED')`,
+         AND status NOT IN ('FILLED', 'REJECTED', 'CANCELLED', 'SKIPPED', 'EXITED')
+         -- v5: 'EXITED' MUST be excluded — the parent's old BUY id is still
+         -- COMPLETED in the order book and would flip the row back to FILLED`,
       [username]
     );
 
@@ -210,6 +294,13 @@ export function registerWatchlistRoutes(app, deps) {
       );
       updated++;
       if (newStatus === 'FILLED') filledRows.push({ ...row, fill_price: Number(o.avgPrice) || row.fill_price });
+
+      // ── v5: exit bookkeeping — a confirmed SELL fill closes its parent BUY ──
+      if (newStatus === 'FILLED' && String(row.side || '').toUpperCase() === 'SELL' && row.parent_id) {
+        const fillPx = Number(o.avgPrice) > 0 ? Number(o.avgPrice) : (Number(row.fill_price) || 0);
+        const fillQty = Number(o.tradedQty) > 0 ? Number(o.tradedQty) : Number(row.qty || 0);
+        await applyExitFill(username, row, fillPx, fillQty);
+      }
 
       // ✅ Once terminal, purge from activeWatchlist so it can never re-fire.
       if (['FILLED', 'REJECTED', 'CANCELLED'].includes(newStatus)) {
@@ -249,7 +340,15 @@ export function registerWatchlistRoutes(app, deps) {
         r.user_margin != null && r.broker_margin != null && Number(r.user_margin) > 0;
       const missingRows = pendingOrders.filter(r => !hasSavedMargins(r));
 
-      res.json({ success: true, data: rows }); // ← respond FIRST, never block
+      // v5: status_label for the UI chip — FILLED now shows BUY / SELL
+      // (your ask), fully closed trades show EXITED, rest pass through.
+      const statusLabel = r => {
+        const s = String(r.status || '').toUpperCase();
+        if (s === 'FILLED') return String(r.side || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+        return s;
+      };
+
+      res.json({ success: true, data: rows.map(r => ({ ...r, status_label: statusLabel(r) })) }); // ← respond FIRST, never block
 
       if (missingRows.length) {
         (async () => {
@@ -517,7 +616,8 @@ export function registerWatchlistRoutes(app, deps) {
                 COALESCE(SUM(total_value), 0) AS live_total,
                 COUNT(*)::int                 AS live_count
          FROM manual_watchlist
-         WHERE user_id = $1 AND status IN ('EXECUTED','OPEN','FILLED') AND order_id <> 'PAPER'`,
+         WHERE user_id = $1 AND status IN ('EXECUTED','OPEN','FILLED') AND order_id <> 'PAPER'
+           AND parent_id IS NULL   -- v5: exit rows never "use" margin; the BUY row does`,
         [username]
       );
 
@@ -720,7 +820,7 @@ export function registerWatchlistRoutes(app, deps) {
       //    fresh fill appear instantly even before Kotak's books publish it. ──
       const { rows: recent } = await db.query(
         `SELECT sym, token, qty, side, product, fill_price, target_price, total_value,
-                user_margin, broker_margin, status, executed_at
+                user_margin, broker_margin, status, executed_at, parent_id
          FROM manual_watchlist
          WHERE user_id = $1 AND status IN ('EXECUTED','FILLED','OPEN') AND order_id <> 'PAPER'
            AND executed_at > NOW() - INTERVAL '30 days'
@@ -737,25 +837,39 @@ export function registerWatchlistRoutes(app, deps) {
 
       const posRows = posData.success ? posData.positions : [];
       const seen = new Set();
+      // v5: SELL rows are exits created by /exit — never entry metadata.
+      const isEntryRow = m => String(m.side || 'BUY').toUpperCase() !== 'SELL';
       let positions = posRows.map(p => {
         const k = normSym(p.sym);
         seen.add(k);
-        const mine = orderBySym.get(k) || [];
+        const mine = (orderBySym.get(k) || []).filter(isEntryRow);
         // Broker sends prod=MIS/CNC/NRML; our own order row knows it was an MTF buy.
         const product = mine.find(m => /MTF/i.test(m.product))?.product || p.product;
         return { ...p, product, fromOrder: mine.length > 0 };
       });
 
       // Filled BUY orders with no row in the broker book yet → provisional entry.
+      // v5: subtract confirmed SELL exits first — a fully squared-off symbol is
+      // NOT resurrected as a ghost row (that was the "exit shows live" bug); a
+      // partial exit shows the REMAINING qty at the unchanged buy average.
       const holdRows = holdData.success ? holdData.holdings : [];
       const heldKeys = new Set(holdRows.map(h => normSym(h.sym)));
       for (const [k, mine] of orderBySym.entries()) {
         if (seen.has(k) || heldKeys.has(k)) continue;
-        const buys = mine.filter(m => String(m.side).toUpperCase() !== 'SELL');
+        const buys = mine.filter(isEntryRow);
         if (!buys.length) continue;
-        const qty = buys.reduce((s, m) => s + Number(m.qty || 0), 0);
+        const boughtQty = buys.reduce((s, m) => s + Number(m.qty || 0), 0);
         const cost = buys.reduce((s, m) => s + Number(m.fill_price || m.target_price || 0) * Number(m.qty || 0), 0);
-        const avgPrice = qty > 0 ? cost / qty : 0;
+        const avgPrice = boughtQty > 0 ? cost / boughtQty : 0;
+        const soldQty = mine
+          .filter(m => !isEntryRow(m) && m.status === 'FILLED')
+          .reduce((s, m) => s + Number(m.qty || 0), 0);
+        const netQty = boughtQty - soldQty;
+        if (netQty <= 0) {
+          console.log(`🚪 [Portfolio] ${buys[0].sym} fully exited (${soldQty}/${boughtQty}) — skipped from book`);
+          continue;
+        }
+        const qty = netQty;
         positions.push({
           sym: buys[0].sym, bareSym: k, qty, avgPrice, ltp: avgPrice, pnl: 0,
           product: /MTF/i.test(buys[0].product) ? 'MTF' : buys[0].product,
@@ -773,7 +887,7 @@ export function registerWatchlistRoutes(app, deps) {
       const istDateOf = d => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(d));
       positions = positions.map(p => {
         const k = normSym(p.sym);
-        const mine = orderBySym.get(k) || [];
+        const mine = (orderBySym.get(k) || []).filter(isEntryRow); // v5: buys only
         const userMargin = mine.reduce((s, m) => s + Number(m.user_margin || 0), 0) || null;
         const totalVal = mine.reduce((s, m) => s + Number(m.total_value || 0), 0);
         // ✅ broker_margin now actually SELECTed; if a legacy row has it 0/NULL,
@@ -980,9 +1094,11 @@ export function registerWatchlistRoutes(app, deps) {
       });
        
       // ✅ Fallback: if CNC rejected because holding is actually MTF, retry once as MTF
+      let placedProduct = finalProduct;
       if (!result.success && finalProduct === 'CNC' &&
           /insufficient quantity|mtf|pay\s*late|product type/i.test(result.error || '')) {
         console.log(`🔁 [Exit] ${sym} is MTF holding — retrying exit as MTF...`);
+        placedProduct = 'MTF';
         result = await placeKotakOrder(username, {
           sym: kotakSym,
           qty: absQty,
@@ -1002,6 +1118,48 @@ export function registerWatchlistRoutes(app, deps) {
 
       console.log(`✅ [Exit] Order placed: ${result.orderId} (${kotakSym} ${exitSide} ${absQty})`);
 
+      // ── v5: PERSIST THE EXIT AS ITS OWN SELL ROW ─────────────────────
+      // This is what the old code never did: the exit order id was returned
+      // to the UI and then dropped, so manual_watchlist kept the BUY row
+      // FILLED forever and /portfolio/data resurrected the dead position as
+      // a "provisional" ghost. Now the SELL row flows through the SAME
+      // syncOrderStatuses pipeline (it matches any row by order_id), and on
+      // confirmation applyExitFill() books realized P&L + flips the parent.
+      let exitRowId = null;
+      try {
+        const { rows: parents } = await db.query(
+          `SELECT id, qty, token FROM manual_watchlist
+           WHERE user_id = $1 AND UPPER(sym) = UPPER($2) AND UPPER(side) = 'BUY'
+             AND status IN ('EXECUTED','OPEN','FILLED')
+           ORDER BY CASE WHEN UPPER(product) = UPPER($3) THEN 0 ELSE 1 END,
+                    executed_at DESC NULLS LAST`,
+          [username, kotakSym, placedProduct]
+        );
+        const parentId = parents[0] ? parents[0].id : null;
+
+        const { rows: ins } = await db.query(
+          `INSERT INTO manual_watchlist
+             (user_id, sym, token, target_price, qty, side, product, status,
+              order_id, executed_at, user_margin, broker_margin, total_value,
+              fill_price, broker_status, note, parent_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,'EXECUTED',$8,NOW(),0,0,$9,$10,'put order sent',$11,$12)
+           RETURNING id`,
+          [username, kotakSym, parents[0]?.token || null,
+           exitPrice, absQty, exitSide, placedProduct,
+           String(result.orderId || null),
+           (absQty * exitPrice).toFixed(2),
+           Number(result.avgPrice) > 0 ? result.avgPrice : null,
+           `Exit from portfolio tab (${exitSide} ${absQty} @ ₹${exitPrice})`,
+           parentId]
+        );
+        exitRowId = ins[0]?.id || null;
+        console.log(`🧾 [Exit] SELL row #${exitRowId} saved${parentId ? ` (parent BUY #${parentId})` : ' (no open BUY row — orphan exit, netting still applies)'} → order ${result.orderId}`);
+      } catch (e) {
+        // Never fail a live broker exit because bookkeeping hiccuped — the
+        // order is already at Kotak; log loudly and continue.
+        console.error(`⚠️ [Exit] Could not persist SELL row for ${kotakSym}:`, e.message);
+      }
+
       pushToUser(username, {
         type: 'portfolio_updated',
         reason: 'exit_order_placed',
@@ -1013,7 +1171,7 @@ export function registerWatchlistRoutes(app, deps) {
       setTimeout(() => { syncOrderStatuses(username).catch(() => {}); }, 3000);
       setTimeout(() => { syncOrderStatuses(username).catch(() => {}); }, 15000);
 
-      return res.json({ success: true, orderId: result.orderId, raw: result.raw || null });
+      return res.json({ success: true, orderId: result.orderId, exitRowId, raw: result.raw || null });
     } catch (err) {
       console.error('❌ [Exit] Error:', err.message);
       return res.status(500).json({ success: false, error: err.message });

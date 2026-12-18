@@ -1,5 +1,6 @@
 
 
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -124,10 +125,11 @@
 
     <!-- Tabs -->
     <div class="tabs">
-      <button class="tab-btn active" id="tabPos" onclick="switchTab('all')">All Portfolio</button>
+      <button class="tab-btn active" id="tabPos" onclick="switchTab('pos')">All Portfolio</button>
+      <button class="tab-btn" id="tabClosed" onclick="switchTab('closed')">Exit Trades (<span id="tabClosedCount">0</span>)</button>
     </div>
 
-    <!-- Positions Table -->
+    <!-- Section 1: All Portfolio -->
     <div id="sectionPos" class="table-wrap">
       <table>
               <thead>
@@ -155,6 +157,22 @@
           <tr><td colspan="15" style="text-align:center; padding: 40px; color: var(--text-muted);">Loading positions...</td></tr>
         </tbody>
         <tfoot></tfoot>
+      </table>
+    </div>
+
+    <!-- Section 2: Exit Trades -->
+    <div id="sectionClosed" class="table-wrap" style="display:none;">
+      <table style="min-width:1080px;">
+        <thead>
+          <tr>
+            <th>Symbol</th><th>Product</th><th>Buy Date</th><th>Buy Qty</th><th>Buy Px</th>
+            <th>Sell Date</th><th>Sell Qty</th><th>Exit Px (avg)</th>
+            <th>Invested</th><th>Proceeds</th><th>Realized P&amp;L</th><th>Days</th>
+          </tr>
+        </thead>
+        <tbody id="closedTbody">
+          <tr><td colspan="12" style="text-align:center; padding: 40px; color: var(--text-muted);">No closed trades yet.</td></tr>
+        </tbody>
       </table>
     </div>
 

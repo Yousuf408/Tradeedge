@@ -406,9 +406,9 @@ function renderPositions() {
       <td>${r.userM == null ? '<span style="opacity:.5">—</span>' : inr(r.userM)}</td>
       <td>${r.brokerM == null ? '<span style="opacity:.5">—</span>' : inr(r.brokerM)}</td>
       <td>${r.lev ? r.lev.toFixed(1) + 'x' : '—'}</td>
-      ${r.roiOwn == null
-        ? '<td style="opacity:.5">—</td>'
-        : stacked(pct(r.roiOwn), inr(r.pnl), cls)}
+      <td class="${cls}" style="font-weight:700"
+          title="P&L ${inr(r.pnl)} on own capital ${r.userM == null ? '—' : inr(r.userM)}">
+        ${r.roiOwn == null ? '<span style="opacity:.5">—</span>' : pct(r.roiOwn)}</td>
       <td>${ageStr(p.ageDays)}</td>
             <td><button class="btn btn-danger" onclick="exitPosition('${p.sym}', '${r.qty}', '${p.product || 'CNC'}', '${r.ltp}')">Exit</button></td>
     </tr>`;
@@ -426,8 +426,8 @@ function renderPositions() {
       <td>${inr(t.invested)}</td>
       <td class="${t.cur >= t.invested ? 'pos' : 'neg'}">${inr(t.cur)}</td>
       <td>${inr(t.userM)}</td><td>${inr(t.brokerM)}</td><td></td>
-      ${t.userM > 0 ? stacked(pct((t.pnl / t.userM) * 100), inr(t.pnl), t.pnl >= 0 ? 'pos' : 'neg')
-        : '<td>—</td>'}
+      <td class="${t.pnl >= 0 ? 'pos' : 'neg'}" title="Book P&L ${inr(t.pnl)} on own capital ${inr(t.userM)}">
+        ${t.userM > 0 ? pct((t.pnl / t.userM) * 100) : '—'}</td>
       <td></td><td></td>
     </tr>`;
   }
@@ -504,9 +504,9 @@ function renderClosedTrades() {
       <td style="font-weight:600">${t.ownCapital != null ? inr(t.ownCapital) : '<span style="opacity:.5">—</span>'}</td>
       <td>${inr(t.proceeds)}</td>
       <td class="${cls}" style="font-weight:700">${inr(r)}${pctStr}</td>
-      ${t.roiOnCapital == null
-        ? `<td class="${cls}" style="font-weight:700">${inr(r)}</td>`
-        : stacked(pct(t.roiOnCapital), inr(r), cls)}
+      <td class="${cls}" style="font-weight:700"
+          title="Realized ${inr(r)} on own capital ${t.ownCapital != null ? inr(t.ownCapital) : '—'}">
+        ${t.roiOnCapital == null ? '<span style="opacity:.5">—</span>' : pct(t.roiOnCapital)}</td>
       <td>${t.daysHeld == null ? '—' : t.daysHeld + 'd'}</td>
     </tr>`;
   }).join('');
@@ -517,7 +517,7 @@ function renderClosedTrades() {
       <td>${totCap ? inr(totCap) : '—'}</td>
       <td></td>
       <td class="${tot >= 0 ? 'pos' : 'neg'}">${inr(tot)}</td>
-      ${totCap ? stacked(pct((tot / totCap) * 100), inr(tot), tot >= 0 ? 'pos' : 'neg') : '<td>—</td>'}
+      <td class="${tot >= 0 ? 'pos' : 'neg'}">${totCap ? pct((tot / totCap) * 100) : '—'}</td>
       <td></td>
     </tr>`;
 }

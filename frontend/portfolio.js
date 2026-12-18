@@ -212,6 +212,7 @@ async function loadPortfolio(showLoading = true) {
     renderHoldings();
     renderStatus();
     if (showLoading) refreshBudget();
+    fetchLtpSnapshot();   // ← seed/refresh Angel LTP for symbols the SSE misses
   } catch (err) {
     console.error('Failed to load portfolio:', err);
     portfolioError = err.message;
@@ -613,6 +614,33 @@ function connectSSE() {
   };
 }
 
+// ✅ AngelOne LTP snapshot (same REST the scanner page uses).
+// SSE only streams subscribed symbols — Kotak-book positions are usually NOT
+// subscribed, so their LTP was frozen at the old broker snapshot. This pulls the
+// latest LTP for every position/holding token and merges it into livePrices.
+// Works while market is open AND after close (returns last traded price).
+async function fetchLtpSnapshot() {
+  const toks = [...new Set(currentPositions
+    .map(p => String(p.angelToken || p.token || ''))
+    .filter(t => t && t !== 'undefined' && t !== 'null'))];
+  if (!toks.length) return;
+  try {
+    const res = await fetch(`${API}/api/screener/ltp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
+      body: JSON.stringify({ tokens: toks })
+    });
+    const json = await res.json();
+    if (Array.isArray(json.results)) {
+      for (const r of json.results) {
+        if (r && r.ltp) livePrices[String(r.token)] = Number(r.ltp);
+      }
+      renderPositions();   // P&L / Day P&L / BOOK TOTAL recompute with fresh LTP
+    }
+  } catch (e) { console.error('LTP snapshot failed (keeping last values):', e.message); }
+}
+window.fetchLtpSnapshot = fetchLtpSnapshot;
+
 // ─── 6. ACTION HANDLERS ───────────────────────────────────
 // ✅ Modal-driven Exit: single popup with quantity field
 let pendingExit = null; // { sym, product, fullQty, ltp }
@@ -712,4 +740,6 @@ window.addEventListener('load', () => {
   // Safety net if the SSE push never reaches this page (20s is gentle on Kotak)
   setInterval(() => refreshBudget(), 300000);
   setInterval(() => loadPortfolio(false), 300000);
+  // Angel LTP refresh every 60s even if SSE drops or symbol never got subscribed
+  setInterval(() => fetchLtpSnapshot(), 60000);
 });

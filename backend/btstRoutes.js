@@ -18,7 +18,7 @@ import express from 'express';
 import { placeOrder } from './brokers/kotak/Kotak_Orders.js';
 import YahooFinance from 'yahoo-finance2';
 
-const yahooFinance = new YahooFinance();
+const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey'] });
 const activeTraders = new Map();
 const swingPositions = new Map();
 
@@ -49,10 +49,14 @@ async function ema10VsMother(sym, motherDateRaw) {
   if (emaCache.has(key)) return emaCache.get(key);
   try {
     const q = sym.endsWith('.NS') ? sym : `${sym}.NS`;
-    // Purane yahoo-finance2 version me 'period' option nahi hota -> period1/period2 dates use karo.
-    const _now = new Date();
-    const _p1 = new Date(_now.getTime() - 730 * 24 * 3600 * 1000);   // ~2 years back
-    const chart = await yahooFinance.chart(q, { period1: _p1, period2: _now, interval: '1wk' });
+    // Yahoo purane version ko Date object nahi, 'YYYY-MM-DD' STRING chahiye.
+    // Window = mother date se ~160 din pehle (EMA10 warmup ke liye kaafi, ~22 weeks)
+    // tak, aur mother ke 2 din aage — seedha mother-week fetch, 2 saal nahi.
+    const _end = new Date(`${mother}T12:00:00+05:30`);
+    if (isNaN(_end)) { emaCache.set(key, null); return null; }
+    const _p1 = new Date(_end.getTime() - 160 * 86400000).toISOString().slice(0, 10);
+    const _p2 = new Date(_end.getTime() + 2 * 86400000).toISOString().slice(0, 10);
+    const chart = await yahooFinance.chart(q, { period1: _p1, period2: _p2, interval: '1wk' });
     const qs = (chart?.quotes || []).filter(c => c && c.close != null)
       .sort((a, b) => new Date(a.ts) - new Date(b.ts));
     if (!qs.length) { emaCache.set(key, null); return null; }

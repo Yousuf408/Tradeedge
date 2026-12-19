@@ -162,7 +162,7 @@ async function runScan(isAutoRefresh = false) {
   const date = $('scanDate').value;
   
   if (!isAutoRefresh) {
-    $('tbody').innerHTML = `<tr><td colspan="12" style="text-align:center; padding: 20px; color: var(--text-muted);">Scanning ${date}... (this may take a few seconds)</td></tr>`;
+    $('tbody').innerHTML = `<tr><td colspan="13" style="text-align:center; padding: 20px; color: var(--text-muted);">Scanning ${date}... (this may take a few seconds)</td></tr>`;
     if ($('stopAutoBtn').style.display === 'inline-flex') {
         $('stopAutoBtn').click();
     }
@@ -196,12 +196,10 @@ async function runScan(isAutoRefresh = false) {
       } catch (err) {}
     }
 
-    // FILTER DATA FOR UI: Only show stocks that have broken out or touched mother high (Hide ❌ No)
+    // FILTER DATA FOR UI: ALWAYS SHOW every scanned setup (breakout + pending ❌ No). Only 'Ignore' stays hidden.
    const uiData = scanData.filter(d => {
   if (d.is_breakout === 'Ignore') return false; // 🚫 Skip ignored stocks
-  const livePrice = latestTicks[d.token] ? Number(latestTicks[d.token]) : null;
-  const hasCrossed = d.is_breakout === 'Yes' || d.breakout_ts != null || (livePrice !== null && livePrice > Number(d.mother_high));
-  return hasCrossed;
+  return true;
 });
 
     // SORT DATA: Confirmed first (highest change_pct on top), then False Breaks (highest change_pct on top)
@@ -247,7 +245,7 @@ async function runScan(isAutoRefresh = false) {
     
   } catch (e) {
     if (!isAutoRefresh) {
-      $('tbody').innerHTML = `<tr><td colspan="12" style="text-align:center; padding: 20px; color: var(--danger);">Error: ${e.message}</td></tr>`;
+      $('tbody').innerHTML = `<tr><td colspan="13" style="text-align:center; padding: 20px; color: var(--danger);">Error: ${e.message}</td></tr>`;
     }
   }
 }
@@ -287,7 +285,7 @@ function render({ data, totalScanned, isLive, scanMs }) {
   `;
 
   if (!data.length) {
-    $('tbody').innerHTML = `<tr><td colspan="12" style="text-align:center; padding: 40px; color: var(--text-muted);">No breakouts found for this date.</td></tr>`;
+    $('tbody').innerHTML = `<tr><td colspan="13" style="text-align:center; padding: 40px; color: var(--text-muted);">No setups found for this date.</td></tr>`;
     return;
   }
 
@@ -337,6 +335,7 @@ function render({ data, totalScanned, isLive, scanMs }) {
       <td>₹${fmt(d.mother_high)}</td>
       <td>${d.days_inside}</td>
       <td><strong>${d.sector || '—'}</strong> (${d.sector_rank || '—'})</td>
+      <td>${d.ema_state ? `<span class="${d.ema_state === 'Above' ? 'pos' : 'neg'}" style="font-weight:700;">${d.ema_state}</span><br><span style="color: var(--text-muted); font-size:11px;">${d.ema_dist_pct != null ? d.ema_dist_pct + '%' : '—'}</span>` : '—'}</td>
     </tr>`;
   }).join('');
 

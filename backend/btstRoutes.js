@@ -57,9 +57,27 @@ async function ema10VsMother(sym, motherDateRaw) {
     const _p1 = new Date(_end.getTime() - 160 * 86400000).toISOString().slice(0, 10);
     const _p2 = new Date(_end.getTime() + 2 * 86400000).toISOString().slice(0, 10);
     const chart = await yahooFinance.chart(q, { period1: _p1, period2: _p2, interval: '1wk' });
-    const qs = (chart?.quotes || []).filter(c => c && c.close != null)
+    // ── Normalize BOTH yahoo-finance2 shapes ─────────────────────────
+    // v2: chart.quotes = [{ date, open, high, low, close }]
+    // v1: raw  = { chart: { result: [{ timestamp: [], indicators: { quote: [{...}] } }] } }
+    let qs = [];
+    if (Array.isArray(chart?.quotes) && chart.quotes.length) {
+      qs = chart.quotes.map(c => ({ ts: c.date ?? c.ts, high: c.high, low: c.low, close: c.close }));
+    } else {
+      const r0 = chart?.chart?.result?.[0] || chart?.result?.[0];
+      const qi = r0?.indicators?.quote?.[0];
+      if (r0 && Array.isArray(r0.timestamp) && qi) {
+        qs = r0.timestamp.map((t, i) => ({
+          ts: Number(t) * 1000, high: qi.high?.[i], low: qi.low?.[i], close: qi.close?.[i]
+        }));
+      }
+    }
+    qs = qs.filter(c => c && c.close != null)
       .sort((a, b) => new Date(a.ts) - new Date(b.ts));
-    if (!qs.length) { emaCache.set(key, null); return null; }
+    if (!qs.length) {
+      console.error(`EMA10 ${sym}: chart empty for ${_p1}..${_p2}`);
+      emaCache.set(key, null); return null;
+    }
     const k = 2 / (10 + 1);
     let ema = null;
     const pts = [];
@@ -135,9 +153,15 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
           [week]
         );
         if (cached.rows.length > 0) {
-          console.log(`[SWING Cache Hit] ${week} (week) served from btst_setups.`);
-          return res.json({ success: true, source: 'database', date, week, isLive: false, scanMs: 0,
-                           count: cached.rows.length, data: cached.rows });
+          // Purane cache me EMA columns null hain (feature aane se pehle save hua tha)
+          // -> ek baar fresh scan karwa ke backfill karo.
+          const needEmaBackfill = cached.rows.every(r => r.ema_state == null);
+          if (!needEmaBackfill) {
+            console.log(`[SWING Cache Hit] ${week} (week) served from btst_setups.`);
+            return res.json({ success: true, source: 'database', date, week, isLive: false, scanMs: 0,
+                             count: cached.rows.length, data: cached.rows });
+          }
+          console.log(`[SWING Cache] ${week} rows lack EMA — re-scanning to backfill.`);
         }
       }
 

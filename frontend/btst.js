@@ -129,12 +129,12 @@ function updateLiveUI(ticks) {
     // 1. Price crossed above Mother High -> Confirmed Breakout
     if (price > data.mother_high) {
       data.hasCrossed = true;
-      data.badgeEl.innerHTML = `<span class="badge b-yes">✅ Yes (Confirmed)</span>`;
+      data.badgeEl.innerHTML = `<span class="badge b-yes">✅ YES</span>`;
       data.trEl.style.backgroundColor = 'rgba(16, 185, 129, 0.08)';
     } 
     // 2. Price fell back below Mother High after crossing -> False Break
     else if (data.hasCrossed && price < data.mother_high) {
-      data.badgeEl.innerHTML = `<span class="badge b-warn">⚠️ False Break</span>`;
+      data.badgeEl.innerHTML = `<span class="badge b-warn">⚠️ FAKE</span>`;
       data.trEl.style.backgroundColor = 'rgba(239, 68, 68, 0.08)';
     }
   }
@@ -150,7 +150,7 @@ function updateSummaryCounters() {
 
   rows.forEach(tr => {
     const badge = tr.querySelector('.action-cell');
-    if (badge && badge.textContent.includes('Confirmed')) confirmedCount++;
+    if (badge && badge.textContent.includes('YES')) confirmedCount++;
   });
 
   const confirmedEl = document.querySelector('.card:nth-child(3) .card-val');
@@ -293,16 +293,16 @@ function render({ data, totalScanned, isLive, scanMs }) {
     const livePrice = latestTicks[d.token] ? Number(latestTicks[d.token]) : null;
     const hasCrossed = d.is_breakout === 'Yes' || d.breakout_ts != null || (livePrice !== null && livePrice > Number(d.mother_high));
 
-    let badge = `<span class="badge b-no">❌ No</span>`;
+    let badge = `<span class="badge b-no">❌ NO</span>`;
     if (hasCrossed) {
       if (livePrice !== null && livePrice < Number(d.mother_high)) {
-        badge = `<span class="badge b-warn">⚠️ False Break</span>`;
+        badge = `<span class="badge b-warn">⚠️ FAKE</span>`;
       } else if (livePrice !== null && livePrice >= Number(d.mother_high)) {
-        badge = `<span class="badge b-yes">✅ Yes (Confirmed)</span>`;
+        badge = `<span class="badge b-yes">✅ YES</span>`;
       } else if (d.is_breakout === 'Yes') {
-        badge = `<span class="badge b-yes">✅ Yes (Confirmed)</span>`;
+        badge = `<span class="badge b-yes">✅ YES</span>`;
       } else if (d.breakout_ts) {
-        badge = `<span class="badge b-warn">⚠️ False Break</span>`;
+        badge = `<span class="badge b-warn">⚠️ FAKE</span>`;
       }
     }
 
@@ -332,10 +332,10 @@ function render({ data, totalScanned, isLive, scanMs }) {
       <td>${d.breakout_rvol != null ? fmt(d.breakout_rvol, 2) + 'x' : '—'}</td>
       <td>${formatDateTimeNoSec(d.breakout_ts)}</td>
       <td class="action-cell">${badge}</td>
+      <td>${d.ema_state ? `<span class="${d.ema_state === 'Above' ? 'pos' : 'neg'}" style="font-weight:700;">${d.ema_state}</span> <span style="color: var(--text-muted);">${d.ema_dist_pct != null ? d.ema_dist_pct + '%' : '—'}</span>` : '—'}</td>
       <td>₹${fmt(d.mother_high)}</td>
       <td>${d.days_inside}</td>
       <td><strong>${d.sector || '—'}</strong> (${d.sector_rank || '—'})</td>
-      <td>${d.ema_state ? `<span class="${d.ema_state === 'Above' ? 'pos' : 'neg'}" style="font-weight:700;">${d.ema_state}</span><br><span style="color: var(--text-muted); font-size:11px;">${d.ema_dist_pct != null ? d.ema_dist_pct + '%' : '—'}</span>` : '—'}</td>
     </tr>`;
   }).join('');
 

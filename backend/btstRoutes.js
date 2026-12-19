@@ -49,7 +49,10 @@ async function ema10VsMother(sym, motherDateRaw) {
   if (emaCache.has(key)) return emaCache.get(key);
   try {
     const q = sym.endsWith('.NS') ? sym : `${sym}.NS`;
-    const chart = await yahooFinance.chart(q, { period: '2y', interval: '1wk' });
+    // Purane yahoo-finance2 version me 'period' option nahi hota -> period1/period2 dates use karo.
+    const _now = new Date();
+    const _p1 = new Date(_now.getTime() - 730 * 24 * 3600 * 1000);   // ~2 years back
+    const chart = await yahooFinance.chart(q, { period1: _p1, period2: _now, interval: '1wk' });
     const qs = (chart?.quotes || []).filter(c => c && c.close != null)
       .sort((a, b) => new Date(a.ts) - new Date(b.ts));
     if (!qs.length) { emaCache.set(key, null); return null; }

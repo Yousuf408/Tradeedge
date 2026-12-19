@@ -31,6 +31,52 @@ const weekStart = (d) => {                      // Monday of that date (IST)
   return x.toISOString().slice(0, 10);
 };
 
+// ── 10 EMA (weekly, Yahoo) vs MOTHER CANDLE ──────────────────────────
+// Fetches 2y weekly candles, computes EMA(10) on weekly closes, and compares
+// the MOTHER week's candle against the EMA line that existed at that week:
+//   state: candle CLOSE above/below the EMA
+//   dist : max(|high-ema|, |ema-low|) as % of ema  → candle se EMA ki max doori
+// Result cached per sym|week (Yahoo se baar-baar call bachane ke liye).
+const emaCache = new Map();
+const wkMonOf = (ts) => {                       // Yahoo candle ts -> its IST Monday
+  const iso = new Date(new Date(ts).getTime() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+  return weekStart(iso);
+};
+async function ema10VsMother(sym, motherDateRaw) {
+  const mother = motherDateRaw instanceof Date
+    ? motherDateRaw.toISOString().slice(0, 10) : String(motherDateRaw).slice(0, 10);
+  const key = `${sym}|${mother}`;
+  if (emaCache.has(key)) return emaCache.get(key);
+  try {
+    const q = sym.endsWith('.NS') ? sym : `${sym}.NS`;
+    const chart = await yahooFinance.chart(q, { period: '2y', interval: '1wk' });
+    const qs = (chart?.quotes || []).filter(c => c && c.close != null)
+      .sort((a, b) => new Date(a.ts) - new Date(b.ts));
+    if (!qs.length) { emaCache.set(key, null); return null; }
+    const k = 2 / (10 + 1);
+    let ema = null;
+    const pts = [];
+    for (const c of qs) {
+      ema = ema === null ? c.close : (c.close - ema) * k + ema;
+      pts.push({ wk: wkMonOf(c.ts), high: c.high, low: c.low, close: c.close, ema });
+    }
+    let mp = pts.find(p => p.wk === mother)
+      || [...pts].reverse().find(p => p.wk <= mother);   // holiday week -> nearest past week
+    if (!mp) { emaCache.set(key, null); return null; }
+    const dist = Math.max(mp.high - mp.ema, mp.ema - mp.low) / mp.ema * 100;
+    const res = {
+      state: mp.close >= mp.ema ? 'Above' : 'Below',
+      dist: Math.round(dist * 100) / 100,
+      ema: Math.round(mp.ema * 100) / 100
+    };
+    emaCache.set(key, res);
+    return res;
+  } catch (e) {
+    console.error(`EMA10 error ${sym}:`, e.message);
+    return null;
+  }
+}
+
 async function savePos(db, p) {
   try {
     await db.query(
@@ -49,6 +95,12 @@ async function savePos(db, p) {
 
 export function registerSwingRoutes(app, db, getSectorRanks) {
   const router = express.Router();
+
+  // One-time safe migration for the 10-EMA column (runs at boot).
+  db.query(`ALTER TABLE btst_setups
+              ADD COLUMN IF NOT EXISTS ema_state    TEXT,
+              ADD COLUMN IF NOT EXISTS ema_dist_pct NUMERIC`)
+    .catch(e => console.error('SWING EMA columns migration:', e.message));
 
   // ---------------------------------------------------------------- SCAN
   router.get('/scan', async (req, res) => {
@@ -171,28 +223,36 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
         const wkOpen = r.next_open != null ? Number(r.next_open) : null;   // breakout WEEK open
         if (w52Low != null && wkOpen != null && wkOpen <= Number(w52Low) * 1.10) finalStatus = 'Ignore';
 
+        const emaInfo = r.mother_date ? await ema10VsMother(r.sym, r.mother_date) : null;
+
         return { ...r, timeframe: 'WEEKLY', week, is_breakout: finalStatus, sector, sector_rank: rank,
-                 '52_week_high': w52High, '52_week_low': w52Low };
+                 '52_week_high': w52High, '52_week_low': w52Low,
+                 ema_state: emaInfo ? emaInfo.state : null,
+                 ema_dist_pct: emaInfo ? emaInfo.dist : null,
+                 ema_10_val: emaInfo ? emaInfo.ema : null };
       }));
 
       // ---- save (scan_date = week-start Monday, timeframe='WEEKLY') ----
       if (data.length > 0) {
         const values = [];
         const placeholders = data.map((d, i) => {
-          const idx = i * 20;
+          const idx = i * 22;
           values.push(week, d.token, d.sym, d.mother_date, d.mother_high, d.mother_low,
             d.inside_high, d.inside_low, d.weeks_inside, d.change_pct, d.t1_pct,
             d.breakout_ts, d.breakout_time_ist, d.breakout_rvol, d.is_breakout,
-            d.sector, d.sector_rank, d['52_week_high'], d['52_week_low'], 'WEEKLY');
-          return `($${idx+1}::date,$${idx+2},$${idx+3},$${idx+4}::date,$${idx+5}::numeric,$${idx+6}::numeric,$${idx+7}::numeric,$${idx+8}::numeric,$${idx+9}::integer,$${idx+10}::numeric,$${idx+11}::numeric,$${idx+12}::timestamptz,$${idx+13},$${idx+14}::numeric,$${idx+15},$${idx+16},$${idx+17}::integer,$${idx+18}::numeric,$${idx+19}::numeric,$${idx+20})`;
+            d.sector, d.sector_rank, d['52_week_high'], d['52_week_low'], 'WEEKLY',
+            d.ema_state, d.ema_dist_pct);
+          return `($${idx+1}::date,$${idx+2},$${idx+3},$${idx+4}::date,$${idx+5}::numeric,$${idx+6}::numeric,$${idx+7}::numeric,$${idx+8}::numeric,$${idx+9}::integer,$${idx+10}::numeric,$${idx+11}::numeric,$${idx+12}::timestamptz,$${idx+13},$${idx+14}::numeric,$${idx+15},$${idx+16},$${idx+17}::integer,$${idx+18}::numeric,$${idx+19}::numeric,$${idx+20},$${idx+21},$${idx+22}::numeric)`;
         }).join(',');
 
         await db.query(`
           INSERT INTO btst_setups
-            (scan_date, token, sym, mother_date, mother_high, mother_low, inside_high, inside_low, days_inside, change_pct, t1_pct, breakout_ts, breakout_time_ist, breakout_rvol, is_breakout, sector_name, sector_rank, "52_week_high", "52_week_low", timeframe)
+            (scan_date, token, sym, mother_date, mother_high, mother_low, inside_high, inside_low, days_inside, change_pct, t1_pct, breakout_ts, breakout_time_ist, breakout_rvol, is_breakout, sector_name, sector_rank, "52_week_high", "52_week_low", timeframe, ema_state, ema_dist_pct)
           VALUES ${placeholders}
           ON CONFLICT (scan_date, token) DO UPDATE SET
             is_breakout = EXCLUDED.is_breakout,
+            ema_state = COALESCE(EXCLUDED.ema_state, btst_setups.ema_state),
+            ema_dist_pct = COALESCE(EXCLUDED.ema_dist_pct, btst_setups.ema_dist_pct),
             change_pct = COALESCE(EXCLUDED.change_pct, btst_setups.change_pct),
             t1_pct = COALESCE(EXCLUDED.t1_pct, btst_setups.t1_pct),
             breakout_rvol = COALESCE(EXCLUDED.breakout_rvol, btst_setups.breakout_rvol),

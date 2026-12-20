@@ -161,22 +161,23 @@
 
     tr:hover td { background: var(--hover-bg); }
 
-    /* EMA filter checkbox (optional, UI-only) */
-    .chk {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--text-muted);
-      cursor: pointer;
-      user-select: none;
-      white-space: nowrap;
-    }
+    .sym { font-weight: 700; color: var(--text-main); }
+
+    /* 10 EMA filter checkbox (optional, UI-only) */
+    .chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600;
+           color: var(--text-muted); cursor: pointer; user-select: none; white-space: nowrap; }
     .chk:hover { color: var(--text-main); }
     .chk input { width: 15px; height: 15px; accent-color: var(--brand); cursor: pointer; margin: 0; }
 
-    .sym { font-weight: 700; color: var(--text-main); }
+    /* Entry action cell */
+    .btn-entry { background: var(--brand); color: #fff; border: 0; border-radius: 8px;
+                 padding: 6px 10px; font-size: 11px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+    .btn-entry:hover { filter: brightness(1.08); }
+    .btn-entry:disabled { opacity: .55; cursor: not-allowed; }
+    .chip-entry { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 12px; white-space: nowrap; }
+    .chip-ok    { background: rgba(0, 184, 148, 0.15); color: var(--success); }
+    .chip-warn  { background: rgba(243, 156, 18, 0.15); color: var(--warning); }
+    .chip-bad   { background: rgba(225, 112, 85, 0.15); color: var(--danger); }
     
     .badge {
       padding: 3px 8px;
@@ -221,8 +222,7 @@
     <button class="btn btn-danger" id="stopAutoBtn" style="display: none;">🛑 Stop Auto-Trade</button>
 
     <div style="width: 1px; height: 24px; background: var(--border); margin: 0 8px;"></div>
-
-    <label class="chk" title="Checked = setups jo 10 EMA ke ABOVE hain, plus BELOW setups jo −3% tak ke hain. −3% se zyada neeche aur jinka EMA data nahi, wo hide. Unchecked = sab stocks.">
+    <label class="chk" title="Checked = setups jo 10 EMA ke ABOVE hain + BELOW setups jo −3% tak. −3% se zyada neeche aur bina EMA data wale hide. Unchecked = sab stocks.">
       <input type="checkbox" id="emaOnly"> 10 EMA filter
     </label>
 
@@ -248,10 +248,11 @@
           <th>Sector Rank</th>
           <th>mother_high</th>
           <th>days_inside</th>
+          <th>Entry</th> <!-- manual order -> Kotak (same plumbing as watchlist) -->
         </tr>
       </thead>
       <tbody id="tbody">
-        <tr><td colspan="13" style="text-align:center; padding: 40px; color: var(--text-muted);">Select a date and click Scan.</td></tr>
+        <tr><td colspan="14" style="text-align:center; padding: 40px; color: var(--text-muted);">Select a date and click Scan.</td></tr>
       </tbody>
     </table>
   </div>

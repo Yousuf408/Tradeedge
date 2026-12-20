@@ -842,6 +842,20 @@ export function registerWatchlistRoutes(app, deps) {
   const toKotakSym = s => (String(s || '').includes('-') ? String(s).toUpperCase() : `${String(s).toUpperCase()}-EQ`);
   const btstNote = e => `BTST|${e.scanDate}|${e.week || ''}|${e.motherDate || ''}`;
 
+  // ── NSE session gate (IST) ───────────────────────────────────────────
+  // Kotak's exchange adapter only serves orders during the live cash
+  // session. Anything sent outside it gets an order id back but the
+  // exchange rejects it with "Adapter is Not Ready" (seen on the Sunday
+  // 20-12-2026 21:39 IST test). So don't send at all outside the window:
+  // queue PENDING and let processWatchlistTick fire it next session.
+  const nseIsLive = () => {
+    const d = new Date(Date.now() + 5.5 * 3600 * 1000);   // UTC fields = IST wall clock
+    const day = d.getUTCDay();                            // 0=Sun … 6=Sat
+    if (day === 0 || day === 6) return false;
+    const mins = d.getUTCHours() * 60 + d.getUTCMinutes();
+    return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 30;   // 09:15–15:30 IST
+  };
+
   app.placeBtstEntry = async (username, { sym, token, ltp, qty, product, scanDate, week, motherDate } = {}) => {
     if (!username) return { ok: false, error: 'Missing user' };
     if (!sym) return { ok: false, error: 'Missing sym' };
@@ -903,6 +917,22 @@ export function registerWatchlistRoutes(app, deps) {
       return { ok: true, orderId: 'PAPER', status: 'EXECUTED', sym: kotakSym, qty: q, product: prod, price: px, rowId: ins.rows[0]?.id };
     }
 
+    // ── Market-hours gate: outside the live NSE session the Kotak exchange
+    //    adapter is down — the order would get an id and then be rejected
+    //    with "Adapter is Not Ready". Queue it as PENDING instead; the
+    //    watchlist engine fires it on the first touch of the next session.
+    if (!nseIsLive()) {
+      const ins = await db.query(
+        `INSERT INTO manual_watchlist
+           (user_id, sym, token, target_price, qty, side, product, status, note)
+         VALUES ($1,$2,$3,$4,$5,'BUY',$6,'PENDING',$7) RETURNING id`,
+        [username, kotakSym, token || null, px.toFixed(2), q, prod, note]
+      );
+      await refreshPending(username);
+      return { ok: true, queued: true, orderId: null, status: 'PENDING', sym: kotakSym, product: prod, rowId: ins.rows[0]?.id,
+               error: 'Market closed (outside Mon-Fri 09:15-15:30 IST) — queued as PENDING, fires on first touch of the next session' };
+    }
+
     const alive = await ensureKotakSession(username, db);
     if (!alive) {
       // Session dead -> queue as PENDING so the normal watchlist trigger
@@ -921,12 +951,18 @@ export function registerWatchlistRoutes(app, deps) {
     const roundTick = p => Math.round(p / 0.05) * 0.05;
     const lmtPx = +(roundTick(px * 1.003)).toFixed(2);   // buy a hair above LTP -> fills at once
 
-    // "Adapter is not ready" / stCode 1003 / 401 = the cached access token is
+    // stCode 1003 / 401 / token errors = the cached access token is
     // ALIVE IN MEMORY but the Kotak trading adapter is not serving it any more
-    // (app re-login, token expiry, or out-of-window). Our order never reached
+    // (app re-login, token expiry). Our order never reached
     // the exchange, so a forced re-login + single retry is safe (no double fill).
+    // NOTE: "Adapter is Not Ready" is NOT a token error — it means the
+    // EXCHANGE adapter is down (market closed / holiday), so it lives in
+    // MARKET_CLOSED below, not here (re-logging in cannot fix a closed market).
     const errText = r => String((r && (r.error || r.message || r.msg || r.errorMessage)) || '');
-    const DEAD_SESSION = /adapter.{0,14}not.{0,14}ready|session.{0,12}(expired|invalid|not.{0,10}active)|token.{0,12}(expired|invalid)|incorrect access token|\b1003\b|\b401\b|not logged in|stcode.{0,4}(1003|401)/i;
+    const DEAD_SESSION = /session.{0,12}(expired|invalid|not.{0,10}active)|token.{0,12}(expired|invalid)|incorrect access token|\b1003\b|\b401\b|not logged in|stcode.{0,4}(1003|401)/i;
+    // Market-closed family (exchange adapter down: weekend / after-hours /
+    // holiday): retry once as AMO, then queue PENDING — never SKIPPED.
+    const MARKET_CLOSED = /market|closed|am o|amo|session timing|outside|adapter.{0,14}not.{0,14}ready/i;
 
     let result = await placeKotakOrder(username, {
       sym: kotakSym, qty: q, side: 'BUY', price: lmtPx, type: 'LMT', product: prod
@@ -955,10 +991,25 @@ export function registerWatchlistRoutes(app, deps) {
     }
 
     // After-hours / rejection fallback → retry once as AMO (same idea as /exit)
-    if (!result.success && /market|closed|am o|amo|session timing|outside/i.test(errText(result))) {
+    if (!result.success && MARKET_CLOSED.test(errText(result))) {
       result = await placeKotakOrder(username, {
         sym: kotakSym, qty: q, side: 'BUY', price: lmtPx, type: 'LMT', product: prod, am: 'YES'
       });
+    }
+
+    // Market-closed rejection (holiday / adapter down, even after the AMO
+    // retry): do NOT kill the setup — re-queue as PENDING for next session.
+    if (!result.success && MARKET_CLOSED.test(errText(result))) {
+      const ins = await db.query(
+        `INSERT INTO manual_watchlist
+           (user_id, sym, token, target_price, qty, side, product, status, note)
+         VALUES ($1,$2,$3,$4,$5,'BUY',$6,'PENDING',$7) RETURNING id`,
+        [username, kotakSym, token || null, px.toFixed(2), q, prod, note]
+      );
+      await refreshPending(username);
+      console.warn(`⏳ [BTST Entry] ${kotakSym}: broker says market closed ("${errText(result)}") -> queued as PENDING for the next session`);
+      return { ok: true, queued: true, orderId: null, status: 'PENDING', sym: kotakSym, product: prod, rowId: ins.rows[0]?.id,
+               error: `Broker says market closed ("${errText(result)}") — queued as PENDING, fires on first touch of the next session` };
     }
 
     if (!result.success) {

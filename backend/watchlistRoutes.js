@@ -917,23 +917,45 @@ export function registerWatchlistRoutes(app, deps) {
       return { ok: true, orderId: 'PAPER', status: 'EXECUTED', sym: kotakSym, qty: q, product: prod, price: px, rowId: ins.rows[0]?.id };
     }
 
-    // ── Market-hours gate: outside the live NSE session the Kotak exchange
-    //    adapter is down — the order would get an id and then be rejected
-    //    with "Adapter is Not Ready". Queue it as PENDING instead; the
-    //    watchlist engine fires it on the first touch of the next session.
+    const roundTick = p => Math.round(p / 0.05) * 0.05;
+    const lmtPx = +(roundTick(px * 1.003)).toFixed(2);   // buy a hair above LTP -> fills at once
+    const errText = r => String((r && (r.error || r.message || r.msg || r.errorMessage)) || '');
+
+    // ── After-hours path (market closed): place as AMO straight away —
+    //    Kotak Neo's AMO window (~16:00–08:55 IST) accepts it, you get a REAL
+    //    order id now, and it sits in Kotak's book until the exchange opens.
+    //    A plain (non-AM) order here is what got rejected with
+    //    "Adapter is Not Ready". If Kotak refuses the AMO (window/product
+    //    restriction), fall back to the PENDING queue — setup never lost.
+    let result = null;
+    let amoPlaced = false;
     if (!nseIsLive()) {
-      const ins = await db.query(
-        `INSERT INTO manual_watchlist
-           (user_id, sym, token, target_price, qty, side, product, status, note)
-         VALUES ($1,$2,$3,$4,$5,'BUY',$6,'PENDING',$7) RETURNING id`,
-        [username, kotakSym, token || null, px.toFixed(2), q, prod, note]
-      );
-      await refreshPending(username);
-      return { ok: true, queued: true, orderId: null, status: 'PENDING', sym: kotakSym, product: prod, rowId: ins.rows[0]?.id,
-               error: 'Market closed (outside Mon-Fri 09:15-15:30 IST) — queued as PENDING, fires on first touch of the next session' };
+      const amoSession = await ensureKotakSession(username, db);
+      if (amoSession) {
+        result = await placeKotakOrder(username, {
+          sym: kotakSym, qty: q, side: 'BUY', price: lmtPx, type: 'LMT', product: prod, am: 'YES'
+        });
+        if (result.success) {
+          amoPlaced = true;
+          console.log(`🌙 [BTST Entry] ${kotakSym} after-hours -> AMO placed, order ${result.orderId}`);
+        } else {
+          console.warn(`🌙 [BTST Entry] AMO refused for ${kotakSym} ("${errText(result)}") -> PENDING queue`);
+        }
+      }
+      if (!amoPlaced) {
+        const ins = await db.query(
+          `INSERT INTO manual_watchlist
+             (user_id, sym, token, target_price, qty, side, product, status, note)
+           VALUES ($1,$2,$3,$4,$5,'BUY',$6,'PENDING',$7) RETURNING id`,
+          [username, kotakSym, token || null, px.toFixed(2), q, prod, note]
+        );
+        await refreshPending(username);
+        return { ok: true, queued: true, orderId: null, status: 'PENDING', sym: kotakSym, product: prod, rowId: ins.rows[0]?.id,
+                 error: `Market closed — Kotak did not accept AMO (${errText(result) || 'session down'}), queued as PENDING, fires on first touch of the next session` };
+      }
     }
 
-    const alive = await ensureKotakSession(username, db);
+    const alive = amoPlaced ? true : await ensureKotakSession(username, db);
     if (!alive) {
       // Session dead -> queue as PENDING so the normal watchlist trigger
       // (processWatchlistTick) fires it on the next tick after re-login.
@@ -948,9 +970,6 @@ export function registerWatchlistRoutes(app, deps) {
                error: 'Kotak session down — queued as PENDING, the watchlist engine will fire it on the next tick' };
     }
 
-    const roundTick = p => Math.round(p / 0.05) * 0.05;
-    const lmtPx = +(roundTick(px * 1.003)).toFixed(2);   // buy a hair above LTP -> fills at once
-
     // stCode 1003 / 401 / token errors = the cached access token is
     // ALIVE IN MEMORY but the Kotak trading adapter is not serving it any more
     // (app re-login, token expiry). Our order never reached
@@ -958,13 +977,12 @@ export function registerWatchlistRoutes(app, deps) {
     // NOTE: "Adapter is Not Ready" is NOT a token error — it means the
     // EXCHANGE adapter is down (market closed / holiday), so it lives in
     // MARKET_CLOSED below, not here (re-logging in cannot fix a closed market).
-    const errText = r => String((r && (r.error || r.message || r.msg || r.errorMessage)) || '');
     const DEAD_SESSION = /session.{0,12}(expired|invalid|not.{0,10}active)|token.{0,12}(expired|invalid)|incorrect access token|\b1003\b|\b401\b|not logged in|stcode.{0,4}(1003|401)/i;
     // Market-closed family (exchange adapter down: weekend / after-hours /
     // holiday): retry once as AMO, then queue PENDING — never SKIPPED.
     const MARKET_CLOSED = /market|closed|am o|amo|session timing|outside|adapter.{0,14}not.{0,14}ready/i;
 
-    let result = await placeKotakOrder(username, {
+    if (!result) result = await placeKotakOrder(username, {
       sym: kotakSym, qty: q, side: 'BUY', price: lmtPx, type: 'LMT', product: prod
     });
 
@@ -1048,9 +1066,10 @@ export function registerWatchlistRoutes(app, deps) {
     setTimeout(() => { syncOrderStatuses(username).catch(e => console.error('[BTST Entry] post-fill sync failed:', e.message)); }, 3000);
     setTimeout(() => { syncOrderStatuses(username).catch(() => {}); }, 15000);
 
+    const amoNote = amoPlaced ? 'AMO (after-hours) — exchange will receive it at next market open' : null;
     return { ok: true, orderId, status: 'EXECUTED', sym: kotakSym, qty: q, price: lmtPx,
-             fillPrice: fill, product: prod, rowId: ins.rows[0]?.id,
-             warning: alsoHeld ? `Heads up: ${sym} is already BUY-held today under ${alsoHeld}` : null };
+             fillPrice: fill, product: prod, rowId: ins.rows[0]?.id, amo: amoPlaced,
+             warning: [amoNote, alsoHeld ? `Heads up: ${sym} is already BUY-held today under ${alsoHeld}` : null].filter(Boolean).join(' | ') || null };
   };
 
   // ─── 6. PORTFOLIO DATA (Multi-Broker Support) ──────────────

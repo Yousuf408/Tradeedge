@@ -1,4 +1,5 @@
 
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -160,6 +161,21 @@
 
     tr:hover td { background: var(--hover-bg); }
 
+    /* EMA filter checkbox (optional, UI-only) */
+    .chk {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+    }
+    .chk:hover { color: var(--text-main); }
+    .chk input { width: 15px; height: 15px; accent-color: var(--brand); cursor: pointer; margin: 0; }
+
     .sym { font-weight: 700; color: var(--text-main); }
     
     .badge {
@@ -204,6 +220,12 @@
     <button class="btn btn-success" id="startAutoBtn">🚀 Start Auto-Trade</button>
     <button class="btn btn-danger" id="stopAutoBtn" style="display: none;">🛑 Stop Auto-Trade</button>
 
+    <div style="width: 1px; height: 24px; background: var(--border); margin: 0 8px;"></div>
+
+    <label class="chk" title="Checked = setups jo 10 EMA ke ABOVE hain, plus BELOW setups jo −3% tak ke hain. −3% se zyada neeche aur jinka EMA data nahi, wo hide. Unchecked = sab stocks.">
+      <input type="checkbox" id="emaOnly"> 10 EMA filter
+    </label>
+
     <span id="liveStatus" style="color:var(--success); font-size:12px; margin-left: auto; font-weight: 600;">🟢 Live Feed Connected</span>
   </div>
 
@@ -223,9 +245,9 @@
           <th>breakout_time</th>
           <th>is_breakout</th>
           <th>10 EMA</th> <!-- mother candle vs weekly EMA(10) -->
+          <th>Sector Rank</th>
           <th>mother_high</th>
           <th>days_inside</th>
-          <th>Sector Rank</th>
         </tr>
       </thead>
       <tbody id="tbody">

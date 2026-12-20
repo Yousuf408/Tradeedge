@@ -68,6 +68,79 @@ let liveSSE = null;
 let latestTicks = {}; 
 let motherHighMap = {}; 
 let refreshTimer = null;
+let budgetQty = {};      // token -> { qty, lev, perShare, est } computed from Budget
+let lastUiData = [];     // last rendered setup rows (for budget re-computation)
+
+// ─── 0b. BUDGET -> PER-STOCK QTY (real Kotak MTF margin) ─────
+// Budget = user capital PER STOCK. For each row we ask the backend's
+// RMS margin endpoint for qty=1 at the entry price -> userMargin per
+// share. Qty = floor(Budget / perShare). Leverage shown in the tooltip.
+// Margin API fail -> honest 25% MTF assumption, flagged in the tooltip.
+const getBudget = () => Math.max(0, Number($('tradeBudget') ? $('tradeBudget').value : 0) || 0);
+
+function sortSetups(arr) {
+  // Confirmed first, then NEAREST -> FAR from mother_high (change% desc).
+  // Applied inside render() so EVERY render path (scan, EMA toggle,
+  // entry re-render) keeps the same order.
+  const getEffectivePct = (item) => {
+    const ltp = latestTicks[item.token] ? Number(latestTicks[item.token]) : null;
+    if (ltp !== null && item.mother_high) {
+      return ((ltp - Number(item.mother_high)) / Number(item.mother_high)) * 100;
+    }
+    return item.change_pct != null ? Number(item.change_pct) : -999;
+  };
+  const isConfirmed = (item) => {
+    const ltp = latestTicks[item.token] ? Number(latestTicks[item.token]) : null;
+    if (ltp !== null) return ltp >= Number(item.mother_high);
+    return item.is_breakout === 'Yes';
+  };
+  return [...arr].sort((a, b) => {
+    const aConf = isConfirmed(a) ? 0 : 1;
+    const bConf = isConfirmed(b) ? 0 : 1;
+    if (aConf !== bConf) return aConf - bConf;
+    return getEffectivePct(b) - getEffectivePct(a);
+  });
+}
+
+function paintQty(token, info) {
+  const el = document.querySelector(`td[data-qty-token="${token}"]`);
+  if (!el) return;
+  if (!info) { el.textContent = getBudget() > 0 ? '…' : '—'; el.title = ''; return; }
+  el.textContent = info.qty;
+  el.title = info.est
+    ? `Budget ₹${getBudget()} / assumed 25% MTF margin ₹${info.perShare.toFixed(2)}/share (margin API failed)`
+    : `Budget ₹${getBudget()} / user margin ₹${info.perShare.toFixed(2)}/share → ${info.lev} leverage`;
+}
+
+async function computeBudgetQtys() {
+  const budget = getBudget();
+  const product = $('productType').value;
+  const rows = lastUiData || [];
+  if (!budget) { budgetQty = {}; rows.forEach(d => paintQty(d.token, null)); return; }
+  const queue = rows.filter(d => !budgetQty[d.token]);
+  const CONC = 4;
+  await Promise.all(Array.from({ length: Math.min(CONC, queue.length) }, async () => {
+    while (queue.length) {
+      const d = queue.shift();
+      const price = latestTicks[d.token] ? Number(latestTicks[d.token]) : Number(d.mother_high);
+      if (!(price > 0)) { paintQty(d.token, null); continue; }
+      let perShare = null, lev = null, est = false;
+      try {
+        const res = await fetch(`${API}/api/watchlist/margin`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
+          body: JSON.stringify({ sym: d.sym, qty: 1, ltp: price, product, side: 'B', token: d.token })
+        });
+        const j = await res.json();
+        if (j.success && Number(j.userMargin) > 0) { perShare = Number(j.userMargin); lev = j.leverage; }
+      } catch (e) {}
+      if (!perShare) { perShare = price * 0.25; lev = '4.0x'; est = true; }
+      const qty = Math.max(1, Math.floor(budget / perShare));
+      budgetQty[d.token] = { qty, lev, perShare, est, price };
+      paintQty(d.token, budgetQty[d.token]);
+    }
+  }));
+}
 
 // Set default date on load
 $('scanDate').value = getLastWorkingDay();
@@ -164,7 +237,7 @@ async function runScan(isAutoRefresh = false) {
   const date = $('scanDate').value;
   
   if (!isAutoRefresh) {
-    $('tbody').innerHTML = `<tr><td colspan="14" style="text-align:center; padding: 20px; color: var(--text-muted);">Scanning ${date}... (this may take a few seconds)</td></tr>`;
+    $('tbody').innerHTML = `<tr><td colspan="15" style="text-align:center; padding: 20px; color: var(--text-muted);">Scanning ${date}... (this may take a few seconds)</td></tr>`;
     if ($('stopAutoBtn').style.display === 'inline-flex') {
         $('stopAutoBtn').click();
     }
@@ -240,7 +313,8 @@ async function runScan(isAutoRefresh = false) {
 
     if (!isAutoRefresh && scanData.length > 0 && $('tradeMode').value === 'PAPER') {
     const stocksToTrade = scanData.filter(d => d.is_breakout !== 'Yes' && d.is_breakout !== 'Ignore').map(d => ({
-  sym: d.sym, token: d.token, mother_high: d.mother_high, sector: d.sector
+  sym: d.sym, token: d.token, mother_high: d.mother_high, sector: d.sector,
+  qty: (budgetQty[d.token] && budgetQty[d.token].qty) || null
    }));
       
       if (stocksToTrade.length > 0 && $('startAutoBtn').style.display !== 'none') {
@@ -250,7 +324,7 @@ async function runScan(isAutoRefresh = false) {
     
   } catch (e) {
     if (!isAutoRefresh) {
-      $('tbody').innerHTML = `<tr><td colspan="14" style="text-align:center; padding: 20px; color: var(--danger);">Error: ${e.message}</td></tr>`;
+      $('tbody').innerHTML = `<tr><td colspan="15" style="text-align:center; padding: 20px; color: var(--danger);">Error: ${e.message}</td></tr>`;
     }
   }
 }
@@ -292,7 +366,9 @@ function entryCell(d) {
 function render({ data, totalScanned, isLive, scanMs }) {
   const beforeEma = (data || []).length;
   data = (data || []).filter(emaPass);
+  data = sortSetups(data);                     // nearest -> far change% on EVERY render path
   const emaHidden = beforeEma - data.length;   // rows hidden ONLY by the EMA checkbox
+  lastUiData = data;
   const broke = data.filter(d => d.breakout_ts != null).length;
   
   // Confirmed: Count how many are currently above mother_high using live price or DB flag
@@ -326,7 +402,7 @@ function render({ data, totalScanned, isLive, scanMs }) {
   `;
 
   if (!data.length) {
-    $('tbody').innerHTML = `<tr><td colspan="14" style="text-align:center; padding: 40px; color: var(--text-muted);">No setups found for this date.</td></tr>`;
+    $('tbody').innerHTML = `<tr><td colspan="15" style="text-align:center; padding: 40px; color: var(--text-muted);">No setups found for this date.</td></tr>`;
     return;
   }
 
@@ -377,6 +453,7 @@ function render({ data, totalScanned, isLive, scanMs }) {
       <td><strong>${d.sector || '—'}</strong> (${d.sector_rank || '—'})</td>
       <td>₹${fmt(d.mother_high)}</td>
       <td>${d.days_inside}</td>
+      <td class="qty-cell" data-qty-token="${d.token}" style="font-weight:700;">${budgetQty[d.token] ? budgetQty[d.token].qty : (getBudget() > 0 ? '…' : '—')}</td>
       <td>${entryCell(d)}</td>
     </tr>`;
   }).join('');
@@ -394,6 +471,8 @@ function render({ data, totalScanned, isLive, scanMs }) {
       motherHighMap[token].changePctEl = tr.querySelector('.change-pct-cell');
     }
   });
+
+  computeBudgetQtys();   // fill the Qty column from Budget (cached per token)
 }
 
 // ─── 5. AUTO-TRADE CONTROLS ───────────────────────────────
@@ -416,7 +495,8 @@ $('startAutoBtn').addEventListener('click', async () => {
     sym: d.sym,
     token: d.token,
     mother_high: d.mother_high,
-    sector: d.sector
+    sector: d.sector,
+    qty: (budgetQty[d.token] && budgetQty[d.token].qty) || null   // budget-computed qty
   }));
 
   if (stocksToTrade.length === 0) {
@@ -434,7 +514,7 @@ $('startAutoBtn').addEventListener('click', async () => {
       body: JSON.stringify({
         userId: getUserId(),
         stocks: stocksToTrade,
-        config: { tradeMode: mode, productType: product, qty: qty }
+        config: { tradeMode: mode, productType: product, qty: qty, budget: getBudget() }
       })
     });
     
@@ -496,7 +576,9 @@ async function placeBtstEntry(token, btn) {
   const d = btstRows[String(token)];
   if (!d) return alert('Setup row not found — please rescan.');
   const live = latestTicks[token] ? Number(latestTicks[token]) : Number(d.ltp || 0);
-  const qty  = parseInt($('tradeQty').value) || 1;
+  // Budget mode -> the SAME qty the Qty column shows; else manual Qty input.
+  const qty  = (getBudget() > 0 && budgetQty[token]) ? budgetQty[token].qty
+             : (parseInt($('tradeQty').value) || 1);
   const product = $('productType').value;
 
   if (!confirm(`🎯 REAL ENTRY → Kotak\n\n${d.sym}\nSide: BUY\nQty: ${qty}  |  Product: ${product}${product === 'MIS' ? '\n⚠️ MIS intraday hai — broker ~3:25 pm auto square-off kar dega.\nBTST ke liye MTF/CNC chahiye. OK dabao to MIS hi jayega.' : ''}\nOrder type: LIMIT ~${live ? '₹' + live.toFixed(2) : 'LTP'} (execute-on-touch, like the watchlist)\nSetup: mother ${d.mother_date} @ ₹${d.mother_high}\n\nConfirm?`)) return;
@@ -546,6 +628,19 @@ try {
 } catch (e) {}
 $('productType').addEventListener('change', () => {
   try { localStorage.setItem('ta_btst_product', $('productType').value); } catch (e) {}
+  budgetQty = {};   // margin/leverage depends on product -> recompute Qty column
+  render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
+});
+
+// Budget (user capital per stock) persisted like the product choice.
+try {
+  const savedBudget = localStorage.getItem('ta_btst_budget');
+  if (savedBudget && Number(savedBudget) > 0) $('tradeBudget').value = savedBudget;
+} catch (e) {}
+$('tradeBudget').addEventListener('change', () => {
+  try { localStorage.setItem('ta_btst_budget', $('tradeBudget').value); } catch (e) {}
+  budgetQty = {};
+  render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
 });
 
 $('scanDate').addEventListener('change', () => runScan(false));

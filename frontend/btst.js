@@ -62,6 +62,8 @@ const formatDateTimeNoSec = (ts) => {
 };
 
 let scanData = [];
+let todayEntries = {};   // SYM -> { status, order_id } for today's manual BTST entries
+let btstRows = {};       // token -> { sym, mother_high, mother_date } (for the Entry button)
 let liveSSE = null;
 let latestTicks = {}; 
 let motherHighMap = {}; 
@@ -162,7 +164,7 @@ async function runScan(isAutoRefresh = false) {
   const date = $('scanDate').value;
   
   if (!isAutoRefresh) {
-    $('tbody').innerHTML = `<tr><td colspan="13" style="text-align:center; padding: 20px; color: var(--text-muted);">Scanning ${date}... (this may take a few seconds)</td></tr>`;
+    $('tbody').innerHTML = `<tr><td colspan="14" style="text-align:center; padding: 20px; color: var(--text-muted);">Scanning ${date}... (this may take a few seconds)</td></tr>`;
     if ($('stopAutoBtn').style.display === 'inline-flex') {
         $('stopAutoBtn').click();
     }
@@ -225,6 +227,9 @@ async function runScan(isAutoRefresh = false) {
       return getEffectivePct(b) - getEffectivePct(a);
     });
 
+    // Entry chips reflect today's real orders -> pull them before rendering
+    await loadTodayEntries();
+
     // Render only the filtered & sorted setups
     render({ 
       data: uiData, 
@@ -245,7 +250,7 @@ async function runScan(isAutoRefresh = false) {
     
   } catch (e) {
     if (!isAutoRefresh) {
-      $('tbody').innerHTML = `<tr><td colspan="13" style="text-align:center; padding: 20px; color: var(--danger);">Error: ${e.message}</td></tr>`;
+      $('tbody').innerHTML = `<tr><td colspan="14" style="text-align:center; padding: 20px; color: var(--danger);">Error: ${e.message}</td></tr>`;
     }
   }
 }
@@ -253,18 +258,32 @@ async function runScan(isAutoRefresh = false) {
 // ─── 4. RENDER UI ─────────────────────────────────────────
 // Optional UI-only filter (checkbox #emaOnly). Backend untouched.
 //   OFF  -> every stock (current behaviour)
-//   ON   -> ema_state 'Above'                      -> keep
-//           ema_state 'Below' & dist <= 3%         -> keep
-//           ema_state 'Below' & dist > 3%          -> hide
-//           ema_state null / no EMA data           -> hide (status unknown)
-// NOTE: ema_dist_pct comes back from the API as an absolute value, so the
-// direction lives in ema_state — we do NOT assume a sign on dist.
+//   ON   -> ema_state 'Above'                 -> keep
+//           ema_state 'Below' & dist <= 3%    -> keep
+//           ema_state 'Below' & dist > 3%     -> hide
+//           no EMA data (ema_state null)      -> hide (status unknown)
+// ema_dist_pct is an ABSOLUTE value from the API (direction lives in
+// ema_state), so we compare dist and never assume a sign.
 function emaPass(d) {
   const cb = $('emaOnly');
   if (!cb || !cb.checked) return true;
   if (!d.ema_state) return false;
   if (d.ema_state === 'Above') return true;
   return Number(d.ema_dist_pct) <= 3;
+}
+
+// Action column: one button per setup -> POST /api/btst/entry -> Kotak.
+function entryCell(d) {
+  const key = String(d.sym || '').toUpperCase();
+  const e = todayEntries[key];
+  if (e && (e.status === 'EXECUTED' || e.status === 'OPEN' || e.status === 'FILLED')) {
+    return e.order_id === 'PAPER'
+      ? `<span class="chip-entry chip-warn">📝 Paper</span>`
+      : `<span class="chip-entry chip-ok">✅ #${e.order_id}</span>`;
+  }
+  if (e && e.status === 'PENDING')  return `<span class="chip-entry chip-warn">⏳ Queued</span>`;
+  if (e && e.status === 'SKIPPED')  return `<span class="chip-entry chip-bad">❌ Rejected</span>`;
+  return `<button class="btn-entry" data-entry-token="${d.token}">🎯 Entry</button>`;
 }
 
 function render({ data, totalScanned, isLive, scanMs }) {
@@ -304,11 +323,7 @@ function render({ data, totalScanned, isLive, scanMs }) {
   `;
 
   if (!data.length) {
-    $('tbody').innerHTML = `<tr><td colspan="13" style="text-align:center; padding: 40px; color: var(--text-muted);">${
-      (scanData && scanData.length)
-        ? `No setups pass the 10 EMA filter — uncheck “10 EMA filter” to see all stocks.`
-        : `No setups found for this date.`
-    }</td></tr>`;
+    $('tbody').innerHTML = `<tr><td colspan="14" style="text-align:center; padding: 40px; color: var(--text-muted);">No setups found for this date.</td></tr>`;
     return;
   }
 
@@ -359,8 +374,13 @@ function render({ data, totalScanned, isLive, scanMs }) {
       <td><strong>${d.sector || '—'}</strong> (${d.sector_rank || '—'})</td>
       <td>₹${fmt(d.mother_high)}</td>
       <td>${d.days_inside}</td>
+      <td>${entryCell(d)}</td>
     </tr>`;
   }).join('');
+
+  // Keep a token -> setup map so the Entry button can send the right details.
+  btstRows = {};
+  (data || []).forEach(d => { btstRows[String(d.token)] = d; });
 
   document.querySelectorAll('#tbody tr').forEach(tr => {
     const token = tr.dataset.token;
@@ -447,6 +467,67 @@ $('stopAutoBtn').addEventListener('click', async () => {
   } catch (err) {
     alert('Failed to stop Auto-Trade: ' + err.message);
   }
+});
+
+// ─── 5b. MANUAL ENTRY -> KOTAK (reuses watchlist engine) ────
+async function loadTodayEntries() {
+  try {
+    const res = await fetch(`${API}/api/btst/entries?userId=${encodeURIComponent(getUserId())}`, {
+      headers: { Authorization: 'Bearer ' + getToken() }
+    });
+    const json = await res.json();
+    if (json.success) {
+      todayEntries = {};
+      json.data.forEach(r => {
+        const key = String(r.sym || '').toUpperCase().replace(/-EQ$/, '');
+        // newest row wins (query is ordered created_at DESC)
+        if (!todayEntries[key]) todayEntries[key] = r;
+      });
+    }
+  } catch (e) { console.warn('entries load skipped:', e.message); }
+}
+
+async function placeBtstEntry(token, btn) {
+  const d = btstRows[String(token)];
+  if (!d) return alert('Setup row not found — please rescan.');
+  const live = latestTicks[token] ? Number(latestTicks[token]) : Number(d.ltp || 0);
+  const qty  = parseInt($('tradeQty').value) || 1;
+  const product = $('productType').value;
+
+  if (!confirm(`🎯 REAL ENTRY → Kotak\n\n${d.sym}\nSide: BUY\nQty: ${qty}  |  Product: ${product}\nOrder type: LIMIT ~${live ? '₹' + live.toFixed(2) : 'LTP'} (execute-on-touch, like the watchlist)\nSetup: mother ${d.mother_date} @ ₹${d.mother_high}\n\nConfirm?`)) return;
+
+  btn.disabled = true; btn.textContent = 'Placing…';
+  try {
+    const res = await fetch(`${API}/api/btst/entry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
+      body: JSON.stringify({
+        userId: getUserId(), sym: d.sym, token: d.token, qty, product,
+        ltp: live > 0 ? live : null,
+        scanDate: $('scanDate').value, motherDate: d.mother_date
+      })
+    });
+    const json = await res.json();
+    if (json.ok) {
+      alert(json.queued
+        ? `⏳ Order queued as PENDING (Kotak session down).\n${json.error || ''}`
+        : `✅ Order placed on Kotak.\nOrder ID: ${json.orderId}\n${json.qty} x ${json.sym} @ ₹${json.price}`);
+      await loadTodayEntries();
+      render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
+    } else {
+      alert('❌ ' + (json.error || 'Order failed'));
+      await loadTodayEntries();
+      render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
+    }
+  } catch (err) {
+    alert('❌ Request failed: ' + err.message);
+    btn.disabled = false; btn.textContent = '🎯 Entry';
+  }
+}
+
+document.addEventListener('click', (ev) => {
+  const btn = ev.target.closest('[data-entry-token]');
+  if (btn) placeBtstEntry(btn.dataset.entryToken, btn);
 });
 
 // ─── 6. INIT & EVENTS ─────────────────────────────────────

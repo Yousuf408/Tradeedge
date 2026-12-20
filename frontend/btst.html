@@ -217,7 +217,8 @@
       <option value="MTF" selected>MTF (default)</option>
     </select>
 
-    <input type="number" id="tradeQty" value="1" min="1" placeholder="Qty" style="width: 80px;" title="Quantity per trade">
+    <input type="number" id="tradeBudget" min="0" step="500" placeholder="Budget ₹ / stock" style="width: 150px;" title="User capital per stock. Per-stock Qty = Budget / Kotak real MTF margin per share (leverage) — shown in the Qty column and used for every order. 0 = use manual Qty.">
+    <input type="number" id="tradeQty" value="1" min="1" placeholder="Qty" style="width: 70px;" title="Fallback qty per trade (used only when Budget is 0/empty)">
 
     <button class="btn btn-success" id="startAutoBtn">🚀 Start Auto-Trade</button>
     <button class="btn btn-danger" id="stopAutoBtn" style="display: none;">🛑 Stop Auto-Trade</button>
@@ -249,11 +250,12 @@
           <th>Sector Rank</th>
           <th>mother_high</th>
           <th>days_inside</th>
+          <th>Qty</th>
           <th>Entry</th> <!-- manual order -> Kotak (same plumbing as watchlist) -->
         </tr>
       </thead>
       <tbody id="tbody">
-        <tr><td colspan="14" style="text-align:center; padding: 40px; color: var(--text-muted);">Select a date and click Scan.</td></tr>
+        <tr><td colspan="15" style="text-align:center; padding: 40px; color: var(--text-muted);">Select a date and click Scan.</td></tr>
       </tbody>
     </table>
   </div>

@@ -251,7 +251,26 @@ async function runScan(isAutoRefresh = false) {
 }
 
 // ─── 4. RENDER UI ─────────────────────────────────────────
+// Optional UI-only filter (checkbox #emaOnly). Backend untouched.
+//   OFF  -> every stock (current behaviour)
+//   ON   -> ema_state 'Above'                      -> keep
+//           ema_state 'Below' & dist <= 3%         -> keep
+//           ema_state 'Below' & dist > 3%          -> hide
+//           ema_state null / no EMA data           -> hide (status unknown)
+// NOTE: ema_dist_pct comes back from the API as an absolute value, so the
+// direction lives in ema_state — we do NOT assume a sign on dist.
+function emaPass(d) {
+  const cb = $('emaOnly');
+  if (!cb || !cb.checked) return true;
+  if (!d.ema_state) return false;
+  if (d.ema_state === 'Above') return true;
+  return Number(d.ema_dist_pct) <= 3;
+}
+
 function render({ data, totalScanned, isLive, scanMs }) {
+  const beforeEma = (data || []).length;
+  data = (data || []).filter(emaPass);
+  const emaHidden = beforeEma - data.length;   // rows hidden ONLY by the EMA checkbox
   const broke = data.filter(d => d.breakout_ts != null).length;
   
   // Confirmed: Count how many are currently above mother_high using live price or DB flag
@@ -277,7 +296,7 @@ function render({ data, totalScanned, isLive, scanMs }) {
   const avgChg = validChg ? (sumChg / validChg) : 0;
 
   $('summary').innerHTML = `
-    <div class="card"><div class="card-label">Total Setups</div><div class="card-val">${totalScanned || data.length}</div></div>
+    <div class="card"><div class="card-label">Total Setups${emaHidden ? ' <span style="font-size:10px;color:var(--text-muted);font-weight:600;">(EMA filter: ' + emaHidden + ' hidden)</span>' : ''}</div><div class="card-val">${totalScanned || data.length}</div></div>
     <div class="card"><div class="card-label">Intraday Breakouts</div><div class="card-val" style="color: var(--warning)">${broke}</div></div>
     <div class="card"><div class="card-label">Confirmed (Close)</div><div class="card-val" style="color: var(--success)">${confirmed}</div></div>
     <div class="card"><div class="card-label">Avg Change %</div><div class="card-val ${pctClass(avgChg)}">${validChg ? avgChg.toFixed(2) : '0.00'}%</div></div>
@@ -285,7 +304,11 @@ function render({ data, totalScanned, isLive, scanMs }) {
   `;
 
   if (!data.length) {
-    $('tbody').innerHTML = `<tr><td colspan="13" style="text-align:center; padding: 40px; color: var(--text-muted);">No setups found for this date.</td></tr>`;
+    $('tbody').innerHTML = `<tr><td colspan="13" style="text-align:center; padding: 40px; color: var(--text-muted);">${
+      (scanData && scanData.length)
+        ? `No setups pass the 10 EMA filter — uncheck “10 EMA filter” to see all stocks.`
+        : `No setups found for this date.`
+    }</td></tr>`;
     return;
   }
 
@@ -333,9 +356,9 @@ function render({ data, totalScanned, isLive, scanMs }) {
       <td>${formatDateTimeNoSec(d.breakout_ts)}</td>
       <td class="action-cell">${badge}</td>
       <td>${d.ema_state ? `<span class="${d.ema_state === 'Above' ? 'pos' : 'neg'}" style="font-weight:700;">${d.ema_state}</span> <span style="color: var(--text-muted);">${d.ema_dist_pct != null ? d.ema_dist_pct + '%' : '—'}</span>` : '—'}</td>
+      <td><strong>${d.sector || '—'}</strong> (${d.sector_rank || '—'})</td>
       <td>₹${fmt(d.mother_high)}</td>
       <td>${d.days_inside}</td>
-      <td><strong>${d.sector || '—'}</strong> (${d.sector_rank || '—'})</td>
     </tr>`;
   }).join('');
 
@@ -428,6 +451,17 @@ $('stopAutoBtn').addEventListener('click', async () => {
 
 // ─── 6. INIT & EVENTS ─────────────────────────────────────
 $('scanDate').addEventListener('change', () => runScan(false));
+
+// 10 EMA filter is UI-only: re-render from cached scan data, no API call.
+$('emaOnly').addEventListener('change', () => {
+  if (!scanData || !scanData.length) return;
+  render({
+    data: scanData.filter(d => d.is_breakout !== 'Ignore'),
+    totalScanned: scanData.length,
+    isLive: true,
+    scanMs: '—'
+  });
+});
 
 window.addEventListener('load', () => {
   startSSE(); 

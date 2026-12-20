@@ -282,8 +282,11 @@ function entryCell(d) {
       : `<span class="chip-entry chip-ok">✅ #${e.order_id}</span>`;
   }
   if (e && e.status === 'PENDING')  return `<span class="chip-entry chip-warn">⏳ Queued</span>`;
-  if (e && e.status === 'SKIPPED')  return `<span class="chip-entry chip-bad">❌ Rejected</span>`;
-  return `<button class="btn-entry" data-entry-token="${d.token}">🎯 Entry</button>`;
+  // SKIPPED / REJECTED / CANCELLED = dead row -> allow a retry click, with the
+  // broker reason in the tooltip (a dead Kotak session must not lock the setup)
+  const dead = e && ['SKIPPED', 'REJECTED', 'CANCELLED'].includes(e.status);
+  return `<button class="btn-entry${dead ? ' btn-retry' : ''}" data-entry-token="${d.token}"
+          ${dead ? `title="Previous attempt failed: ${e.rej_reason || 'order rejected'} — click to retry"` : ''}>${dead ? '🔁 Retry' : '🎯 Entry'}</button>`;
 }
 
 function render({ data, totalScanned, isLive, scanMs }) {
@@ -477,11 +480,13 @@ async function loadTodayEntries() {
     });
     const json = await res.json();
     if (json.success) {
+      const LIVE = ['EXECUTED', 'OPEN', 'FILLED', 'PENDING'];
       todayEntries = {};
       json.data.forEach(r => {
         const key = String(r.sym || '').toUpperCase().replace(/-EQ$/, '');
-        // newest row wins (query is ordered created_at DESC)
-        if (!todayEntries[key]) todayEntries[key] = r;
+        // live row wins over a dead/rejected one; otherwise newest wins
+        const cur = todayEntries[key];
+        if (!cur || (!LIVE.includes(cur.status) && LIVE.includes(r.status))) todayEntries[key] = r;
       });
     }
   } catch (e) { console.warn('entries load skipped:', e.message); }
@@ -494,7 +499,7 @@ async function placeBtstEntry(token, btn) {
   const qty  = parseInt($('tradeQty').value) || 1;
   const product = $('productType').value;
 
-  if (!confirm(`🎯 REAL ENTRY → Kotak\n\n${d.sym}\nSide: BUY\nQty: ${qty}  |  Product: ${product}\nOrder type: LIMIT ~${live ? '₹' + live.toFixed(2) : 'LTP'} (execute-on-touch, like the watchlist)\nSetup: mother ${d.mother_date} @ ₹${d.mother_high}\n\nConfirm?`)) return;
+  if (!confirm(`🎯 REAL ENTRY → Kotak\n\n${d.sym}\nSide: BUY\nQty: ${qty}  |  Product: ${product}${product === 'MIS' ? '\n⚠️ MIS intraday hai — broker ~3:25 pm auto square-off kar dega.\nBTST ke liye MTF/CNC chahiye. OK dabao to MIS hi jayega.' : ''}\nOrder type: LIMIT ~${live ? '₹' + live.toFixed(2) : 'LTP'} (execute-on-touch, like the watchlist)\nSetup: mother ${d.mother_date} @ ₹${d.mother_high}\n\nConfirm?`)) return;
 
   btn.disabled = true; btn.textContent = 'Placing…';
   try {
@@ -511,7 +516,8 @@ async function placeBtstEntry(token, btn) {
     if (json.ok) {
       alert(json.queued
         ? `⏳ Order queued as PENDING (Kotak session down).\n${json.error || ''}`
-        : `✅ Order placed on Kotak.\nOrder ID: ${json.orderId}\n${json.qty} x ${json.sym} @ ₹${json.price}`);
+        : `✅ Order placed on Kotak.\nOrder ID: ${json.orderId}\n${json.qty} x ${json.sym} (${json.product}) @ ₹${json.price}${json.warning ? '\n\n⚠️ ' + json.warning : ''}`);
+      if (json.warning && !json.queued) console.warn('⚠️ [BTST Entry]', json.warning);
       await loadTodayEntries();
       render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
     } else {

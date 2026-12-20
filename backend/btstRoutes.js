@@ -326,6 +326,52 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
     res.json({ success: true });
   });
 
+  // ---------------------------------------------------------------- MANUAL ENTRY
+  // "🎯 Entry" button on the BTST page. Delegates everything to the watchlist
+  // engine's Kotak plumbing (app.placeBtstEntry, registered by watchlistRoutes)
+  // so there is exactly ONE place in the app that talks to the broker.
+  router.post('/entry', async (req, res) => {
+    try {
+      const userId = String(req.body?.userId || req.user?.username || '').trim();
+      const { sym, token, qty, product, ltp, scanDate, week, motherDate } = req.body || {};
+      if (!userId) return res.status(400).json({ success: false, error: 'Missing userId' });
+      if (!sym) return res.status(400).json({ success: false, error: 'Missing sym' });
+      if (typeof app.placeBtstEntry !== 'function') {
+        return res.status(503).json({ success: false, error: 'Broker entry helper not registered (watchlistRoutes not loaded)' });
+      }
+
+      const out = await app.placeBtstEntry(userId, {
+        sym, token, qty, product,
+        ltp: Number(ltp) > 0 ? Number(ltp) : null,   // server-side LTP fallback below
+        scanDate, week, motherDate
+      });
+      return res.status(out.ok ? 200 : 400).json(out);
+    } catch (err) {
+      console.error('BTST entry error:', err.message);
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // Today's BTST-tagged entries -> so the Action column can show "✅ #order"
+  // instead of a second BUY button (same rows the watchlist page uses).
+  router.get('/entries', async (req, res) => {
+    try {
+      const userId = String(req.query.userId || req.user?.username || '').trim();
+      if (!userId) return res.status(400).json({ success: false, error: 'Missing userId' });
+      const { rows } = await db.query(
+        `SELECT sym, token, qty, product, status, order_id, fill_price, executed_at, note
+           FROM manual_watchlist
+          WHERE user_id = $1 AND note LIKE 'BTST|%'
+            AND created_at::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+          ORDER BY created_at DESC LIMIT 300`,
+        [userId]
+      );
+      res.json({ success: true, data: rows });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
   // ---------------------------------------------------------------- LIVE
   // Arming: weekly setup -> confirm on a 5m close above the WEEKLY mother high.
   app.processBtst5mClose = (token, close, high) => {

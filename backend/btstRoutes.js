@@ -418,7 +418,7 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
 
       if (config.tradeMode === 'REAL') {
         console.log(`💸 [SWING] REAL: ${stock.sym} @ ₹${entry} (SL ${pos.sl} / T1 ${pos.target})`);
-        placeOrder(userId, { sym: stock.sym, qty: pos.qty, side: 'BUY', price: 0, type: 'MKT', product: config.productType || 'CNC' }).catch(console.error);
+        placeOrder(userId, { sym: stock.sym, qty: pos.qty, side: 'BUY', price: 0, type: 'MKT', product: config.productType || 'MTF' }).catch(console.error);
       } else {
         console.log(`📝 [SWING] PAPER: ${pos.qty} x ${stock.sym} @ ₹${entry} (SL ${pos.sl} / T1 ${pos.target})`);
       }
@@ -447,7 +447,7 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
         console.log(`🤖 SWING ${pos.sym}: Exited ₹${price} (${pos.reason})`);
         const cfg = activeTraders.get(pos.userId)?.config;
         if (cfg?.tradeMode === 'REAL') {
-          placeOrder(pos.userId, { sym: pos.sym, qty: pos.qty, side: 'SELL', price: 0, type: 'MKT', product: cfg.productType || 'CNC' }).catch(console.error);
+          placeOrder(pos.userId, { sym: pos.sym, qty: pos.qty, side: 'SELL', price: 0, type: 'MKT', product: cfg.productType || 'MTF' }).catch(console.error);
         }
       }
     }

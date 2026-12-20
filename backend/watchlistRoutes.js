@@ -831,6 +831,131 @@ export function registerWatchlistRoutes(app, deps) {
     }
   };
 
+  // ─── 5b. BTST MANUAL ENTRY (used by /api/btst/entry) ────────
+  // Places an entry for a BTST setup through the SAME Kotak plumbing the
+  // watchlist engine uses: getBroker + ensureKotakSession + execute-on-touch
+  // LIMIT (±0.3% beyond LTP, 0.05 tick) + computeBudgets + manual_watchlist
+  // row + syncOrderStatuses. That means the position shows up in the watchlist
+  // page, /exit square-off, budget and portfolio with ZERO extra code.
+  // Exposed on `app` (same style as app.processWatchlistTick) so btstRoutes.js
+  // can call it without importing this file's internals.
+  const toKotakSym = s => (String(s || '').includes('-') ? String(s).toUpperCase() : `${String(s).toUpperCase()}-EQ`);
+  const btstNote = e => `BTST|${e.scanDate}|${e.week || ''}|${e.motherDate || ''}`;
+
+  app.placeBtstEntry = async (username, { sym, token, ltp, qty, product, scanDate, week, motherDate } = {}) => {
+    if (!username) return { ok: false, error: 'Missing user' };
+    if (!sym) return { ok: false, error: 'Missing sym' };
+    const px = Number(ltp) > 0 ? Number(ltp) : Number(0);
+    if (!(px > 0)) return { ok: false, error: 'No live LTP yet — open the market feed / use a limit price' };
+
+    const q = Math.floor(Number(qty) || 1);
+    if (!(q > 0)) return { ok: false, error: 'Qty must be >= 1' };
+
+    const validProducts = ['CNC', 'MIS', 'MTF'];
+    const prod = validProducts.includes(String(product || '').toUpperCase()) ? String(product).toUpperCase() : 'CNC';
+    const kotakSym = toKotakSym(sym);
+    const note = btstNote({ scanDate, week, motherDate });
+
+    // ── dedup: never fire a second BUY when one is already live ──
+    const { rows: dup } = await db.query(
+      `SELECT id, status, order_id FROM manual_watchlist
+       WHERE user_id = $1 AND (sym = $2 OR UPPER(sym) = UPPER($3))
+         AND UPPER(side) = 'BUY' AND product = $4
+         AND (status IN ('PENDING','EXECUTING','EXECUTED','OPEN','FILLED')
+              OR created_at::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date)
+       ORDER BY created_at DESC LIMIT 1`,
+      [username, kotakSym, String(sym).toUpperCase(), prod]
+    );
+    if (dup[0]) {
+      return { ok: false, error: `Already placed for ${sym} (${prod}) today — status ${dup[0].status}${dup[0].order_id && dup[0].order_id !== 'PAPER' ? ', order #' + dup[0].order_id : ''}`, orderId: dup[0].order_id };
+    }
+
+    const broker = await getBroker(username);
+    if (broker !== 'kotak' && broker !== 'paper') {
+      return { ok: false, error: `Active broker is "${broker}" — BTST manual entry is wired for Kotak only` };
+    }
+
+    // paper user -> log a paper row, never touch the broker
+    if (broker === 'paper') {
+      const ins = await db.query(
+        `INSERT INTO manual_watchlist
+           (user_id, sym, token, target_price, qty, side, product, status,
+            order_id, executed_at, user_margin, broker_margin, total_value,
+            fill_price, broker_status, note)
+         VALUES ($1,$2,$3,$4,$5,'BUY',$6,'EXECUTED','PAPER',NOW(),0,0,$7,$4,'paper',$8) RETURNING id`,
+        [username, kotakSym, token || null, px.toFixed(2), q, prod, (q * px).toFixed(2), note]
+      );
+      return { ok: true, orderId: 'PAPER', status: 'EXECUTED', sym: kotakSym, qty: q, product: prod, price: px, rowId: ins.rows[0]?.id };
+    }
+
+    const alive = await ensureKotakSession(username, db);
+    if (!alive) {
+      // Session dead -> queue as PENDING so the normal watchlist trigger
+      // (processWatchlistTick) fires it on the next tick after re-login.
+      const ins = await db.query(
+        `INSERT INTO manual_watchlist
+           (user_id, sym, token, target_price, qty, side, product, status, note)
+         VALUES ($1,$2,$3,$4,$5,'BUY',$6,'PENDING',$7) RETURNING id`,
+        [username, kotakSym, token || null, px.toFixed(2), q, prod, note]
+      );
+      await refreshPending(username);
+      return { ok: true, queued: true, orderId: null, status: 'PENDING', sym: kotakSym, rowId: ins.rows[0]?.id,
+               error: 'Kotak session down — queued as PENDING, the watchlist engine will fire it on the next tick' };
+    }
+
+    const roundTick = p => Math.round(p / 0.05) * 0.05;
+    const lmtPx = +(roundTick(px * 1.003)).toFixed(2);   // buy a hair above LTP -> fills at once
+
+    let result = await placeKotakOrder(username, {
+      sym: kotakSym, qty: q, side: 'BUY', price: lmtPx, type: 'LMT', product: prod
+    });
+    // After-hours / rejection fallback → retry once as AMO (same idea as /exit)
+    if (!result.success && /market|closed|am o|amo|session|outside/i.test(String(result.error || ''))) {
+      result = await placeKotakOrder(username, {
+        sym: kotakSym, qty: q, side: 'BUY', price: lmtPx, type: 'LMT', product: prod, am: 'YES'
+      });
+    }
+
+    if (!result.success) {
+      const ins = await db.query(
+        `INSERT INTO manual_watchlist
+           (user_id, sym, token, target_price, qty, side, product, status,
+            executed_at, user_margin, broker_margin, total_value, broker_status, note)
+         VALUES ($1,$2,$3,$4,$5,'BUY',$6,'SKIPPED',NOW(),0,0,$7,'rejected',$8) RETURNING id`,
+        [username, kotakSym, token || null, px.toFixed(2), q, prod, (q * px).toFixed(2), note]
+      );
+      console.error(`❌ [BTST Entry] ${username} ${kotakSym} rejected:`, result.error);
+      return { ok: false, error: result.error || 'Order rejected by broker', sym: kotakSym, rowId: ins.rows[0]?.id };
+    }
+
+    const orderId = String(result.orderId || '');
+    const fill = Number(result.avgPrice) > 0 ? result.avgPrice : null;
+    const totalValue = (q * (fill || lmtPx));
+    let userMargin = 0, brokerMargin = 0;
+    try {
+      const b = await computeBudgets(username, 'kotak', kotakSym, q, fill || lmtPx, prod, 'BUY');
+      userMargin = Number(b.userMargin || 0); brokerMargin = Number(b.brokerMargin || 0);
+    } catch (e) { /* margin is cosmetic here — engine recomputes on fill */ }
+
+    const ins = await db.query(
+      `INSERT INTO manual_watchlist
+         (user_id, sym, token, target_price, qty, side, product, status,
+          order_id, executed_at, user_margin, broker_margin, total_value,
+          fill_price, broker_status, note)
+       VALUES ($1,$2,$3,$4,$5,'BUY',$6,'EXECUTED',$7,NOW(),$8,$9,$10,$11,'put order sent',$12) RETURNING id`,
+      [username, kotakSym, token || null, lmtPx, q, prod, orderId,
+       userMargin.toFixed(2), brokerMargin.toFixed(2), totalValue.toFixed(2), fill, note]
+    );
+    console.log(`🧾 [BTST Entry] ${username} BUY ${q} x ${kotakSym} (${prod}) @ LMT ₹${lmtPx} → order ${orderId} row #${ins.rows[0]?.id}`);
+
+    pushToUser(username, { type: 'portfolio_updated', reason: 'btst_manual_entry', sym: kotakSym, orderId, ts: Date.now() });
+    setTimeout(() => { syncOrderStatuses(username).catch(e => console.error('[BTST Entry] post-fill sync failed:', e.message)); }, 3000);
+    setTimeout(() => { syncOrderStatuses(username).catch(() => {}); }, 15000);
+
+    return { ok: true, orderId, status: 'EXECUTED', sym: kotakSym, qty: q, price: lmtPx,
+             fillPrice: fill, product: prod, rowId: ins.rows[0]?.id };
+  };
+
   // ─── 6. PORTFOLIO DATA (Multi-Broker Support) ──────────────
   router.get('/portfolio/data', auth, async (req, res) => {
     try {

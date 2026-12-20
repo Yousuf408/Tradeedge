@@ -851,24 +851,39 @@ export function registerWatchlistRoutes(app, deps) {
     const q = Math.floor(Number(qty) || 1);
     if (!(q > 0)) return { ok: false, error: 'Qty must be >= 1' };
 
+    // BTST = overnight swing -> MTF is the correct product (MIS gets
+    // auto-square-off by the broker at ~3:25 pm). Missing/unknown -> MTF.
     const validProducts = ['CNC', 'MIS', 'MTF'];
-    const prod = validProducts.includes(String(product || '').toUpperCase()) ? String(product).toUpperCase() : 'CNC';
+    const prod = validProducts.includes(String(product || '').toUpperCase()) ? String(product).toUpperCase() : 'MTF';
     const kotakSym = toKotakSym(sym);
     const note = btstNote({ scanDate, week, motherDate });
 
-    // ── dedup: never fire a second BUY when one is already live ──
+    // ── dedup: block only when a BUY is actually LIVE for this sym+product.
+    //    Dead rows (SKIPPED / REJECTED / CANCELLED / EXITED) must NOT block a
+    //    retry — a broker-side rejection is exactly when you want to re-click.
+    const LIVE = ['PENDING', 'EXECUTING', 'EXECUTED', 'OPEN', 'FILLED'];
     const { rows: dup } = await db.query(
       `SELECT id, status, order_id FROM manual_watchlist
        WHERE user_id = $1 AND (sym = $2 OR UPPER(sym) = UPPER($3))
          AND UPPER(side) = 'BUY' AND product = $4
-         AND (status IN ('PENDING','EXECUTING','EXECUTED','OPEN','FILLED')
-              OR created_at::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date)
-       ORDER BY created_at DESC LIMIT 1`,
+         AND status IN ('PENDING','EXECUTING','EXECUTED','OPEN','FILLED')
+       ORDER BY CASE WHEN created_at::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+                     THEN 0 ELSE 1 END, created_at DESC LIMIT 1`,
       [username, kotakSym, String(sym).toUpperCase(), prod]
     );
     if (dup[0]) {
-      return { ok: false, error: `Already placed for ${sym} (${prod}) today — status ${dup[0].status}${dup[0].order_id && dup[0].order_id !== 'PAPER' ? ', order #' + dup[0].order_id : ''}`, orderId: dup[0].order_id };
+      return { ok: false, error: `Already placed for ${sym} as ${prod} — status ${dup[0].status}${dup[0].order_id && dup[0].order_id !== 'PAPER' ? ', order #' + dup[0].order_id : ''}. Exit it first if you want a fresh entry.`, orderId: dup[0].order_id, blockedBy: dup[0].id };
     }
+    // warn (non-blocking) if this sym is live under a DIFFERENT product
+    const { rows: other } = await db.query(
+      `SELECT product, order_id FROM manual_watchlist
+       WHERE user_id = $1 AND (sym = $2 OR UPPER(sym) = UPPER($3))
+         AND UPPER(side) = 'BUY' AND product <> $4 AND status IN ('EXECUTED','OPEN','FILLED')
+         AND created_at::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+       ORDER BY created_at DESC LIMIT 1`,
+      [username, kotakSym, String(sym).toUpperCase(), prod]
+    );
+    const alsoHeld = other[0] ? `${other[0].product} (order #${other[0].order_id})` : null;
 
     const broker = await getBroker(username);
     if (broker !== 'kotak' && broker !== 'paper') {
@@ -906,11 +921,41 @@ export function registerWatchlistRoutes(app, deps) {
     const roundTick = p => Math.round(p / 0.05) * 0.05;
     const lmtPx = +(roundTick(px * 1.003)).toFixed(2);   // buy a hair above LTP -> fills at once
 
+    // "Adapter is not ready" / stCode 1003 / 401 = the cached access token is
+    // ALIVE IN MEMORY but the Kotak trading adapter is not serving it any more
+    // (app re-login, token expiry, or out-of-window). Our order never reached
+    // the exchange, so a forced re-login + single retry is safe (no double fill).
+    const errText = r => String((r && (r.error || r.message || r.msg || r.errorMessage)) || '');
+    const DEAD_SESSION = /adapter.{0,14}not.{0,14}ready|session.{0,12}(expired|invalid|not.{0,10}active)|token.{0,12}(expired|invalid)|incorrect access token|\b1003\b|\b401\b|not logged in|stcode.{0,4}(1003|401)/i;
+
     let result = await placeKotakOrder(username, {
       sym: kotakSym, qty: q, side: 'BUY', price: lmtPx, type: 'LMT', product: prod
     });
+
+    if (!result.success && DEAD_SESSION.test(String(result.error || ''))) {
+      console.warn(`🔁 [BTST Entry] "${errText(result)}" -> forcing Kotak re-login and retrying once for ${kotakSym}`);
+      logoutKotak(username);
+      const reLogged = await ensureKotakSession(username, db, true);
+      if (reLogged) {
+        result = await placeKotakOrder(username, {
+          sym: kotakSym, qty: q, side: 'BUY', price: lmtPx, type: 'LMT', product: prod
+        });
+      } else {
+        // credentials missing / login failed -> queue instead of losing the setup
+        const ins = await db.query(
+          `INSERT INTO manual_watchlist
+             (user_id, sym, token, target_price, qty, side, product, status, note)
+           VALUES ($1,$2,$3,$4,$5,'BUY',$6,'PENDING',$7) RETURNING id`,
+          [username, kotakSym, token || null, px.toFixed(2), q, prod, note]
+        );
+        await refreshPending(username);
+        return { ok: true, queued: true, orderId: null, status: 'PENDING', sym: kotakSym, rowId: ins.rows[0]?.id,
+                 error: `Kotak re-login failed ("${errText(result)}") — queued as PENDING, the watchlist engine will fire it once the session is back` };
+      }
+    }
+
     // After-hours / rejection fallback → retry once as AMO (same idea as /exit)
-    if (!result.success && /market|closed|am o|amo|session|outside/i.test(String(result.error || ''))) {
+    if (!result.success && /market|closed|am o|amo|session timing|outside/i.test(errText(result))) {
       result = await placeKotakOrder(username, {
         sym: kotakSym, qty: q, side: 'BUY', price: lmtPx, type: 'LMT', product: prod, am: 'YES'
       });
@@ -925,7 +970,7 @@ export function registerWatchlistRoutes(app, deps) {
         [username, kotakSym, token || null, px.toFixed(2), q, prod, (q * px).toFixed(2), note]
       );
       console.error(`❌ [BTST Entry] ${username} ${kotakSym} rejected:`, result.error);
-      return { ok: false, error: result.error || 'Order rejected by broker', sym: kotakSym, rowId: ins.rows[0]?.id };
+      return { ok: false, error: errText(result) || 'Order rejected by broker', sym: kotakSym, rowId: ins.rows[0]?.id };
     }
 
     const orderId = String(result.orderId || '');
@@ -953,7 +998,8 @@ export function registerWatchlistRoutes(app, deps) {
     setTimeout(() => { syncOrderStatuses(username).catch(() => {}); }, 15000);
 
     return { ok: true, orderId, status: 'EXECUTED', sym: kotakSym, qty: q, price: lmtPx,
-             fillPrice: fill, product: prod, rowId: ins.rows[0]?.id };
+             fillPrice: fill, product: prod, rowId: ins.rows[0]?.id,
+             warning: alsoHeld ? `Heads up: ${sym} is already BUY-held today under ${alsoHeld}` : null };
   };
 
   // ─── 6. PORTFOLIO DATA (Multi-Broker Support) ──────────────

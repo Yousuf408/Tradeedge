@@ -537,6 +537,17 @@ document.addEventListener('click', (ev) => {
 });
 
 // ─── 6. INIT & EVENTS ─────────────────────────────────────
+// Product default = MTF (set via `selected` in btst.html — BTST holds
+// overnight, MIS would get auto square-off at ~3:25 pm). If the user
+// deliberately picks MIS/CNC, remember that choice for the next load.
+try {
+  const savedProd = localStorage.getItem('ta_btst_product');
+  if (savedProd && ['MIS', 'CNC', 'MTF'].includes(savedProd)) $('productType').value = savedProd;
+} catch (e) {}
+$('productType').addEventListener('change', () => {
+  try { localStorage.setItem('ta_btst_product', $('productType').value); } catch (e) {}
+});
+
 $('scanDate').addEventListener('change', () => runScan(false));
 
 // 10 EMA filter is UI-only: re-render from cached scan data, no API call.

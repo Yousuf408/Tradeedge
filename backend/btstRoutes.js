@@ -311,6 +311,7 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
 
     const list = stocks.map(s => ({
       sym: s.sym, token: String(s.token),
+      qty: Number(s.qty) > 0 ? Math.floor(Number(s.qty)) : null,   // budget-computed qty (frontend)
       mother_high: Number(s.mother_high),
       mother_low: s.mother_low != null ? Number(s.mother_low) : null,   // weekly stop = mother week low
       sector: s.sector || 'MISC',
@@ -406,7 +407,7 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
       const entry = +Number(price).toFixed(2);
       const risk = Math.max(entry * 0.06, entry - (stock.mother_low || entry * 0.94));  // weekly stop distance
       const pos = {
-        userId, token: tk, sym: stock.sym, qty: config.qty || 1, side: 'BUY',
+        userId, token: tk, sym: stock.sym, qty: stock.qty || config.qty || 1, side: 'BUY',
         entry, sl: +(entry - risk).toFixed(2), target: +(entry + 2 * risk).toFixed(2),
         peak: entry, stage: 0, status: 'open', reason: null, exitPrice: null,
         entryAt: new Date().toISOString(), exitAt: null, entryDate: todayIST(),

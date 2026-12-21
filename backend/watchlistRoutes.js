@@ -856,10 +856,13 @@ export function registerWatchlistRoutes(app, deps) {
     return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 30;   // 09:15–15:30 IST
   };
 
-  app.placeBtstEntry = async (username, { sym, token, ltp, qty, product, scanDate, week, motherDate } = {}) => {
+  app.placeBtstEntry = async (username, { sym, token, ltp, entryPrice, qty, product, scanDate, week, motherDate } = {}) => {
     if (!username) return { ok: false, error: 'Missing user' };
     if (!sym) return { ok: false, error: 'Missing sym' };
-    const px = Number(ltp) > 0 ? Number(ltp) : Number(0);
+    // The BTST Entry popup can pin an exact LIMIT for this one order.
+    // Without it we work off the live LTP exactly as before (Auto-Trade path).
+    const manual = Number(entryPrice) > 0 ? Number(entryPrice) : 0;
+    const px = manual > 0 ? manual : (Number(ltp) > 0 ? Number(ltp) : Number(0));
     if (!(px > 0)) return { ok: false, error: 'No live LTP yet — open the market feed / use a limit price' };
 
     const q = Math.floor(Number(qty) || 1);
@@ -918,7 +921,9 @@ export function registerWatchlistRoutes(app, deps) {
     }
 
     const roundTick = p => Math.round(p / 0.05) * 0.05;
-    const lmtPx = +(roundTick(px * 1.003)).toFixed(2);   // buy a hair above LTP -> fills at once
+    // explicit entry price -> send that LIMIT as-is; LTP-based -> a hair above
+    // so the order fills on first touch (unchanged behaviour for auto entries)
+    const lmtPx = manual > 0 ? (+roundTick(px).toFixed(2)) : +(roundTick(px * 1.003)).toFixed(2);
     const errText = r => String((r && (r.error || r.message || r.msg || r.errorMessage)) || '');
 
     // ── After-hours path (market closed): place as AMO straight away —

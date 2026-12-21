@@ -516,6 +516,39 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
         console.log(`⏭️ [SWING] ${stock.sym}: already LIVE (${liveDup[0].status}${liveDup[0].order_id ? ' #' + liveDup[0].order_id : ''}) as ${product} -> skipping duplicate entry`);
         continue;
       }
+      // ── ENTRY-TIME FRESH RE-CHECK: SIRF yahi ek stock, REAL mode me ──
+      // Qty table ke cache se aayi thi. Market me actually kitna lagta hai, wo
+      // ek LIVE Kotak RMS call se confirm hota hai (~200-400ms, 1 stock) — aur
+      // uska result cache me wapas save ho jata hai (agli baar DB se).
+      // Call fail = cached qty pe entry (breakout miss na ho) + warn log.
+      let finalQty = sizeOf(stock, config);
+      if (config.tradeMode === 'REAL' && typeof app.checkMarginFresh === 'function') {
+        try {
+          const fm = await app.checkMarginFresh(userId, {
+            sym: stock.sym, token: tk, price: +Number(price).toFixed(2),
+            product: config.productType || 'MTF', qty: finalQty
+          });
+          if (fm && fm.perShare > 0) {
+            const budget = Number(config.budget) > 0 ? Number(config.budget) : fm.perShare * finalQty;
+            const fit = Math.floor(budget / fm.perShare);
+            if (fit < 1) {
+              console.warn(`⛔ [SWING] ${stock.sym}: fresh margin ₹${fm.perShare}/share > Budget ₹${budget} -> entry skipped`);
+              continue;
+            }
+            if (fit < finalQty) {
+              console.log(`🔻 [SWING] ${stock.sym}: fresh ₹${fm.perShare}/share (cached ₹${(budget / finalQty).toFixed(2)}) -> qty ${finalQty} → ${fit}`);
+              finalQty = fit;
+            } else {
+              console.log(`✅ [SWING] ${stock.sym}: fresh margin ₹${fm.perShare}/share verified · qty ${finalQty}`);
+            }
+          } else {
+            console.warn(`⚠️ [SWING] ${stock.sym}: fresh margin nahi mila -> cached qty ${finalQty} pe entry`);
+          }
+        } catch (e) {
+          console.warn(`⚠️ [SWING] ${stock.sym}: fresh check failed (${e.message}) -> cached qty ${finalQty}`);
+        }
+      }
+
       let sectorName = 'MISC', sectorRank = null;
       try { sectorName = stock.sector || 'MISC'; sectorRank = getSectorRanks()[sectorName] || null; }
       catch (e) { console.error('Sector Rank error:', e.message); }
@@ -523,7 +556,7 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
       const entry = +Number(price).toFixed(2);
       const risk = Math.max(entry * 0.06, entry - (stock.mother_low || entry * 0.94));  // weekly stop distance
       const pos = {
-        userId, token: tk, sym: stock.sym, qty: sizeOf(stock, config), side: 'BUY',
+        userId, token: tk, sym: stock.sym, qty: finalQty, side: 'BUY',
         entry, sl: +(entry - risk).toFixed(2), target: +(entry + 2 * risk).toFixed(2),
         peak: entry, stage: 0, status: 'open', reason: null, exitPrice: null,
         entryAt: new Date().toISOString(), exitAt: null, entryDate: todayIST(),

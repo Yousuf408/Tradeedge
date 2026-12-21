@@ -22,6 +22,18 @@ const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey'] });
 const activeTraders = new Map();
 const swingPositions = new Map();
 
+// ── ENTRY WINDOW (do-not-chase) ──────────────────────────────────────
+// Entry = mother high se lekar mother_high * (1 + ENTRY_WINDOW_PCT/100) tak.
+// 0.5% se upar = level miss, price ko wapas level pe aane ka wait (retest).
+const ENTRY_WINDOW_PCT = 0.5;
+// 10 EMA gate = same rule as the frontend '#emaOnly' filter:
+// Above -> ok · Below & dist <= 3% -> ok · Below & dist > 3% -> block
+// ema_state missing (Yahoo fail) -> allow + warn, warna setup blindly miss hote.
+const EMA_GATE_MAX_BELOW = 3;
+// Retest tolerance: breakout ke baad price level se kitna neeche aaye tab bhi
+// "level pe wapas aaya" maana jaayega (0.1%). 0 = strict: sirf level ke upar.
+const RETEST_TOL_PCT = 0.1;
+
 const getIST = () => new Date(Date.now() + 5.5 * 60 * 60 * 1000);
 const todayIST = () => getIST().toISOString().split('T')[0];
 const pkey = (userId, token) => `${userId}|${token}`;
@@ -309,13 +321,28 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
     const { userId, stocks, config } = req.body;
     if (!userId || !stocks) return res.status(400).json({ success: false, error: 'Invalid payload' });
 
+    // FRESH WEEK ONLY: auto-engine sirf is hafte ke setups trade kare.
+    // Past-week list me breakout already ho chuka -> wahan entry = false entry.
+    const thisWeek = weekStart(todayIST());
+    const _pw = new Date(thisWeek + 'T00:00:00+05:30'); _pw.setUTCDate(_pw.getUTCDate() - 7);
+    const prevWeek = _pw.toISOString().slice(0, 10);
+    const scanWeek = req.body.scanWeek ? String(req.body.scanWeek).slice(0, 10) : null;
+    if (scanWeek && scanWeek !== thisWeek && scanWeek !== prevWeek) {
+      return res.status(400).json({
+        success: false,
+        error: `Auto-Trade allowed only for the CURRENT week's setups (scan week ${scanWeek} is old; current week ${thisWeek}). Re-scan a date inside this week.`
+      });
+    }
+
     const list = stocks.map(s => ({
       sym: s.sym, token: String(s.token),
       qty: Number(s.qty) > 0 ? Math.floor(Number(s.qty)) : null,   // Budget-derived / pinned qty (frontend)
       mother_high: Number(s.mother_high),
       mother_low: s.mother_low != null ? Number(s.mother_low) : null,   // weekly stop = mother week low
+      ema_state: s.ema_state || null,        // 10 EMA vs mother candle (scan se aata hai)
+      ema_dist_pct: s.ema_dist_pct != null ? Number(s.ema_dist_pct) : null,
       sector: s.sector || 'MISC',
-      state: 'WAITING', armed_high: null, triggered: false
+      state: 'WAITING', armed_high: null, triggered: false, breakout_seen: false
     }));
 
     activeTraders.set(String(userId), { watchlist: list, config });
@@ -375,14 +402,20 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
   });
 
   // ---------------------------------------------------------------- LIVE
+  // LEVEL-ONLY entry (5m-close confirmation hata di):
+  //   entry = live price jab mother_high ke upar jaye AUR mother_high*(1+0.5%)
+  //   ke andar ho. 0.5% se upar = NO CHASE — stock ARMED/LEVEL_UP rahega, tab tak
+  //   wait jab tak price wapas level (retest) ke zone me na aaye.
   // Arming: weekly setup -> confirm on a 5m close above the WEEKLY mother high.
+  // (5m hook ab sirf UI/logging ke liye hai — entry tick se hi hoti hai.)
   app.processBtst5mClose = (token, close, high) => {
     const tk = String(token);
     for (const [, data] of activeTraders.entries()) {
       const stock = data.watchlist.find(s => s.token === tk && !s.triggered);
       if (!stock) continue;
+      if (stock.state === 'LEVEL_UP') continue;   // retest wait — tick hi decide karega
       if (close > stock.mother_high) {
-        if (stock.state !== 'ARMED') console.log(`⏳ [SWING] ${stock.sym} 5m closed above WEEKLY Mother High (₹${close} > ₹${stock.mother_high}). Armed at ₹${high}`);
+        if (stock.state !== 'ARMED') console.log(`⏳ [SWING] ${stock.sym} 5m closed above WEEKLY Mother High (₹${close} > ₹${stock.mother_high}).`);
         stock.state = 'ARMED'; stock.armed_high = high;
       } else if (stock.state === 'ARMED') {
         console.log(`❌ [SWING] ${stock.sym} 5m closed below weekly Mother High. Disarmed.`);
@@ -400,12 +433,61 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
     return q;
   };
 
+  // 10 EMA = 2nd mandatory requirement (same rule as the UI's "10 EMA filter")
+  const emaGateOk = (stock) => {
+    if (!stock.ema_state) return true;                                  // no data -> allow + warn
+    if (stock.ema_state === 'Above') return true;
+    return !(stock.ema_dist_pct != null && Number(stock.ema_dist_pct) > EMA_GATE_MAX_BELOW);
+  };
+
   app.processBtstTick = async (token, price) => {
     const tk = String(token);
 
     for (const [userId, data] of activeTraders.entries()) {
       const stock = data.watchlist.find(s => s.token === tk && !s.triggered);
-      if (!stock || stock.state !== 'ARMED' || !(Number(price) > stock.armed_high)) continue;
+      if (!stock) continue;
+
+      const px = Number(price);
+      if (!(px > 0)) continue;
+      const level = Number(stock.mother_high);
+      if (!(level > 0)) continue;
+
+      // Entry window = [Mother High, Mother High * 1.005].
+      // 1) Price abhi level ke neeche -> nothing. Agar level touch/break ho chuka
+      //    hai aur price wapas level pe aaya (RETEST) -> ye window bhi entry deta hai
+      //    (thoda neeche 0.1% tak tolerance, kyunki "at" level rarely exact milta hai).
+      if (px < level) {
+        if (stock.state === 'LEVEL_UP' && stock.breakout_seen && px >= level * (1 - RETEST_TOL_PCT / 100)) {
+          // retest touch zone -> fall through to entry below
+        } else {
+          if (stock.state === 'LEVEL_UP') stock.state = 'WAITING';
+          continue;
+        }
+      }
+
+      // 2) DO NOT CHASE: mother high se >0.5% upar = zyada mehnga.
+      //    ARMED mat todo — price wapas level pe aaye tab entry.
+      const overPct = ((px - level) / level) * 100;
+      if (overPct > ENTRY_WINDOW_PCT) {
+        stock.breakout_seen = true;
+        if (stock.state !== 'LEVEL_UP') {
+          stock.state = 'LEVEL_UP';
+          console.log(`🚫 [SWING] ${stock.sym} ₹${px} = +${overPct.toFixed(2)}% over Mother High (> ${ENTRY_WINDOW_PCT}%) -> NOT chasing, waiting for retest at ₹${level}`);
+        }
+        continue;
+      }
+      stock.breakout_seen = true;
+
+      // 3) 10 EMA gate (2nd requirement)
+      if (!emaGateOk(stock)) {
+        stock.triggered = true;
+        console.log(`⛔ [SWING] ${stock.sym}: 10 EMA FAIL (${stock.ema_state} · ${stock.ema_dist_pct}%) -> entry skipped`);
+        continue;
+      }
+
+      // 4) IN-ENTRY WINDOW: mother_high se +0.5% tak -> MARKET BUY
+      if (stock.state === 'LEVEL_UP') console.log(`↩️ [SWING] ${stock.sym} retest ₹${px} (+${overPct.toFixed(2)}%) -> entry`);
+      else console.log(`⚡ [SWING] ${stock.sym} crossed weekly Mother High ₹${level} @ ₹${px} (+${overPct.toFixed(2)}%)`);
 
       const config = data.config || {};
       // A setup with no explicit size must NOT become a mystery 1-lot order.
@@ -414,7 +496,7 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
         console.warn(`⛔ [SWING] ${stock.sym}: no qty (Budget/size missing) -> skipped instead of trading 1 lot`);
         continue;
       }
-      stock.triggered = true;
+      stock.triggered = true; stock.state = 'TRIGGERED';
       let sectorName = 'MISC', sectorRank = null;
       try { sectorName = stock.sector || 'MISC'; sectorRank = getSectorRanks()[sectorName] || null; }
       catch (e) { console.error('Sector Rank error:', e.message); }

@@ -40,6 +40,7 @@ import express from 'express';
 import { placeOrder as placeKotakOrder, modifyOrder as modifyKotakOrder, getOrderBook as getKotakOrderBook } from './brokers/kotak/Kotak_Orders.js';
 import { calculateOrderMargin, getMargins, getHoldings, getPositions, KotakSessionExpiredError } from './brokers/kotak/Kotak_Portfolio.js';
 import { loginKotak, getKotakSession, logoutKotak } from './brokers/kotak/Kotak_Auth.js';
+import { makeMarginCache } from './marginCache.js';   // kotak_margin_cache read/write
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
 const marginCheckCooldown = new Map(); // Map<rowId, lastKotakAttemptMs> — never hammer Kotak
@@ -380,13 +381,82 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
-  // ─── 2. CHECK EXACT MARGIN (Real-time Kotak RMS) ─────────
+  // ═══ 1b. MARGIN CACHE (kotak_margin_cache) ════════════════
+  // Qty column ke liye Kotak call nahi chahiye — aapne table me MTF/Intraday
+  // leverage/margin manually bhara hai. Read = instant, aur har REAL margin
+  // call ka result wapas table me save (ek baar fetch = next time DB se).
+  const mcache = makeMarginCache(db);
+  const cacheRefreshInflight = new Set();     // sym|product -> call in-flight
+
+  // ONE real Kotak RMS call for ONE stock + write-back to the cache.
+  async function liveMarginCheck(username, sym, price, product, token, qty = 1) {
+    await ensureKotakSession(username, db);
+    const m = await calculateOrderMargin(username, sym, qty, price, product, 'B', token || null);
+    if (!(m && m.success && m.marginAvailable && Number(m.requiredMargin) > 0)) {
+      mcache.markError(sym, product, m?.error || 'no usable margin');
+      return null;
+    }
+    const perShare = +(Number(m.requiredMargin) / Math.max(1, Number(qty))).toFixed(2);
+    await mcache.upsert({ sym, product, price, perShare, token });
+    return {
+      perShare, userMargin: +(perShare * Math.max(1, Number(qty))).toFixed(2),
+      lev: Number(price) > 0 ? (Number(price) / perShare).toFixed(2) + 'x' : '—',
+      availableBalance: Number(m.availableBalance) || 0,
+      insufficientFunds: Number(m.insufficientFunds) || 0
+    };
+  }
+
+  // Stale/unknown row -> background me ek call, UI ka wait nahi leta.
+  function refreshCacheInBackground(username, sym, price, product, token) {
+    const key = `${mcache.bareSym(sym)}|${String(product || 'MTF').toUpperCase()}`;
+    if (!mcache.bareSym(sym) || !(price > 0) || cacheRefreshInflight.has(key)) return;
+    cacheRefreshInflight.add(key);
+    (async () => {
+      try {
+        const r = await liveMarginCheck(username, sym, price, product, token, 1);
+        if (r) console.log(`🧾 [margin-cache] ${sym} ${product}: ₹${r.perShare}/share → table me save (ab se DB se)`);
+      } catch (e) { console.error(`[margin-cache] refresh ${sym}:`, e.message); }
+      finally { cacheRefreshInflight.delete(key); }
+    })();
+  }
+
+  // BTST/Swing engine ke liye: entry time pe SIRF us ek stock ka fresh margin.
+  app.checkMarginFresh = async (username, { sym, token, price, product, qty } = {}) => {
+    try { return await liveMarginCheck(username, sym, price, product, token, qty || 1); }
+    catch (e) { console.error(`[margin-cache] fresh check ${sym}:`, e.message); return null; }
+  };
+
+  // ─── 2. CHECK EXACT MARGIN (cache-first, real-time Kotak RMS) ─────────
   router.post('/margin', auth, async (req, res) => {
     try {
       const username = getUser(req);
       const { sym, qty, ltp, product, side, token } = req.body;
       const broker = await getBroker(username);
       const totalValue = Number(ltp) * Number(qty);
+
+      // ── CACHE-FIRST ── frontend `useCache:true` bhejta hai (BTST Qty column
+      // aur Entry popup). Table se per-share mil gaya -> 0 Kotak call, instant.
+      // Nahi mila / ineligible -> neeche wale real path pe ek call + write-back.
+      if (req.body.useCache === true) {
+        const c = mcache.perShare(await mcache.read(sym), ltp, product);
+        if (c && c.blocked) {
+          return res.json({ success: false, source: 'cache', blocked: true, retry: false,
+            error: `${sym} is not ${String(product || 'MTF').toUpperCase()}-eligible (kotak_margin_cache)`,
+            totalValue: totalValue.toFixed(2) });
+        }
+        if (c && Number(c.perShare) > 0) {
+          const userMargin = +(c.perShare * Math.max(1, Number(qty) || 1)).toFixed(2);
+          console.log(`📦 [Margin] ${sym} ${product}: cache(${c.how}) ₹${c.perShare}/share, age ${c.ageDays}d${c.fresh ? '' : ' STALE'} — no Kotak call`);
+          if (!c.fresh && broker === 'kotak') refreshCacheInBackground(username, sym, ltp, product, token);
+          return res.json({
+            success: true, source: 'cache', cached: true, stale: !c.fresh,
+            cacheHow: c.how, cacheAgeDays: c.ageDays, leverage: c.lev,
+            perShare: c.perShare.toFixed(2), userMargin: userMargin.toFixed(2),
+            brokerMargin: Math.max(0, totalValue - userMargin).toFixed(2),
+            totalValue: totalValue.toFixed(2)
+          });
+        }
+      }
 
       if (broker === 'kotak') {
         const t0 = Date.now();
@@ -404,6 +474,11 @@ export function registerWatchlistRoutes(app, deps) {
           const userMargin = Number(marginRes.requiredMargin);   // real RMS ordMrgn
           const lev = (totalValue / userMargin).toFixed(1);
           const brokerMargin = Math.max(0, totalValue - userMargin);
+
+          // ✅ WRITE-BACK: real value table me chali gayi -> next scan/restart pe
+          //    Kotak dobara call nahi hoti, Qty seedha cache se aati hai.
+          mcache.upsert({ sym, product, price: ltp,
+            perShare: +(userMargin / Math.max(1, Number(qty) || 1)).toFixed(2), token });
 
           return res.json({
             success: true,
@@ -439,6 +514,47 @@ export function registerWatchlistRoutes(app, deps) {
         error: 'Real margin is available only with the Kotak broker',
         totalValue: totalValue.toFixed(2)
       });
+    } catch (err) {
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // ─── 2b. MARGIN BATCH — BTST page ka poora Qty column EK call me ──
+  // Kotak pe 0 call: sirf kotak_margin_cache padhta hai. Jiska data nahi, wo
+  // { ok:false } -> frontend '—' dikhata hai (25% estimate NAHI banata), aur
+  // max `warm` stock background me warm ho jaate hain (table bharne tak).
+  router.post('/margin/batch', auth, async (req, res) => {
+    try {
+      const username = getUser(req);
+      const broker = await getBroker(username);
+      const list = Array.isArray(req.body?.items) ? req.body.items.slice(0, 600) : [];
+      const defProduct = String(req.body?.product || 'MTF').toUpperCase();
+      if (!list.length) return res.json({ success: true, data: {}, hits: 0, misses: 0 });
+
+      const rows = await mcache.readBatch(list.map(i => i.sym));
+      const data = {}; let hits = 0, misses = 0, stale = 0, warmed = 0;
+      const warm = Number(req.body?.warm) > 0 ? Number(req.body.warm) : 10;
+
+      for (const it of list) {
+        const price = Number(it.price) > 0 ? Number(it.price) : Number(it.ltp);
+        const product = String(it.product || defProduct).toUpperCase();
+        const c = mcache.perShare(rows[mcache.bareSym(it.sym)], price, product);
+        const key = String(it.token ?? mcache.bareSym(it.sym));
+
+        if (c && !c.blocked && Number(c.perShare) > 0) {
+          data[key] = { ok: true, perShare: c.perShare, lev: c.lev, stale: !c.fresh, how: c.how, product, price };
+          hits++;
+          if (!c.fresh && broker === 'kotak') { stale++; refreshCacheInBackground(username, it.sym, price, product, it.token); }
+        } else {
+          data[key] = { ok: false, blocked: !!(c && c.blocked), product, price };
+          misses++;
+          if (broker === 'kotak' && !(c && c.blocked) && price > 0 && warmed < warm) {
+            warmed++; refreshCacheInBackground(username, it.sym, price, product, it.token);
+          }
+        }
+      }
+      console.log(`📦 [Margin batch] ${hits} cache-hit · ${misses} miss · ${stale} stale-refreshed · ${warmed} warmed-up`);
+      res.json({ success: true, data, hits, misses, stale, warmed });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
     }

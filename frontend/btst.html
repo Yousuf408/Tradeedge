@@ -1,7 +1,3 @@
-
-
-
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -198,15 +194,6 @@
     
     @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
 
-    /* Entry-zone chip (under the breakout badge) */
-    .zone-chip { margin-top: 5px; font-size: 10px; font-weight: 700; letter-spacing: .02em;
-                 padding: 2px 7px; border-radius: 10px; display: inline-block; }
-    .z-zone   { background: rgba(0, 184, 148, 0.14); color: var(--success); }
-    .z-ext    { background: rgba(243, 156, 18, 0.16); color: var(--warning); }
-    .z-failed { background: rgba(225, 112, 85, 0.16); color: var(--danger); }
-    .z-below  { background: var(--hover-bg); color: var(--text-muted); }
-    .z-wait   { background: var(--hover-bg); color: var(--text-muted); }
-
     /* ── Manual Entry popup (Budget / Qty / Entry price per stock) ────── */
     .modal-overlay {
       display: none; position: fixed; inset: 0; z-index: 70;
@@ -308,11 +295,6 @@
     </select>
 
     <input type="number" id="tradeBudget" min="0" step="500" placeholder="Budget ₹ / stock *" style="width: 165px;" title="Capital per stock — the ONLY sizing input. Qty = Budget / real Kotak margin per share for the selected product (MTF/MIS/CNC), shown in the Qty column and used by Auto-Trade. Fine-tune a single stock inside its Entry popup.">
-
-    <input type="number" id="zoneMaxPct" value="0.5" min="0" step="0.1" style="width: 62px;" title="ENTRY ZONE ceiling. Auto-trade only buys a fresh breakout up to this % ABOVE the mother candle high. Beyond it the setup is 'extended' and is never chased.">
-    <span style="font-size:11px;color:var(--text-muted);font-weight:600;margin:-6px 4px 0 0;">% above high</span>
-    <input type="number" id="zoneMinPct" value="0.5" min="0" step="0.1" style="width: 62px;" title="ENTRY ZONE floor. How far BELOW the mother high a retest may dip and still count as a valid retest entry.">
-    <span style="font-size:11px;color:var(--text-muted);font-weight:600;margin:-6px 0 0 0;">% retest</span>
 
     <button class="btn btn-success" id="startAutoBtn">🚀 Start Auto-Trade</button>
     <button class="btn btn-danger" id="stopAutoBtn" style="display: none;">🛑 Stop Auto-Trade</button>

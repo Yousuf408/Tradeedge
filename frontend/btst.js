@@ -181,7 +181,7 @@ function sortSetups(arr) {
 function qtyLabel(token, info) {
   const o = stockOverrides[String(token)];
   if (!info) return budgetFor(token) > 0 ? '…' : '—';
-  return info.qty + (o && Number(o.budget) > 0 ? ' ✎' : '');
+  return (info.stale ? '⚠️' : '') + info.qty + (o && Number(o.budget) > 0 ? ' ✎' : '');
 }
 
 function paintQty(token, info) {
@@ -190,16 +190,59 @@ function paintQty(token, info) {
   const o = stockOverrides[String(token)];
   if (!info) { el.textContent = qtyLabel(token, null); el.title = ''; return; }
   el.textContent = qtyLabel(token, info);
-  el.title = (o && o.budget > 0 ? 'Per-stock budget (set in the Entry popup) — ' : '') + (info.est
-    ? `Budget ₹${budgetFor(token)} / assumed 25% MTF margin ₹${info.perShare.toFixed(2)}/share (margin API failed)`
-    : `Budget ₹${budgetFor(token)} / user margin ₹${info.perShare.toFixed(2)}/share → ${info.lev} leverage`);
+  const src = info.nodata
+    ? 'kotak_margin_cache me is stock ka MTF/intraday margin nahi hai (aur Kotak call fail) — Qty khali. Table me row bharo ya ek baar Entry popup kholo, wo auto-save ho jayegi.'
+    : info.cached
+      ? `kotak_margin_cache: ₹${info.perShare.toFixed(2)}/share → ${info.lev}${info.stale ? ' · ⚠️ leverage ' + (info.ageDays ?? '') + 'd purana, background me refresh ho raha hai' : ''}`
+      : `live Kotak RMS: ₹${info.perShare.toFixed(2)}/share → ${info.lev}`;
+  el.title = (o && o.budget > 0 ? 'Per-stock budget (Entry popup) — ' : '') +
+    `Budget ₹${budgetFor(token)} / ${src}`;
 }
 
-// Margin (per share) for a given sym/qty/price/product. Cached by those keys so
-// the Qty column, the Entry popup and its live re-checks share one API budget.
-const marginCache = {};
+// MARGIN per share — PRIMARY SOURCE = server ka `kotak_margin_cache` table
+// (aapne MTF/Intraday margin/leverage Kotak website se manually bhara hai).
+// => Qty instantly bhar jata hai, Kotak pe EK bhi call nahi, restart ka asar nahi.
+// Fallback = /api/watchlist/margin (server pehle table padhta hai, tabhi Kotak),
+// aur har real call ka result server table me wapas likh deta hai (self-healing).
+// Data nahi mila = '—'. Purana `price * 0.25` estimate hataya — wo galat Qty deta tha.
+const marginCache = {};                        // sym|qty|price|product -> real call result
+const cacheMargin = {};                        // token|product -> { perShare, at, lev, stale }
+let batchInflight = null;
+
 const marginKey = (d, qty, price, product) => `${d.token}|${qty}|${(+price).toFixed(2)}|${product}`;
+const cKey = (d, product) => `${d.token}|${String(product || 'MTF').toUpperCase()}`;
+
+// Poora Qty column EK batch call me — sirf table se, 0 Kotak request.
+async function loadMarginCacheBatch(rows, product) {
+  const items = (rows || []).filter(d => d && d.sym).map(d => ({
+    sym: d.sym, token: d.token, product,
+    price: latestTicks[d.token] ? Number(latestTicks[d.token]) : Number(d.mother_high)
+  })).filter(i => Number(i.price) > 0);
+  if (!items.length) return;
+  try {
+    const res = await fetch(`${API}/api/watchlist/margin/batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
+      body: JSON.stringify({ items, product, warm: 12 })
+    });
+    const j = await res.json();
+    if (!j.success || !j.data) return;
+    for (const [k, v] of Object.entries(j.data)) {
+      if (v && v.ok) cacheMargin[`${k}|${String(v.product || product).toUpperCase()}`] =
+        { perShare: Number(v.perShare), at: Number(v.price), lev: v.lev, stale: !!v.stale };
+    }
+    console.log(`📦 [BTST Qty] cache ${j.hits} instant · ${j.misses} no-data · ${j.stale || 0} stale · ${j.warmed || 0} warming-up`);
+  } catch (e) {}
+}
+
 async function fetchMargin(d, qty, price, product) {
+  // 1) TABLE value, current price ke liye rescale (server ka same math)
+  const c = cacheMargin[cKey(d, product)];
+  if (c && c.perShare > 0 && c.at > 0 && price > 0) {
+    return { perShare: +(c.perShare * (Number(price) / c.at)).toFixed(2),
+             lev: c.lev, cached: true, stale: c.stale, est: false };
+  }
+  // 2) server: cache row first, Kotak call sirf tab jab table me kuch na ho
   const key = marginKey(d, qty, price, product);
   if (marginCache[key]) return marginCache[key];
   let out = null;
@@ -207,22 +250,32 @@ async function fetchMargin(d, qty, price, product) {
     const res = await fetch(`${API}/api/watchlist/margin`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
-      body: JSON.stringify({ sym: d.sym, qty, ltp: price, product, side: 'B', token: d.token })
+      body: JSON.stringify({ sym: d.sym, qty, ltp: price, product, side: 'B', token: d.token, useCache: true })
     });
     const j = await res.json();
     if (j.success && Number(j.userMargin) > 0) {
-      out = { perShare: Number(j.userMargin) / Math.max(1, Number(qty)), lev: j.leverage || '—', est: false };
+      out = { perShare: +(Number(j.userMargin) / Math.max(1, Number(qty))).toFixed(2),
+              lev: j.leverage || '—', cached: j.source === 'cache', stale: !!j.stale, est: false };
+      if (out.cached) cacheMargin[cKey(d, product)] = { perShare: out.perShare, at: Number(price), lev: out.lev, stale: !!j.stale };
+    } else if (j.blocked) {
+      out = { perShare: 0, lev: '—', blocked: true, est: false };   // product-eligible nahi
     }
   } catch (e) {}
-  if (!out) out = { perShare: price * 0.25, lev: '4.0x', est: true };  // honest 25% MTF assumption
-  marginCache[key] = out;
-  return out;
+  if (out) marginCache[key] = out;
+  return out;                          // null => Qty '—' (no fake number)
 }
 
 async function computeBudgetQtys(rowList) {
   const product = $('productType').value;
   const rows = rowList || lastUiData || [];
   const queue = rows.filter(d => !budgetQty[d.token]);
+
+  // Table se ek batch me saari per-share values -> loop me mostly 0 API call.
+  if (queue.length) {
+    if (!batchInflight) batchInflight = loadMarginCacheBatch(rows, product)
+      .then(r => { batchInflight = null; return r; });
+    await batchInflight;
+  }
   const CONC = 4;
   await Promise.all(Array.from({ length: Math.min(CONC, queue.length) }, async () => {
     while (queue.length) {
@@ -235,7 +288,8 @@ async function computeBudgetQtys(rowList) {
         const price = latestTicks[d.token] ? Number(latestTicks[d.token]) : Number(d.mother_high);
         const m = price > 0 ? await fetchMargin(d, 1, Number(o.price) > 0 ? Number(o.price) : price, o.product || product) : null;
         budgetQty[d.token] = { qty: Math.floor(Number(o.qty)), lev: m ? m.lev : '—',
-                               perShare: m ? m.perShare : 0, est: m ? m.est : false, manual: true, price: o.price || null };
+                               perShare: m ? m.perShare : 0, cached: !!(m && m.cached),
+                               stale: !!(m && m.stale), manual: true, price: o.price || null };
         paintQty(d.token, budgetQty[d.token]);
         continue;
       }
@@ -244,8 +298,17 @@ async function computeBudgetQtys(rowList) {
       const price = latestTicks[d.token] ? Number(latestTicks[d.token]) : Number(d.mother_high);
       if (!(price > 0)) { paintQty(d.token, null); continue; }
       const m = await fetchMargin(d, 1, price, product);
+      if (!m || !(m.perShare > 0)) {
+        // No cached margin + Kotak call failed / not eligible -> honest '—',
+        // stock Start par unsized reh jayega (galat qty se better hai).
+        budgetQty[d.token] = { qty: 0, lev: '—', perShare: 0, nodata: !(m && m.blocked),
+                               blocked: !!(m && m.blocked), price };
+        paintQty(d.token, null);
+        continue;
+      }
       const qty = Math.max(1, Math.floor(budget / m.perShare));
-      budgetQty[d.token] = { qty, lev: m.lev, perShare: m.perShare, est: m.est, price };
+      budgetQty[d.token] = { qty, lev: m.lev, perShare: m.perShare, cached: m.cached,
+                             stale: m.stale, price };
       paintQty(d.token, budgetQty[d.token]);
     }
   }));
@@ -948,7 +1011,9 @@ function renderModalMargin(m) {
   }
 
   const need = perShare > 0 && qty > 0 ? perShare * qty : 0;
-  $('mPerShare').textContent = perShare > 0 ? '₹' + perShare.toFixed(2) + (m && m.est ? ' (est.)' : '') : '—';
+  $('mPerShare').textContent = perShare > 0
+    ? '₹' + perShare.toFixed(2) + (m && m.cached ? ' (table)' : m && m.est ? ' (est.)' : ' (live)')
+    : (m && m.blocked ? 'NOT ELIGIBLE' : '—');
   $('mLev').textContent = perShare > 0 ? lev : '—';
   $('mTotal').textContent = qty > 0 && price > 0 ? '₹' + (qty * price).toLocaleString('en-IN') : '—';
   $('mNeed').textContent = need > 0 ? '₹' + Math.round(need).toLocaleString('en-IN') : '—';
@@ -1068,6 +1133,7 @@ try {
 } catch (e) { $('productType').value = 'MTF'; }
 $('productType').addEventListener('change', () => {
   try { localStorage.setItem('ta_btst_product', $('productType').value); } catch (e) {}
+  Object.keys(cacheMargin).forEach(k => { if (!k.endsWith('|' + $('productType').value.toUpperCase())) delete cacheMargin[k]; });
   budgetQty = {};   // margin/leverage depends on product -> recompute Qty column
   render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
 });

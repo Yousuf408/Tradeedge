@@ -311,7 +311,7 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
 
     const list = stocks.map(s => ({
       sym: s.sym, token: String(s.token),
-      qty: Number(s.qty) > 0 ? Math.floor(Number(s.qty)) : null,   // budget-computed qty (frontend)
+      qty: Number(s.qty) > 0 ? Math.floor(Number(s.qty)) : null,   // Budget-derived / pinned qty (frontend)
       mother_high: Number(s.mother_high),
       mother_low: s.mother_low != null ? Number(s.mother_low) : null,   // weekly stop = mother week low
       sector: s.sector || 'MISC',
@@ -392,6 +392,14 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
   };
   app.processSwing5mClose = app.processBtst5mClose;   // new name, same hook
 
+  // qty resolution for the auto engine: per-stock size (Budget-derived or pinned
+  // in the Entry popup) > legacy config.qty > nothing (order is skipped)
+  const sizeOf = (stock, config = {}) => {
+    const q = Number(stock.qty) > 0 ? Math.floor(Number(stock.qty))
+          : Number(config.qty) > 0 ? Math.floor(Number(config.qty)) : 0;
+    return q;
+  };
+
   app.processBtstTick = async (token, price) => {
     const tk = String(token);
 
@@ -399,8 +407,14 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
       const stock = data.watchlist.find(s => s.token === tk && !s.triggered);
       if (!stock || stock.state !== 'ARMED' || !(Number(price) > stock.armed_high)) continue;
 
-      stock.triggered = true;
       const config = data.config || {};
+      // A setup with no explicit size must NOT become a mystery 1-lot order.
+      if (!(sizeOf(stock, config) > 0)) {
+        stock.triggered = true;
+        console.warn(`⛔ [SWING] ${stock.sym}: no qty (Budget/size missing) -> skipped instead of trading 1 lot`);
+        continue;
+      }
+      stock.triggered = true;
       let sectorName = 'MISC', sectorRank = null;
       try { sectorName = stock.sector || 'MISC'; sectorRank = getSectorRanks()[sectorName] || null; }
       catch (e) { console.error('Sector Rank error:', e.message); }
@@ -408,7 +422,7 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
       const entry = +Number(price).toFixed(2);
       const risk = Math.max(entry * 0.06, entry - (stock.mother_low || entry * 0.94));  // weekly stop distance
       const pos = {
-        userId, token: tk, sym: stock.sym, qty: stock.qty || config.qty || 1, side: 'BUY',
+        userId, token: tk, sym: stock.sym, qty: sizeOf(stock, config), side: 'BUY',
         entry, sl: +(entry - risk).toFixed(2), target: +(entry + 2 * risk).toFixed(2),
         peak: entry, stage: 0, status: 'open', reason: null, exitPrice: null,
         entryAt: new Date().toISOString(), exitAt: null, entryDate: todayIST(),

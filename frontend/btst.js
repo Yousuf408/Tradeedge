@@ -207,6 +207,8 @@ function paintQty(token, info) {
 // Data nahi mila = '—'. Purana `price * 0.25` estimate hataya — wo galat Qty deta tha.
 const marginCache = {};                        // sym|qty|price|product -> real call result
 const cacheMargin = {};                        // token|product -> { perShare, at, lev, stale }
+const marginFailAt = {};                       // token|product -> last fail ts (backoff)
+const MARGIN_RETRY_MS = 90 * 1000;             // fail ke baad 90 sec dobara call nahi
 let batchInflight = null;
 
 const marginKey = (d, qty, price, product) => `${d.token}|${qty}|${(+price).toFixed(2)}|${product}`;
@@ -243,6 +245,9 @@ async function fetchMargin(d, qty, price, product) {
              lev: c.lev, cached: true, stale: c.stale, est: false };
   }
   // 2) server: cache row first, Kotak call sirf tab jab table me kuch na ho
+  //    backoff: last 90s me fail hua tha to call hi mat karo (retry storm se Bachat)
+  const ck = cKey(d, product);
+  if (Date.now() - (marginFailAt[ck] || 0) < MARGIN_RETRY_MS) return null;
   const key = marginKey(d, qty, price, product);
   if (marginCache[key]) return marginCache[key];
   let out = null;
@@ -261,8 +266,9 @@ async function fetchMargin(d, qty, price, product) {
       out = { perShare: 0, lev: '—', blocked: true, est: false };   // product-eligible nahi
     }
   } catch (e) {}
-  if (out) marginCache[key] = out;
-  return out;                          // null => Qty '—' (no fake number)
+  if (out && out.perShare > 0) { marginCache[key] = out; delete marginFailAt[ck]; return out; }
+  marginFailAt[ck] = Date.now();       // fail/no-data -> Qty '—' rahega, 90s tak chup
+  return out && out.blocked ? out : null;
 }
 
 async function computeBudgetQtys(rowList) {

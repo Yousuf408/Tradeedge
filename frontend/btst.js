@@ -449,12 +449,12 @@ function render({ data, totalScanned, isLive, scanMs }) {
       <td>${d.breakout_rvol != null ? fmt(d.breakout_rvol, 2) + 'x' : '—'}</td>
       <td>${formatDateTimeNoSec(d.breakout_ts)}</td>
       <td class="action-cell">${badge}</td>
+      <td class="qty-cell" data-qty-token="${d.token}" style="font-weight:700;">${budgetQty[d.token] ? budgetQty[d.token].qty : (getBudget() > 0 ? '…' : '—')}</td>
+      <td>${entryCell(d)}</td>
       <td>${d.ema_state ? `<span class="${d.ema_state === 'Above' ? 'pos' : 'neg'}" style="font-weight:700;">${d.ema_state}</span> <span style="color: var(--text-muted);">${d.ema_dist_pct != null ? d.ema_dist_pct + '%' : '—'}</span>` : '—'}</td>
       <td><strong>${d.sector || '—'}</strong> (${d.sector_rank || '—'})</td>
       <td>₹${fmt(d.mother_high)}</td>
       <td>${d.days_inside}</td>
-      <td class="qty-cell" data-qty-token="${d.token}" style="font-weight:700;">${budgetQty[d.token] ? budgetQty[d.token].qty : (getBudget() > 0 ? '…' : '—')}</td>
-      <td>${entryCell(d)}</td>
     </tr>`;
   }).join('');
 

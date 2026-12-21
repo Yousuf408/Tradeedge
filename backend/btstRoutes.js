@@ -496,6 +496,26 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
         continue;
       }
       stock.triggered = true; stock.state = 'TRIGGERED';
+
+      // ── DEDUP (exactly the watchlist engine's guard) ────────────────
+      // 1) memory lock = already triggered + live position in swingPositions
+      // 2) DB lock     = koi LIVE BUY (PENDING/EXECUTING/EXECUTED/OPEN/FILLED)
+      //                  is sym+product pe pehle se hai? -> STOP.
+      // Restart ke baad bhi safe: memory reset hoti hai par DB row nahi.
+      // Dead rows (REJECTED/SKIPPED/CANCELLED/EXITED) retry block NAHI karti.
+      const product = (config.productType || 'MTF').toUpperCase();
+      const { rows: liveDup } = await db.query(
+        `SELECT id, status, order_id FROM manual_watchlist
+          WHERE user_id = $1 AND UPPER(sym) = UPPER($2) AND UPPER(side) = 'BUY'
+            AND product = $3
+            AND status IN ('PENDING','EXECUTING','EXECUTED','OPEN','FILLED')
+          ORDER BY created_at DESC LIMIT 1`,
+        [userId, stock.sym, product]
+      );
+      if (liveDup.length > 0) {
+        console.log(`⏭️ [SWING] ${stock.sym}: already LIVE (${liveDup[0].status}${liveDup[0].order_id ? ' #' + liveDup[0].order_id : ''}) as ${product} -> skipping duplicate entry`);
+        continue;
+      }
       let sectorName = 'MISC', sectorRank = null;
       try { sectorName = stock.sector || 'MISC'; sectorRank = getSectorRanks()[sectorName] || null; }
       catch (e) { console.error('Sector Rank error:', e.message); }

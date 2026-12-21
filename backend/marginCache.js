@@ -1,0 +1,174 @@
+/* ============================================================
+   marginCache.js — Kotak MTF / Intraday margin cache
+   ------------------------------------------------------------
+   Table: public.kotak_margin_cache  (aap manually Kotak website se
+   leverage / margin-per-share bharte ho; server Qty usse banata hai)
+
+   WHY: BTST/Swing page har stock ke liye Kotak /check-margin call karta
+   tha (~100-300 calls per scan, har restart pe dobara). Ab:
+     1. READ  -> table se per-share margin, 0 API call, instant Qty
+     2. WRITE -> jab bhi koi REAL margin call hoti hai, uska result row me
+                 UPSERT ho jata hai  (ek baar fetch = next time DB se)
+     3. PRICE -> value hamesha LIVE price / mother_high ke liye rescale
+                 hoti hai (ref_price ke band me hi, isliye accurate)
+
+   No broker imports here — pure DB + math, so watchlistRoutes,
+   btstRoutes aur koi bhi engine same helper use kar sakta hai.
+   Mount: import { makeMarginCache } from './marginCache.js';
+          const marginCache = makeMarginCache(db);
+   ============================================================ */
+
+// 5% conservative buffer: cached margin se HAMESHA thoda zyada margin maano,
+// kam nahi — warna Qty over-size ho jayegi. 1.0 = buffer off.
+const MARGIN_BUFFER = 1.05;
+// Isse zyada purani leverage row -> serve karo, background me refresh karo.
+const CACHE_MAX_AGE_DAYS = 7;
+
+const bareSym = (s) => String(s || '')
+  .toUpperCase().replace(/(\.NS|\.BO)$/, '').replace(/-(EQ|BZ|BE|SM|ST)$/, '').trim();
+
+const productOf = (p) => String(p || 'MTF').toUpperCase();
+
+// Product ke hisaab se table ke columns
+const COLS = {
+  MTF: { lev: 'mtf_leverage',      mps: 'mtf_margin_per_share',      el: 'mtf_eligible',      ts: 'mtf_fetched_at' },
+  MIS: { lev: 'intraday_leverage', mps: 'intraday_margin_per_share', el: 'intraday_eligible', ts: 'intraday_fetched_at' },
+  // CNC/NRML = full price, no leverage -> cache ki zaroorat hi nahi
+};
+
+const SELECT_COLS = `sym, kotak_sym, mtf_leverage, intraday_leverage,
+                     mtf_margin_per_share, intraday_margin_per_share,
+                     mtf_eligible, intraday_eligible, ref_price, ref_date,
+                     mtf_fetched_at, intraday_fetched_at, kotak_token`;
+
+export function makeMarginCache(db) {
+  // ── READ one row by symbol ────────────────────────────────────────
+  async function read(sym) {
+    const key = bareSym(sym);
+    if (!key) return null;
+    try {
+      const { rows } = await db.query(
+        `SELECT ${SELECT_COLS} FROM kotak_margin_cache
+          WHERE UPPER(sym) = $1 OR UPPER(REPLACE(COALESCE(kotak_sym,''), '-EQ', '')) = $1
+          ORDER BY updated_at DESC NULLS LAST LIMIT 1`,
+        [key]
+      );
+      return rows[0] || null;
+    } catch (e) {
+      console.error(`[margin-cache] read ${sym}:`, e.message);
+      return null;
+    }
+  }
+
+  // ── READ many rows in ONE query (BTST page ka batch path) ────────
+  async function readBatch(syms) {
+    const keys = [...new Set((syms || []).map(bareSym).filter(Boolean))];
+    if (!keys.length) return {};
+    try {
+      const { rows } = await db.query(
+        `SELECT ${SELECT_COLS},
+                UPPER(sym) AS k1,
+                UPPER(REPLACE(COALESCE(kotak_sym,''), '-EQ', '')) AS k2
+           FROM kotak_margin_cache
+          WHERE UPPER(sym) = ANY($1::text[])
+             OR UPPER(REPLACE(COALESCE(kotak_sym,''), '-EQ', '')) = ANY($1::text[])`,
+        [keys]
+      );
+      const map = {};
+      for (const r of rows) { const a = bareSym(r.sym), b = bareSym(r.kotak_sym); if (a && !map[a]) map[a] = r; if (b && !map[b]) map[b] = r; }
+      return map;
+    } catch (e) {
+      console.error('[margin-cache] readBatch:', e.message);
+      return {};
+    }
+  }
+
+  // ── per-share margin for a GIVEN price (cache row se) ─────────────
+  //   null        -> is product ke liye koi usable cached data nahi
+  //   { blocked } -> mtf/intraday eligible = FALSE (size mat banao)
+  function perShare(row, price, product) {
+    const p = productOf(product);
+    const px = Number(price);
+    if (!(px > 0)) return null;
+    if (p === 'CNC' || p === 'NRML') {
+      return { perShare: +px.toFixed(2), lev: '1.0x', how: 'full_price', fresh: true, ageDays: 0 };
+    }
+    if (!row) return null;
+    const c = COLS[p];
+    if (!c) return null;
+    if (row[c.el] === false) return { blocked: true, product: p };
+
+    const lev = Number(row[c.lev]);
+    const mps = Number(row[c.mps]);
+    const rp = Number(row.ref_price);
+    const when = row[c.ts];
+
+    let per = null, how = '';
+    if (mps > 0 && rp > 0) {                 // T1: best — margin@ref rescaled
+      per = mps * (px / rp); how = 'margin@ref';
+    } else if (lev > 1) {                    // T2: leverage se
+      per = px / lev; how = 'leverage';
+    }
+    if (per == null || !(per > 0)) return null;
+
+    const ageDays = when ? Math.floor((Date.now() - new Date(when).getTime()) / 86400000) : 999;
+    return {
+      perShare: +(per * MARGIN_BUFFER).toFixed(2),
+      lev: (lev > 1 ? lev.toFixed(2) + 'x' : '—'),
+      how, ageDays, fresh: ageDays <= CACHE_MAX_AGE_DAYS
+    };
+  }
+
+  // ── WRITE-BACK: ek real Kotak margin result ko table me daal do ───
+  // UPDATE-then-INSERT (unique index ki dependency nahi). Manual leverage
+  // value ko dabata nahi — COALESCE seNULL hi rehne deta hai.
+  async function upsert({ sym, product, price, perShare: ps, token = null }) {
+    const p = productOf(product);
+    const c = COLS[p];
+    const key = bareSym(sym);
+    const px = Number(price), m = Number(ps);
+    if (!c || !key || !(px > 0) || !(m > 0)) return false;
+    const derivedLev = +((px / m) * MARGIN_BUFFER).toFixed(4);   // buffer undo karke
+    try {
+      const upd = await db.query(
+        `UPDATE kotak_margin_cache
+            SET ${c.mps} = $2,
+                ref_price = $3,
+                ref_date = CURRENT_DATE,
+                ${c.lev} = COALESCE(${c.lev}, $4),
+                ${c.el} = TRUE,
+                ${c.ts} = NOW(),
+                updated_at = NOW(),
+                last_error = NULL,
+                kotak_token = COALESCE(kotak_token, $5)
+          WHERE UPPER(sym) = $1 OR UPPER(REPLACE(COALESCE(kotak_sym,''), '-EQ', '')) = $1`,
+        [key, m.toFixed(4), px.toFixed(2), derivedLev, token ? String(token) : null]
+      );
+      if (upd.rowCount > 0) return true;
+      await db.query(
+        `INSERT INTO kotak_margin_cache
+           (sym, kotak_sym, ${c.mps}, ${c.lev}, ref_price, ref_date, ${c.el}, ${c.ts},
+            updated_at, kotak_token)
+         VALUES ($1, $2, $3, $4, $5, CURRENT_DATE, TRUE, NOW(), NOW(), $6)`,
+        [key, `${key}-EQ`, m.toFixed(4), derivedLev, px.toFixed(2), token ? String(token) : null]
+      );
+      return true;
+    } catch (e) {
+      console.error(`[margin-cache] upsert ${sym} ${p}:`, e.message);
+      return false;
+    }
+  }
+
+  // Last error / ineligible reason bhi note kar sakte ho (debug ke liye)
+  async function markError(sym, product, msg) {
+    const p = productOf(product), c = COLS[p], key = bareSym(sym);
+    if (!c || !key) return;
+    await db.query(
+      `UPDATE kotak_margin_cache SET last_error = $2, updated_at = NOW()
+        WHERE UPPER(sym) = $1`,
+      [key, String(msg || '').slice(0, 300)]
+    ).catch(() => {});
+  }
+
+  return { read, readBatch, perShare, upsert, markError, bareSym, CACHE_MAX_AGE_DAYS, MARGIN_BUFFER };
+}

@@ -102,28 +102,6 @@ let stockOverrides = {}; // token -> { budget, qty, price, product } : per-stock
 // Margin API fail -> honest 25% MTF assumption, flagged in the tooltip.
 const getBudget = () => Math.max(0, Number($('tradeBudget') ? $('tradeBudget').value : 0) || 0);
 
-// ─── 0a. ENTRY ZONE (mother-high proximity) ─────────────────
-// Buy only NEAR the mother candle high: a fresh break up to +max% above it, or a
-// retest that dips no more than max(min%) below it and bounces. Anything further
-// away is "extended" — never chased, the engine waits for the pullback instead.
-const zoneMax  = () => { const v = $('zoneMaxPct'); return v ? Math.max(0, Number(v.value) || 0) : 0.5; };
-const zoneDip  = () => { const v = $('zoneMinPct'); return v ? Math.max(0, Number(v.value) || 0) : 0.5; };
-const ZONE_FAIL_PCT = 2;                       // 2% below the high = breakout failed
-const zoneCeil = mh => (Number(mh) > 0 ? +(Number(mh) * (1 + zoneMax() / 100)).toFixed(2) : 0);
-const zoneFloor= mh => (Number(mh) > 0 ? +(Number(mh) * (1 - zoneDip() / 100)).toFixed(2) : 0);
-
-// how far the live price sits from the mother high, in the zone's own terms
-function zoneState(d) {
-  const ltp = latestTicks[d.token] ? Number(latestTicks[d.token]) : 0;
-  const mh = Number(d.mother_high) || 0;
-  if (!(ltp > 0) || !(mh > 0)) return null;
-  const ext = +(((ltp - mh) / mh) * 100).toFixed(2);
-  if (ltp < mh * (1 - ZONE_FAIL_PCT / 100)) return { ext, kind: 'failed', text: `❌ FAILED ${ext}%` };
-  if (ltp > zoneCeil(mh))  return { ext, kind: 'ext',   text: `⚠️ EXTENDED +${ext}%` };
-  if (ltp >= zoneFloor(mh)) return { ext, kind: 'zone', text: `✅ IN ZONE ${ext >= 0 ? '+' : ''}${ext}%` };
-  return { ext, kind: 'below', text: `⏳ BELOW HIGH ${ext}%` };
-}
-
 // ─── 0a'. PER-STOCK OVERRIDES (set from the Entry modal) ─────
 // A manual per-stock budget/qty/price/product chosen in the popup wins over
 // the global Budget box for that one setup. Persisted per scan date so a new
@@ -344,20 +322,6 @@ function updateLiveUI(ticks) {
       data.changePctEl.textContent = (pct > 0 ? '+' : '') + pct.toFixed(2) + '%';
     }
 
-    // 0. Re-evaluate the entry zone (fresh break / extended / failed) on this tick
-    if (data.zoneEl) {
-      const zs = zoneState({ token, mother_high: data.mother_high });
-      if (zs) {
-        data.zoneEl.className = `zone-chip z-${zs.kind}`;
-        data.zoneEl.textContent = zs.text;
-        data.zoneEl.title = zs.kind === 'ext'
-          ? `+${zs.ext}% above the mother high — outside your +${zoneMax()}% zone, auto-trade waits for a retest into ≤ ₹${zoneCeil(data.mother_high)}`
-          : zs.kind === 'zone' ? 'inside the entry zone — auto-trade may buy here'
-          : zs.kind === 'below' ? `below the zone floor ₹${zoneFloor(data.mother_high)} — needs to reclaim the mother high first`
-          : 'below the fail line — setup dropped';
-      }
-    }
-
     // 1. Price crossed above Mother High -> Confirmed Breakout
     if (price > data.mother_high) {
       data.hasCrossed = true;
@@ -381,7 +345,7 @@ function updateSummaryCounters() {
   let confirmedCount = 0;
 
   rows.forEach(tr => {
-    const badge = tr.querySelector('.badge-slot') || tr.querySelector('.action-cell');
+    const badge = tr.querySelector('.action-cell');
     if (badge && badge.textContent.includes('YES')) confirmedCount++;
   });
 
@@ -611,14 +575,7 @@ function render({ data, totalScanned, isLive, scanMs }) {
       <td class="${pctClass(d.t1_pct)}">${d.t1_pct != null ? d.t1_pct + '%' : '—'}</td>
       <td>${d.breakout_rvol != null ? fmt(d.breakout_rvol, 2) + 'x' : '—'}</td>
       <td>${formatDateTimeNoSec(d.breakout_ts)}</td>
-      <td class="action-cell"><span class="badge-slot">${badge}</span>${(() => {
-        const zs = zoneState(d);
-        const tip = !zs ? '' : zs.kind === 'ext' ? `above your +${zoneMax()}% zone — auto-trade waits for a retest into ≤ ₹${zoneCeil(d.mother_high)}`
-                    : zs.kind === 'below' ? `below the zone floor ₹${zoneFloor(d.mother_high)} — reclaim the mother high first`
-                    : zs.kind === 'failed' ? `below the ${ZONE_FAIL_PCT}% fail line — setup dropped`
-                    : 'inside the entry zone — auto-trade may buy here';
-        return `<div class="zone-chip ${zs ? 'z-' + zs.kind : 'z-wait'}" title="${zs ? tip : 'no live price yet — the zone is judged from the first tick'}">${zs ? zs.text : '⏳ AWAITING LTP'}</div>`;
-      })()}</td>
+      <td class="action-cell">${badge}</td>
       <td class="qty-cell" data-qty-token="${d.token}" style="font-weight:700;">${qtyLabel(d.token, budgetQty[d.token])}</td>
       <td>${entryCell(d)}</td>
       <td>${d.ema_state ? `<span class="${d.ema_state === 'Above' ? 'pos' : 'neg'}" style="font-weight:700;">${d.ema_state}</span> <span style="color: var(--text-muted);">${d.ema_dist_pct != null ? d.ema_dist_pct + '%' : '—'}</span>` : '—'}</td>
@@ -636,10 +593,9 @@ function render({ data, totalScanned, isLive, scanMs }) {
     const token = tr.dataset.token;
     if (motherHighMap[token]) {
       motherHighMap[token].trEl = tr;
-      motherHighMap[token].badgeEl = tr.querySelector('.badge-slot') || tr.querySelector('.action-cell');
+      motherHighMap[token].badgeEl = tr.querySelector('.action-cell');
       motherHighMap[token].ltpEl = tr.querySelector('.ltp-cell');
       motherHighMap[token].changePctEl = tr.querySelector('.change-pct-cell');
-      motherHighMap[token].zoneEl = tr.querySelector('.zone-chip');
     }
   });
 
@@ -684,16 +640,11 @@ $('startAutoBtn').addEventListener('click', async () => {
     return;
   }
 
-  const pxOf = d => (latestTicks[d.token] ? Number(latestTicks[d.token]) : Number(d.mother_high) || 0);
-  const extended = sized.filter(d => zoneState(d) && zoneState(d).kind === 'ext');
-  const failed   = sized.filter(d => zoneState(d) && zoneState(d).kind === 'failed');
-
   const stocksToTrade = sized.map(d => ({
     sym: d.sym,
     token: d.token,
     mother_high: d.mother_high,
     mother_low: d.mother_low != null ? d.mother_low : null,   // weekly stop, if the scan has it
-    ltp: pxOf(d) || null,                                    // so the engine knows it is extended NOW
     sector: d.sector,
     qty: qtyOf(d)
   }));
@@ -705,6 +656,7 @@ $('startAutoBtn').addEventListener('click', async () => {
   }
 
   const inr = n => '₹' + Math.round(n).toLocaleString('en-IN');
+  const pxOf = d => (latestTicks[d.token] ? Number(latestTicks[d.token]) : Number(d.mother_high) || 0);
   const totalValue  = sized.reduce((a, d) => a + qtyOf(d) * pxOf(d), 0);
   const totalMargin = sized.reduce((a, d) => a + qtyOf(d) * ((budgetQty[d.token] && budgetQty[d.token].perShare) || 0), 0);
   const samples     = sized.slice(0, 6).map(d => `${d.sym} ${qtyOf(d)}`).join(', ');
@@ -718,11 +670,8 @@ $('startAutoBtn').addEventListener('click', async () => {
       + `Sizes: ${samples}${sized.length > 6 ? ' …' : ''}\n`
       + `Full order value if all fire: ~${inr(totalValue)}\n`
       + (unsized.length ? `\n⚠️ Skipping ${unsized.length} stock(s) with no size: ${unsized.slice(0, 5).map(d => d.sym).join(', ')}${unsized.length > 5 ? ' …' : ''}\n` : '')
-      + `\nEntry zone: mother high ${(-zoneDip()).toFixed(2)}% … +${zoneMax().toFixed(2)}%  →  `
-      +   `only a fresh break inside that band, or a retest that dips and bounces, gets bought.`
-      + (extended.length ? `\n🚦 ${extended.length} setup(s) ALREADY above +${zoneMax()}% (no chasing, they wait for a pullback): ${extended.slice(0, 4).map(d => `${d.sym} +${zoneState(d).ext}%`).join(', ')}${extended.length > 4 ? ' …' : ''}` : '')
-      + (failed.length ? `\n❌ ${failed.length} below the ${ZONE_FAIL_PCT}% fail line (setup dead): ${failed.slice(0, 4).map(d => d.sym).join(', ')}${failed.length > 4 ? ' …' : ''}` : '')
-      + `\nOrder type: MARKET BUY on the trigger tick.\nExit: SL to cost at +2R, then 12% trail; a REAL SELL goes out automatically.`
+      + `\nTrigger: price crosses the mother candle high (live tick) → MARKET BUY.`
+      + `\nExit: SL to cost at +2R, then 12% trail; a REAL SELL goes out automatically.`
       + `\n\nStart auto-trading?`;
 
     if (product === 'MIS') {
@@ -759,11 +708,7 @@ $('startAutoBtn').addEventListener('click', async () => {
       body: JSON.stringify({
         userId: getUserId(),
         stocks: stocksToTrade,
-        config: {
-          tradeMode: mode, productType: product, budget: budget,
-          entryMaxPct: zoneMax(), entryMinPct: -zoneDip(),
-          entryFailPct: ZONE_FAIL_PCT, entryBouncePct: 0.3
-        }
+        config: { tradeMode: mode, productType: product, budget: budget }
       })
     });
     
@@ -773,8 +718,6 @@ $('startAutoBtn').addEventListener('click', async () => {
       $('stopAutoBtn').style.display = 'inline-flex';
       $('liveStatus').innerHTML = `<span style="color: var(--warning); font-weight: 700;">🚀 Auto-Trading ACTIVE (${mode} - ${product}) · ${stocksToTrade.length} setups armed · Budget ${inr(budget)}/stock</span>`;
       if (unsized.length) toast(`⏳ ${unsized.length} stock(s) not armed (no margin size yet): ${unsized.slice(0, 4).map(d => d.sym).join(', ')}${unsized.length > 4 ? '…' : ''} — press Start again in a second`, 'warn', 6000);
-      const waiting = (json && json.waiting_retest) || [];
-      if (waiting.length) toast(`🚦 ${waiting.length} setup(s) are extended right now — auto-trade will NOT chase them. Entry fires only if they retest into ≤ +${zoneMax()}% of the mother high: ${waiting.slice(0, 4).map(w => `${w.sym} (+${w.ext_pct}%)`).join(', ')}${waiting.length > 4 ? '…' : ''}`, 'warn', 9000);
     } else {
       alert('Error: ' + json.error);
     }
@@ -957,10 +900,6 @@ function renderModalMargin(m) {
 
   // Warnings — MIS square-off, and a limit far away from the live tick.
   const warn = [];
-  if (d.mother_high && price > 0) {
-    const ext = +(((price - Number(d.mother_high)) / Number(d.mother_high)) * 100).toFixed(2);
-    if (ext > zoneMax()) warn.push(`🚦 Entry is +${ext}% above the mother high — outside your +${zoneMax()}% entry zone (auto-trade would wait for a retest into ≤ ₹${zoneCeil(d.mother_high)}). Manual override: it will still go.`);
-  }
   if ($('mProduct').value === 'MIS') warn.push('⚠️ MIS intraday hai — broker ~3:25 pm auto square-off kar dega. BTST ke liye MTF/CNC chahiye.');
   const ltp = modalLtp();
   if (ltp > 0 && price > 0 && price < ltp * 0.98) warn.push(`LIMIT ₹${price.toFixed(2)} is ${(ltp - price).toFixed(2)} below LTP ₹${ltp.toFixed(2)} — order will sit unfilled until price comes down.`);
@@ -1081,18 +1020,6 @@ $('tradeBudget').addEventListener('change', () => {
   try { localStorage.setItem('ta_btst_budget', $('tradeBudget').value); } catch (e) {}
   budgetQty = {};
   render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
-});
-
-// Entry zone is a UI + auto-trade setting: persist it and repaint the chips.
-['zoneMaxPct', 'zoneMinPct'].forEach(id => {
-  try {
-    const saved = Number(localStorage.getItem('ta_btst_zone_' + id));
-    if (saved > 0 || saved === 0) $(id).value = saved;
-  } catch (e) {}
-  $(id).addEventListener('change', () => {
-    try { localStorage.setItem('ta_btst_zone_' + id, $(id).value); } catch (e) {}
-    render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
-  });
 });
 
 $('scanDate').addEventListener('change', () => {

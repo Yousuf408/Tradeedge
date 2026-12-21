@@ -27,6 +27,11 @@ const CACHE_MAX_AGE_DAYS = 7;
 const bareSym = (s) => String(s || '')
   .toUpperCase().replace(/(\.NS|\.BO)$/, '').replace(/-(EQ|BZ|BE|SM|ST)$/, '').trim();
 
+// KOTAK KEY = trading symbol, e.g. CMPDI -> 'CMPDI-EQ'  (aapke toKotakSym ka exact
+// same rule). Numeric `kotak_token` KEY NAHI hai — wo aapki table me NULL bhi hai;
+// Kotak API use scrip-master se resolve kar leta hai.
+const kotakSym = (s) => { const b = bareSym(s); return b ? b + '-EQ' : ''; };
+
 const productOf = (p) => String(p || 'MTF').toUpperCase();
 
 // Product ke hisaab se table ke columns
@@ -49,9 +54,9 @@ export function makeMarginCache(db) {
     try {
       const { rows } = await db.query(
         `SELECT ${SELECT_COLS} FROM kotak_margin_cache
-          WHERE UPPER(sym) = $1 OR UPPER(REPLACE(COALESCE(kotak_sym,''), '-EQ', '')) = $1
+          WHERE UPPER(kotak_sym) = $1 OR UPPER(sym) = $2
           ORDER BY updated_at DESC NULLS LAST LIMIT 1`,
-        [key]
+        [kotakSym(key), key]
       );
       return rows[0] || null;
     } catch (e) {
@@ -66,16 +71,18 @@ export function makeMarginCache(db) {
     if (!keys.length) return {};
     try {
       const { rows } = await db.query(
-        `SELECT ${SELECT_COLS},
-                UPPER(sym) AS k1,
-                UPPER(REPLACE(COALESCE(kotak_sym,''), '-EQ', '')) AS k2
-           FROM kotak_margin_cache
-          WHERE UPPER(sym) = ANY($1::text[])
-             OR UPPER(REPLACE(COALESCE(kotak_sym,''), '-EQ', '')) = ANY($1::text[])`,
-        [keys]
+        `SELECT ${SELECT_COLS} FROM kotak_margin_cache
+          WHERE UPPER(kotak_sym) = ANY($1::text[]) OR UPPER(sym) = ANY($2::text[])`,
+        [keys.map(k => kotakSym(k)), keys]
       );
+      // dono key se map: 'CMPDI' (bare, frontend/BTST sym) aur 'CMPDI-EQ' (kotak)
       const map = {};
-      for (const r of rows) { const a = bareSym(r.sym), b = bareSym(r.kotak_sym); if (a && !map[a]) map[a] = r; if (b && !map[b]) map[b] = r; }
+      for (const r of rows) {
+        const b = bareSym(r.kotak_sym) || bareSym(r.sym);
+        const k = kotakSym(r.kotak_sym || r.sym);
+        if (b && !map[b]) map[b] = r;
+        if (k && !map[k]) map[k] = r;
+      }
       return map;
     } catch (e) {
       console.error('[margin-cache] readBatch:', e.message);
@@ -141,8 +148,8 @@ export function makeMarginCache(db) {
                 updated_at = NOW(),
                 last_error = NULL,
                 kotak_token = COALESCE(kotak_token, $5)
-          WHERE UPPER(sym) = $1 OR UPPER(REPLACE(COALESCE(kotak_sym,''), '-EQ', '')) = $1`,
-        [key, m.toFixed(4), px.toFixed(2), derivedLev, token ? String(token) : null]
+          WHERE UPPER(kotak_sym) = $6 OR UPPER(sym) = $1`,
+        [key, m.toFixed(4), px.toFixed(2), derivedLev, token ? String(token) : null, kotakSym(key)]
       );
       if (upd.rowCount > 0) return true;
       await db.query(
@@ -165,10 +172,10 @@ export function makeMarginCache(db) {
     if (!c || !key) return;
     await db.query(
       `UPDATE kotak_margin_cache SET last_error = $2, updated_at = NOW()
-        WHERE UPPER(sym) = $1`,
-      [key, String(msg || '').slice(0, 300)]
+        WHERE UPPER(kotak_sym) = $3 OR UPPER(sym) = $1`,
+      [key, String(msg || '').slice(0, 300), kotakSym(key)]
     ).catch(() => {});
   }
 
-  return { read, readBatch, perShare, upsert, markError, bareSym, CACHE_MAX_AGE_DAYS, MARGIN_BUFFER };
+  return { read, readBatch, perShare, upsert, markError, bareSym, kotakSym, CACHE_MAX_AGE_DAYS, MARGIN_BUFFER };
 }

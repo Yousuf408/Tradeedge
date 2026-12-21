@@ -218,9 +218,9 @@ async function fetchMargin(d, qty, price, product) {
   return out;
 }
 
-async function computeBudgetQtys() {
+async function computeBudgetQtys(rowList) {
   const product = $('productType').value;
-  const rows = lastUiData || [];
+  const rows = rowList || lastUiData || [];
   const queue = rows.filter(d => !budgetQty[d.token]);
   const CONC = 4;
   await Promise.all(Array.from({ length: Math.min(CONC, queue.length) }, async () => {
@@ -439,7 +439,7 @@ async function runScan(isAutoRefresh = false) {
    }));
       
       if (stocksToTrade.length > 0 && $('startAutoBtn').style.display !== 'none') {
-        $('startAutoBtn').click();
+        setTimeout(() => $('startAutoBtn').click(), 250);  // let the Qty column size first
       }
     }
     
@@ -610,25 +610,92 @@ $('startAutoBtn').addEventListener('click', async () => {
   }
 
   const mode = $('tradeMode').value;
-  const product = $('productType').value;
-  const qty = parseInt($('tradeQty').value) || 1;
+  let product = $('productType').value;
+  const budget = getBudget();          // Budget is the single sizing source
 
-  if (mode === 'REAL') {
-    const confirmReal = confirm(`⚠️ WARNING: You are about to place REAL money orders via Kotak Neo.\n\nQty: ${qty}\nProduct: ${product}\n\nAre you sure?`);
-    if (!confirmReal) return;
+  // Stocks to arm: pending setups only (already-broken and Ignore rows are out)
+  const pending = scanData.filter(d => d.is_breakout !== 'Yes' && d.is_breakout !== 'Ignore');
+  if (pending.length === 0) {
+    if (mode === 'REAL') alert('All stocks in this scan have already broken out or are ignored.');
+    return;
   }
 
-  const stocksToTrade = scanData.filter(d => d.is_breakout !== 'Yes').map(d => ({
+  // SIZE THEM FIRST. Budget -> per-stock qty uses the real Kotak margin for the
+  // selected product (MTF / MIS / CNC give different leverage), so a mis-timed
+  // Start used to fall through to the manual Qty box (=1) for every order.
+  $('liveStatus').innerHTML = '<span style="color:var(--warning)">⏳ Sizing ' + pending.length + ' setups from Budget…</span>';
+  await computeBudgetQtys(pending);
+
+  // Per-stock size comes from the Qty column: global Budget, a per-stock Budget
+  // override, or a qty pinned in the Entry popup. Anything unsized is NOT armed
+  // (it used to fall through to a mystery 1-lot order).
+  const hasSize = d => budgetQty[d.token] && budgetQty[d.token].qty > 0;
+  const sized   = pending.filter(hasSize);
+  const unsized = pending.filter(d => !hasSize(d));
+  const qtyOf   = d => budgetQty[d.token] ? budgetQty[d.token].qty : 0;
+
+  if (budget <= 0 && sized.length === 0) {
+    alert('💰 Budget ₹ / stock is required for Auto-Trade.\n\nQty is derived from Budget ÷ real Kotak margin per share (for the selected product), so with no Budget nothing can be sized.\n\nSet the Budget box (or pin a size for individual stocks in their Entry popup) and press Start again.');
+    $('liveStatus').innerHTML = '🔴 Auto-Trade not started — Budget is empty';
+    return;
+  }
+
+  const stocksToTrade = sized.map(d => ({
     sym: d.sym,
     token: d.token,
     mother_high: d.mother_high,
+    mother_low: d.mother_low != null ? d.mother_low : null,   // weekly stop, if the scan has it
     sector: d.sector,
-    qty: (budgetQty[d.token] && budgetQty[d.token].qty) || null   // budget-computed qty
+    qty: qtyOf(d)
   }));
 
   if (stocksToTrade.length === 0) {
-    if (mode === 'REAL') alert('All stocks in this scan have already broken out.');
+    alert('❌ The margin API has not returned a size for any stock yet.\n\nWait a moment for the Qty column to fill (it queries Kotak RMS per stock), then press Start again.');
+    $('liveStatus').innerHTML = '🔴 Auto-Trade not started — no sizes';
     return;
+  }
+
+  const inr = n => '₹' + Math.round(n).toLocaleString('en-IN');
+  const pxOf = d => (latestTicks[d.token] ? Number(latestTicks[d.token]) : Number(d.mother_high) || 0);
+  const totalValue  = sized.reduce((a, d) => a + qtyOf(d) * pxOf(d), 0);
+  const totalMargin = sized.reduce((a, d) => a + qtyOf(d) * ((budgetQty[d.token] && budgetQty[d.token].perShare) || 0), 0);
+  const samples     = sized.slice(0, 6).map(d => `${d.sym} ${qtyOf(d)}`).join(', ');
+  const avgQ        = Math.round(sized.reduce((a, d) => a + qtyOf(d), 0) / sized.length);
+
+  if (mode === 'REAL') {
+    let msg = `⚠️ REAL MONEY → Kotak Neo\n\n`
+      + `Mode: REAL · Product: ${product}\n`
+      + `Budget: ${inr(budget)} per stock · margin needed ${inr(totalMargin)} (leverage from Kotak)\n`
+      + `Stocks armed: ${stocksToTrade.length}` + (avgQ ? ` · avg qty ${avgQ}` : '') + `\n`
+      + `Sizes: ${samples}${sized.length > 6 ? ' …' : ''}\n`
+      + `Full order value if all fire: ~${inr(totalValue)}\n`
+      + (unsized.length ? `\n⚠️ Skipping ${unsized.length} stock(s) with no size: ${unsized.slice(0, 5).map(d => d.sym).join(', ')}${unsized.length > 5 ? ' …' : ''}\n` : '')
+      + `\nTrigger: price crosses the mother candle high (live tick) → MARKET BUY.`
+      + `\nExit: SL to cost at +2R, then 12% trail; a REAL SELL goes out automatically.`
+      + `\n\nStart auto-trading?`;
+
+    if (product === 'MIS') {
+      msg += `\n\n🚨 Product = MIS (intraday): Kotak ~3:25 pm auto square-off kar dega — BTST overnight hold nahi milega. MTF/CNC chahiye.`;
+      const fixNow = confirm(msg + `\n\n[OK] = MTF pe switch karke start karo\n[Cancel] = bina start ke ruk jao`);
+      if (!fixNow) { $('liveStatus').innerHTML = '🔴 Auto-Trade not started'; return; }
+      product = 'MTF';
+      $('productType').value = 'MTF';
+      try { localStorage.setItem('ta_btst_product', 'MTF'); } catch (e) {}
+      budgetQty = {};                       // margin changes with product -> re-size
+      await computeBudgetQtys(pending);
+      const relisted = pending.map(d => ({ d, q: budgetQty[d.token] })).filter(x => x.q && x.q.qty > 0);
+      stocksToTrade.length = 0;
+      relisted.forEach(({ d, q }) => stocksToTrade.push({
+        sym: d.sym, token: d.token, mother_high: d.mother_high,
+        mother_low: d.mother_low != null ? d.mother_low : null, sector: d.sector, qty: q.qty
+      }));
+      $('liveStatus').innerHTML = `<span style="color: var(--warning); font-weight: 700;">🚀 Product switched to MTF — ${stocksToTrade.length} setups re-armed</span>`;
+    } else if (!confirm(msg)) {
+      $('liveStatus').innerHTML = '🔴 Auto-Trade not started';
+      return;
+    }
+  } else if (unsized.length) {
+    console.warn(`⚠️ [BTST Auto] PAPER: skipping ${unsized.length} unsized stock(s): ` + unsized.map(d => d.sym).join(', '));
   }
 
   try {
@@ -641,7 +708,7 @@ $('startAutoBtn').addEventListener('click', async () => {
       body: JSON.stringify({
         userId: getUserId(),
         stocks: stocksToTrade,
-        config: { tradeMode: mode, productType: product, qty: qty, budget: getBudget() }
+        config: { tradeMode: mode, productType: product, budget: budget }
       })
     });
     
@@ -649,7 +716,8 @@ $('startAutoBtn').addEventListener('click', async () => {
     if (json.success) {
       $('startAutoBtn').style.display = 'none';
       $('stopAutoBtn').style.display = 'inline-flex';
-      $('liveStatus').innerHTML = `<span style="color: var(--warning); font-weight: 700;">🚀 Auto-Trading ACTIVE (${mode} - ${product})</span>`;
+      $('liveStatus').innerHTML = `<span style="color: var(--warning); font-weight: 700;">🚀 Auto-Trading ACTIVE (${mode} - ${product}) · ${stocksToTrade.length} setups armed · Budget ${inr(budget)}/stock</span>`;
+      if (unsized.length) toast(`⏳ ${unsized.length} stock(s) not armed (no margin size yet): ${unsized.slice(0, 4).map(d => d.sym).join(', ')}${unsized.length > 4 ? '…' : ''} — press Start again in a second`, 'warn', 6000);
     } else {
       alert('Error: ' + json.error);
     }
@@ -730,8 +798,7 @@ function openEntryModal(token) {
   const globalBudget = getBudget();
   const budget = Number(o.budget) > 0 ? Number(o.budget) : globalBudget;
   const autoQty = budgetQty[modalToken] ? budgetQty[modalToken].qty : 0;
-  const qty = Number(o.qty) > 0 ? Math.floor(Number(o.qty))
-          : (autoQty || Math.max(1, parseInt($('tradeQty').value) || 1));
+  const qty = Number(o.qty) > 0 ? Math.floor(Number(o.qty)) : (autoQty || 1);
   const price = Number(o.price) > 0 ? Number(o.price) : (ltp ? +ltp.toFixed(2) : 0);
   const product = ['MTF', 'MIS', 'CNC'].includes(o.product) ? o.product : $('productType').value;
 
@@ -930,10 +997,14 @@ document.addEventListener('click', (ev) => {
 // Product default = MTF (set via `selected` in btst.html — BTST holds
 // overnight, MIS would get auto square-off at ~3:25 pm). If the user
 // deliberately picks MIS/CNC, remember that choice for the next load.
+// BTST holds overnight, so a fresh session ALWAYS starts on MTF. The last
+// choice is remembered only for MTF/CNC - MIS is never restored silently
+// (it gets auto-square-off by the broker, which kills a BTST position).
 try {
   const savedProd = localStorage.getItem('ta_btst_product');
-  if (savedProd && ['MIS', 'CNC', 'MTF'].includes(savedProd)) $('productType').value = savedProd;
-} catch (e) {}
+  if (savedProd === 'CNC' || savedProd === 'MTF') $('productType').value = savedProd;
+  else $('productType').value = 'MTF';
+} catch (e) { $('productType').value = 'MTF'; }
 $('productType').addEventListener('change', () => {
   try { localStorage.setItem('ta_btst_product', $('productType').value); } catch (e) {}
   budgetQty = {};   // margin/leverage depends on product -> recompute Qty column

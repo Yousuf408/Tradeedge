@@ -79,6 +79,7 @@ async function ensureKotakSession(userId, db, force = false) {
 export function registerWatchlistRoutes(app, deps) {
   const { db, auth } = deps;
   const router = express.Router();
+  const mcache = makeMarginCache(db);   // kotak_margin_cache (early: computeBudgets bhi use karta hai)
 
   // ─── 0. DB MIGRATION (safe, runs once at boot) ───────────
   (async () => {
@@ -175,8 +176,14 @@ export function registerWatchlistRoutes(app, deps) {
           calculateOrderMargin(username, sym, qty, price, product, side || 'B'));
         if (m.success && m.marginAvailable && Number(m.requiredMargin) > 0) {
           const userMargin = Number(m.requiredMargin);
+          // ✅ FETCH = STORE. Kotak se real margin milte hi kotak_margin_cache me
+          //    chala jata hai (watchlist add / modify / /list auto-heal yahi se
+          //    hoke aata hai) — agli baar Kotak call nahi, BTST Qty DB se.
+          mcache.upsert({ sym, product, price,
+            perShare: +(userMargin / Math.max(1, Number(qty) || 1)).toFixed(2) });
           return { userMargin, brokerMargin: Math.max(0, totalValue - userMargin), totalValue, marginSource: 'kotak' };
         }
+        mcache.markError(sym, product, m.error || 'no usable margin');
         console.error(`❌ [Watchlist] Real margin unavailable for ${sym}: ${m.error || 'Kotak sent no usable margin'} — storing NULL, auto-heals on next load`);
       } catch (e) {
         console.error(`❌ [Watchlist] Real margin call failed for ${sym}: ${e.message}`);
@@ -385,8 +392,9 @@ export function registerWatchlistRoutes(app, deps) {
   // Qty column ke liye Kotak call nahi chahiye — aapne table me MTF/Intraday
   // leverage/margin manually bhara hai. Read = instant, aur har REAL margin
   // call ka result wapas table me save (ek baar fetch = next time DB se).
-  const mcache = makeMarginCache(db);
   const cacheRefreshInflight = new Set();     // sym|product -> call in-flight
+  const cacheRefreshRetryAt = new Map();      // sym|product -> next allowed attempt
+  const CACHE_RETRY_MS = 15 * 60 * 1000;      // fail hone pe 15 min chup (stCode 300015 loop)
 
   // ONE real Kotak RMS call for ONE stock + write-back to the cache.
   async function liveMarginCheck(username, sym, price, product, token, qty = 1) {
@@ -410,13 +418,17 @@ export function registerWatchlistRoutes(app, deps) {
   function refreshCacheInBackground(username, sym, price, product, token) {
     const key = `${mcache.bareSym(sym)}|${String(product || 'MTF').toUpperCase()}`;
     if (!mcache.bareSym(sym) || !(price > 0) || cacheRefreshInflight.has(key)) return;
+    if (Date.now() < (cacheRefreshRetryAt.get(key) || 0)) return;   // recent fail -> backoff
     cacheRefreshInflight.add(key);
     (async () => {
       try {
         const r = await liveMarginCheck(username, sym, price, product, token, 1);
-        if (r) console.log(`🧾 [margin-cache] ${sym} ${product}: ₹${r.perShare}/share → table me save (ab se DB se)`);
-      } catch (e) { console.error(`[margin-cache] refresh ${sym}:`, e.message); }
-      finally { cacheRefreshInflight.delete(key); }
+        if (r) { cacheRefreshRetryAt.delete(key); console.log(`🧾 [margin-cache] ${sym} ${product}: ₹${r.perShare}/share → table me save (ab se DB se)`); }
+        else cacheRefreshRetryAt.set(key, Date.now() + CACHE_RETRY_MS);
+      } catch (e) {
+        cacheRefreshRetryAt.set(key, Date.now() + CACHE_RETRY_MS);
+        console.error(`[margin-cache] refresh ${sym}:`, e.message);
+      } finally { cacheRefreshInflight.delete(key); }
     })();
   }
 

@@ -334,7 +334,7 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
   router.post('/entry', async (req, res) => {
     try {
       const userId = String(req.body?.userId || req.user?.username || '').trim();
-      const { sym, token, qty, product, ltp, scanDate, week, motherDate } = req.body || {};
+      const { sym, token, qty, product, ltp, entryPrice, scanDate, week, motherDate } = req.body || {};
       if (!userId) return res.status(400).json({ success: false, error: 'Missing userId' });
       if (!sym) return res.status(400).json({ success: false, error: 'Missing sym' });
       if (typeof app.placeBtstEntry !== 'function') {
@@ -344,6 +344,7 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
       const out = await app.placeBtstEntry(userId, {
         sym, token, qty, product,
         ltp: Number(ltp) > 0 ? Number(ltp) : null,   // server-side LTP fallback below
+        entryPrice: Number(entryPrice) > 0 ? Number(entryPrice) : null,  // manual popup: exact LIMIT
         scanDate, week, motherDate
       });
       return res.status(out.ok ? 200 : 400).json(out);

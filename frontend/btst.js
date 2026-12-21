@@ -83,6 +83,7 @@ const formatDateTimeNoSec = (ts) => {
 };
 
 let scanData = [];
+let lastScanWeek = null;   // Monday of the week the CURRENT scan came from (fresh-week entry gate)
 let todayEntries = {};   // SYM -> { status, order_id } for today's manual BTST entries
 let btstRows = {};       // token -> { sym, mother_high, mother_date } (for the Entry button)
 let liveSSE = null;
@@ -333,6 +334,14 @@ function updateLiveUI(ticks) {
       data.badgeEl.innerHTML = `<span class="badge b-warn">⚠️ FAKE</span>`;
       data.trEl.style.backgroundColor = 'rgba(239, 68, 68, 0.08)';
     }
+
+    // 2b. >0.5% above Mother High = extended -> auto engine does NOT chase,
+    //     it waits for the retest back into the entry window.
+    else if (price > data.mother_high * 1.005) {
+      data.hasCrossed = true;
+      data.badgeEl.innerHTML = `<span class="badge b-warn">🚫 EXT · wait retest</span>`;
+      data.trEl.style.backgroundColor = 'rgba(243, 156, 18, 0.08)';
+    }
   }
 
   // Recalculate summary confirmed counter dynamically on live tick update
@@ -374,6 +383,7 @@ async function runScan(isAutoRefresh = false) {
     
     scanData = json.data; 
     motherHighMap = {}; 
+    lastScanWeek = json.week || null;   // fresh-week entry gate
     
     if (scanData.length > 0) {
       const tokens = scanData.map(d => d.token);
@@ -432,9 +442,11 @@ async function runScan(isAutoRefresh = false) {
       scanMs: json.scanMs 
     });
 
-    if (!isAutoRefresh && scanData.length > 0 && $('tradeMode').value === 'PAPER') {
+    if (!isAutoRefresh && scanData.length > 0 && $('tradeMode').value === 'PAPER'
+        && isLiveScanDate() && json.week === getWeekMonday()) {   // FRESH WEEK ONLY
     const stocksToTrade = scanData.filter(d => d.is_breakout !== 'Yes' && d.is_breakout !== 'Ignore').map(d => ({
   sym: d.sym, token: d.token, mother_high: d.mother_high, sector: d.sector,
+  ema_state: d.ema_state || null, ema_dist_pct: d.ema_dist_pct != null ? Number(d.ema_dist_pct) : null,
   qty: (budgetQty[d.token] && budgetQty[d.token].qty) || null
    }));
       
@@ -609,12 +621,30 @@ $('startAutoBtn').addEventListener('click', async () => {
     return;
   }
 
+  // FRESH WEEK ONLY: entry sirf is hafte ke breakouts pe. Purani week ki list
+  // (DB cache) me breakout already ho chuka hai -> usme entry = false entry.
+  const thisWeekMonday = getWeekMonday();
+  if (!isLiveScanDate() || (lastScanWeek && lastScanWeek !== thisWeekMonday)) {
+    alert(`🚫 Auto-Trade is allowed only for THIS week's setups.\n\nLoaded scan week: ${lastScanWeek || 'unknown'} · Current week: ${thisWeekMonday}\n\nSelect a date inside the current week and Scan again (or tick "Force refresh").`);
+    $('liveStatus').innerHTML = '🔴 Auto-Trade blocked — past week setup';
+    return;
+  }
+
   const mode = $('tradeMode').value;
   let product = $('productType').value;
   const budget = getBudget();          // Budget is the single sizing source
 
   // Stocks to arm: pending setups only (already-broken and Ignore rows are out)
   const pending = scanData.filter(d => d.is_breakout !== 'Yes' && d.is_breakout !== 'Ignore');
+  // 0.5% rule: live price already above Mother High + 0.5% = extended, NOT chasing.
+  // (Backend same check per-tick karta hai — ye sirf Start se pehle transparent warn.)
+  const extended = pending.filter(d => {
+    const mh = Number(d.mother_high), ltp = latestTicks[d.token] ? Number(latestTicks[d.token]) : null;
+    return mh > 0 && ltp != null && ltp > mh * 1.005;
+  });
+  if (extended.length) {
+    console.warn(`🚫 [BTST] ${extended.length} setup(s) already >0.5% above Mother High -> no chase, entry only on retest into the level: ` + extended.slice(0, 8).map(d => d.sym).join(', '));
+  }
   if (pending.length === 0) {
     if (mode === 'REAL') alert('All stocks in this scan have already broken out or are ignored.');
     return;
@@ -645,6 +675,8 @@ $('startAutoBtn').addEventListener('click', async () => {
     token: d.token,
     mother_high: d.mother_high,
     mother_low: d.mother_low != null ? d.mother_low : null,   // weekly stop, if the scan has it
+    ema_state: d.ema_state || null,                           // 10 EMA gate (2nd requirement)
+    ema_dist_pct: d.ema_dist_pct != null ? Number(d.ema_dist_pct) : null,
     sector: d.sector,
     qty: qtyOf(d)
   }));
@@ -670,7 +702,8 @@ $('startAutoBtn').addEventListener('click', async () => {
       + `Sizes: ${samples}${sized.length > 6 ? ' …' : ''}\n`
       + `Full order value if all fire: ~${inr(totalValue)}\n`
       + (unsized.length ? `\n⚠️ Skipping ${unsized.length} stock(s) with no size: ${unsized.slice(0, 5).map(d => d.sym).join(', ')}${unsized.length > 5 ? ' …' : ''}\n` : '')
-      + `\nTrigger: price crosses the mother candle high (live tick) → MARKET BUY.`
+      + `\nTrigger: live price crosses Mother High → MARKET BUY, but ONLY within +0.5% of Mother High (no chasing an extended move — wait for the retest).`
+      + `\nGate: 10 EMA (2nd rule) — Above = OK, Below & ≤3% = OK, Below & >3% = entry blocked.`
       + `\nExit: SL to cost at +2R, then 12% trail; a REAL SELL goes out automatically.`
       + `\n\nStart auto-trading?`;
 
@@ -687,7 +720,9 @@ $('startAutoBtn').addEventListener('click', async () => {
       stocksToTrade.length = 0;
       relisted.forEach(({ d, q }) => stocksToTrade.push({
         sym: d.sym, token: d.token, mother_high: d.mother_high,
-        mother_low: d.mother_low != null ? d.mother_low : null, sector: d.sector, qty: q.qty
+        mother_low: d.mother_low != null ? d.mother_low : null, sector: d.sector, qty: q.qty,
+        ema_state: d.ema_state || null,
+        ema_dist_pct: d.ema_dist_pct != null ? Number(d.ema_dist_pct) : null
       }));
       $('liveStatus').innerHTML = `<span style="color: var(--warning); font-weight: 700;">🚀 Product switched to MTF — ${stocksToTrade.length} setups re-armed</span>`;
     } else if (!confirm(msg)) {
@@ -708,6 +743,7 @@ $('startAutoBtn').addEventListener('click', async () => {
       body: JSON.stringify({
         userId: getUserId(),
         stocks: stocksToTrade,
+        scanWeek: thisWeekMonday,          // backend fresh-week guard
         config: { tradeMode: mode, productType: product, budget: budget }
       })
     });

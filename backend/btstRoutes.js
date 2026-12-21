@@ -18,6 +18,124 @@ import express from 'express';
 import { placeOrder } from './brokers/kotak/Kotak_Orders.js';
 import YahooFinance from 'yahoo-finance2';
 
+/* ============================================================
+   ENTRY ZONE ENGINE (pure, no imports) — buy only NEAR the mother
+   candle high. Fresh break inside the zone, or a retest that dips and
+   bounces. Extended prices are never chased.
+   ============================================================ */
+// ZONE-BEGIN  (the test harness extracts everything between the markers)
+export const DEFAULT_CAPS = {
+  maxPct:    0.5,   // entry allowed only up to +0.5% above the mother high
+  minPct:   -0.5,   // a retest may dip 0.5% below the high and still count
+  failPct:    2,    // 2% below the high = breakout failed, drop the setup
+  bouncePct:  0.3   // needs to lift 0.3% off the retest low = real bounce
+};
+
+export const clampCaps = (caps = {}) => ({
+  maxPct:    Number.isFinite(+caps.maxPct)    ? Math.max(0, +caps.maxPct)      : DEFAULT_CAPS.maxPct,
+  minPct:    Number.isFinite(+caps.minPct)    ? -Math.abs(+caps.minPct)      : DEFAULT_CAPS.minPct,   // always a dip BELOW the high
+  failPct:   Number.isFinite(+caps.failPct)   ? Math.max(0, +caps.failPct)     : DEFAULT_CAPS.failPct,
+  bouncePct: Number.isFinite(+caps.bouncePct) ? Math.max(0, +caps.bouncePct)   : DEFAULT_CAPS.bouncePct
+});
+
+const r2 = n => +Number(n).toFixed(2);
+
+export function zoneOf(motherHigh, caps = DEFAULT_CAPS) {
+  const mh = Number(motherHigh) || 0;
+  if (!(mh > 0)) return null;
+  const c = clampCaps(caps);
+  return {
+    mh,
+    hi:   r2(mh * (1 + c.maxPct  / 100)),   // ceiling of the entry zone
+    lo:   r2(mh * (1 + c.minPct  / 100)),   // deepest acceptable retest
+    fail: r2(mh * (1 - c.failPct / 100))    // below this the setup is dead
+  };
+}
+
+// how far the price sits above the mother high, in %
+export const extPct = (price, motherHigh) => {
+  const mh = Number(motherHigh) || 0, p = Number(price) || 0;
+  return mh > 0 ? +(((p - mh) / mh) * 100).toFixed(2) : null;
+};
+
+/**
+ * 5-minute close confirmation hook.
+ * close above mother high  -> ARMED (fresh, still in zone)
+ * ...but already beyond the zone ceiling -> WAIT_PULLBACK (never chase)
+ * close back below the high -> disarm a plain ARMED row (WAIT_PULLBACK keeps
+ * waiting: that dip is exactly what we are waiting for)
+ */
+export function armOn5mClose(stock, close, high, caps = DEFAULT_CAPS) {
+  const z = zoneOf(stock.mother_high, caps);
+  const out = { state: stock.state, fired: null };
+  if (!z) return out;
+  const c = r2(close);
+
+  if (c > z.mh) {
+    if (c > z.hi) {
+      stock.state = 'WAIT_PULLBACK';
+      stock.pb_low = Math.min(Number(stock.pb_low) || c, c);
+      out.state = stock.state;
+      out.fired = `extended +${extPct(c, z.mh)}% at the 5m close → waiting for a retest into ≤ ₹${z.hi}`;
+      return out;
+    }
+    stock.state = 'ARMED';
+    stock.armed_high = r2(high);
+    out.state = stock.state;
+    return out;
+  }
+  if (stock.state === 'ARMED') { stock.state = 'WAITING'; stock.armed_high = null; out.state = 'WAITING'; }
+  return out;
+}
+
+/**
+ * Per-tick gate. Mutates stock.state / stock.pb_low and answers:
+ *   fire  -> place the entry order at this tick
+ *   note  -> human-readable log line (state change / reason)
+ */
+export function gate(stock, price, caps = DEFAULT_CAPS) {
+  const z = zoneOf(stock.mother_high, caps);
+  const p = Number(price);
+  if (!z || !(p > 0)) return { fire: false };
+
+  if (stock.state === 'DROPPED' || stock.triggered) return { fire: false };
+
+  // dead setup first: below the fail line, no entry today
+  if (p < z.fail) {
+    stock.state = 'DROPPED';
+    return { fire: false, note: `₹${r2(p)} < fail line ₹${z.fail} (${extPct(p, z.mh)}% vs mother high) → setup dropped` };
+  }
+
+  if (stock.state === 'ARMED') {
+    // ran away above the zone -> stop chasing, wait for the retest
+    if (p > z.hi) {
+      stock.state = 'WAIT_PULLBACK';
+      stock.pb_low = p;
+      return { fire: false, note: `₹${r2(p)} is +${extPct(p, z.mh)}% above the high (> +${clampCaps(caps).maxPct}%) → waiting for a retest into ≤ ₹${z.hi}` };
+    }
+    if (p > (Number(stock.armed_high) || z.hi)) return { fire: true };
+    return { fire: false };
+  }
+
+  if (stock.state === 'WAIT_PULLBACK') {
+    const low = Number(stock.pb_low);
+    if (!(low > 0) || p < low) stock.pb_low = r2(p);            // track the retest low
+    const l = stock.pb_low;
+    const c = clampCaps(caps);
+    const reached  = l <= z.hi;                                  // it did come back to the high
+    const stillIn  = p <= z.hi;                                  // and we are not buying the chase
+    const bounced  = p >= l * (1 + c.bouncePct / 100);           // off-the-low bounce = retest holding
+    if (reached && stillIn && bounced) {
+      return { fire: true, note: `retest low ₹${l} (+${extPct(l, z.mh)}%) bounced to ₹${r2(p)} (+${extPct(p, z.mh)}%) → entry` };
+    }
+    return { fire: false };
+  }
+
+  return { fire: false };   // WAITING — still needs the 5m close confirmation
+}
+// ZONE-END
+
+
 const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey'] });
 const activeTraders = new Map();
 const swingPositions = new Map();
@@ -309,17 +427,40 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
     const { userId, stocks, config } = req.body;
     if (!userId || !stocks) return res.status(400).json({ success: false, error: 'Invalid payload' });
 
-    const list = stocks.map(s => ({
-      sym: s.sym, token: String(s.token),
-      qty: Number(s.qty) > 0 ? Math.floor(Number(s.qty)) : null,   // Budget-derived / pinned qty (frontend)
-      mother_high: Number(s.mother_high),
-      mother_low: s.mother_low != null ? Number(s.mother_low) : null,   // weekly stop = mother week low
-      sector: s.sector || 'MISC',
-      state: 'WAITING', armed_high: null, triggered: false
-    }));
+    // Entry zone: buy only near the mother HIGH (fresh break) or on its retest.
+    // Anything already extended beyond +maxPct is never chased -> WAIT_PULLBACK.
+    const caps = clampCaps({
+      maxPct:    config?.entryMaxPct,
+      minPct:    config?.entryMinPct,
+      failPct:   config?.entryFailPct,
+      bouncePct: config?.entryBouncePct
+    });
 
-    activeTraders.set(String(userId), { watchlist: list, config });
-    res.json({ success: true, count: list.length });
+    const list = stocks.map(st => {
+      const row = {
+        sym: st.sym, token: String(st.token),
+        qty: Number(st.qty) > 0 ? Math.floor(Number(st.qty)) : null,   // Budget-derived / pinned qty (frontend)
+        mother_high: Number(st.mother_high),
+        mother_low: st.mother_low != null ? Number(st.mother_low) : null,   // weekly stop = mother week low
+        sector: st.sector || 'MISC',
+        state: 'WAITING', armed_high: null, pb_low: null, triggered: false
+      };
+      const z = zoneOf(row.mother_high, caps);
+      const ltp = Number(st.ltp) > 0 ? Number(st.ltp) : 0;
+      row.zone = z ? { hi: z.hi, lo: z.lo, fail: z.fail } : null;
+      row.ext_pct = ltp > 0 ? extPct(ltp, row.mother_high) : null;
+      row.extended = !!(z && ltp > z.hi);        // already away from the high at arm time
+      return row;
+    });
+
+    activeTraders.set(String(userId), { watchlist: list, config, caps });
+    const waiting = list.filter(r => r.extended);
+    if (waiting.length) {
+      console.log(`🚦 [SWING] ${waiting.length}/${list.length} setups are above the +${caps.maxPct}% entry zone -> waiting for a retest into <= ₹${waiting.slice(0, 4).map(w => w.zone.hi).join(', ')}${waiting.length > 4 ? ', …' : ''}`);
+    }
+    res.json({ success: true, count: list.length, caps,
+               in_zone: list.length - waiting.length,
+               waiting_retest: waiting.map(r => ({ sym: r.sym, token: r.token, ext_pct: r.ext_pct, ceiling: r.zone.hi })) });
   });
 
   router.post('/stop', (req, res) => {
@@ -381,12 +522,13 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
     for (const [, data] of activeTraders.entries()) {
       const stock = data.watchlist.find(s => s.token === tk && !s.triggered);
       if (!stock) continue;
-      if (close > stock.mother_high) {
-        if (stock.state !== 'ARMED') console.log(`⏳ [SWING] ${stock.sym} 5m closed above WEEKLY Mother High (₹${close} > ₹${stock.mother_high}). Armed at ₹${high}`);
-        stock.state = 'ARMED'; stock.armed_high = high;
-      } else if (stock.state === 'ARMED') {
+      const before = stock.state;
+      const out = armOn5mClose(stock, close, high, data.caps || DEFAULT_CAPS);
+      if (out.fired) { console.log(`🚦 [SWING] ${stock.sym}: ${out.fired}`); continue; }
+      if (stock.state === 'ARMED' && before !== 'ARMED') {
+        console.log(`⏳ [SWING] ${stock.sym} 5m closed above WEEKLY Mother High (₹${close} > ₹${stock.mother_high}) and inside the entry zone. Armed at ₹${high}`);
+      } else if (before === 'ARMED' && stock.state === 'WAITING') {
         console.log(`❌ [SWING] ${stock.sym} 5m closed below weekly Mother High. Disarmed.`);
-        stock.state = 'WAITING'; stock.armed_high = null;
       }
     }
   };
@@ -405,7 +547,13 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
 
     for (const [userId, data] of activeTraders.entries()) {
       const stock = data.watchlist.find(s => s.token === tk && !s.triggered);
-      if (!stock || stock.state !== 'ARMED' || !(Number(price) > stock.armed_high)) continue;
+      if (!stock) continue;
+
+      // entry-zone gate: fire on a fresh break INSIDE the zone, or on a retest
+      // that bounced. An extended price never fires - it waits for the pullback.
+      const g = gate(stock, price, data.caps || DEFAULT_CAPS);
+      if (g.note) console.log(`🚦 [SWING] ${stock.sym}: ${g.note}`);
+      if (!g.fire) continue;
 
       const config = data.config || {};
       // A setup with no explicit size must NOT become a mystery 1-lot order.

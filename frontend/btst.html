@@ -1,3 +1,7 @@
+
+
+
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -294,8 +298,7 @@
       <option value="MTF" selected>MTF (default)</option>
     </select>
 
-    <input type="number" id="tradeBudget" min="0" step="500" placeholder="Budget ₹ / stock" style="width: 150px;" title="User capital per stock (default for all rows). Per-stock Qty = Budget / Kotak real MTF margin per share (leverage) — shown in the Qty column. Override for a single stock inside its Entry popup. 0 = use manual Qty.">
-    <input type="number" id="tradeQty" value="1" min="1" placeholder="Qty" style="width: 70px;" title="Fallback qty per trade (used only when Budget is 0/empty)">
+    <input type="number" id="tradeBudget" min="0" step="500" placeholder="Budget ₹ / stock *" style="width: 165px;" title="Capital per stock — the ONLY sizing input. Qty = Budget / real Kotak margin per share for the selected product (MTF/MIS/CNC), shown in the Qty column and used by Auto-Trade. Fine-tune a single stock inside its Entry popup.">
 
     <button class="btn btn-success" id="startAutoBtn">🚀 Start Auto-Trade</button>
     <button class="btn btn-danger" id="stopAutoBtn" style="display: none;">🛑 Stop Auto-Trade</button>
@@ -323,7 +326,7 @@
           <th>breakout_rvol</th>
           <th>breakout_time</th>
           <th>is_breakout</th>
-          <th>Qty</th> <!-- Budget / real Kotak MTF margin per share -->
+          <th title="Qty = Budget ₹ ÷ real Kotak margin per share for the selected product (MTF / MIS / CNC). ✎ = size pinned for this stock in its Entry popup.">Qty</th> <!-- Budget / real Kotak margin per share -->
           <th>Entry</th> <!-- manual order -> Kotak (same plumbing as watchlist) -->
           <th>10 EMA</th> <!-- mother candle vs weekly EMA(10) -->
           <th>Sector Rank</th>

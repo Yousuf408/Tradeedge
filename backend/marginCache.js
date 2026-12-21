@@ -151,7 +151,10 @@ export function makeMarginCache(db) {
           WHERE UPPER(kotak_sym) = $6 OR UPPER(sym) = $1`,
         [key, m.toFixed(4), px.toFixed(2), derivedLev, token ? String(token) : null, kotakSym(key)]
       );
-      if (upd.rowCount > 0) return true;
+      if (upd.rowCount > 0) {
+        console.log(`🧾 [margin-cache] SAVED ${kotakSym(key)} ${p}: ₹${m}/share @ ₹${px} (row updated)`);
+        return true;
+      }
       await db.query(
         `INSERT INTO kotak_margin_cache
            (sym, kotak_sym, ${c.mps}, ${c.lev}, ref_price, ref_date, ${c.el}, ${c.ts},
@@ -159,6 +162,7 @@ export function makeMarginCache(db) {
          VALUES ($1, $2, $3, $4, $5, CURRENT_DATE, TRUE, NOW(), NOW(), $6)`,
         [key, `${key}-EQ`, m.toFixed(4), derivedLev, px.toFixed(2), token ? String(token) : null]
       );
+      console.log(`🧾 [margin-cache] SAVED ${key} ${p}: ₹${m}/share @ ₹${px} (new row inserted)`);
       return true;
     } catch (e) {
       console.error(`[margin-cache] upsert ${sym} ${p}:`, e.message);

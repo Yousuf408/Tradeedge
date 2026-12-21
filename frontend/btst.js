@@ -442,9 +442,8 @@ async function runScan(isAutoRefresh = false) {
       scanMs: json.scanMs 
     });
 
-    if (!isAutoRefresh && scanData.length > 0 && $('tradeMode').value === 'PAPER'
-        && isLiveScanDate() && json.week === getWeekMonday()) {   // FRESH WEEK ONLY
-    const stocksToTrade = scanData.filter(d => d.is_breakout !== 'Yes' && d.is_breakout !== 'Ignore').map(d => ({
+    if (!isAutoRefresh && scanData.length > 0 && $('tradeMode').value === 'PAPER' && isLiveScanDate()) {
+    const stocksToTrade = scanData.filter(d => d.is_breakout !== 'Ignore' && isFreshWeekBreakout(d)).map(d => ({
   sym: d.sym, token: d.token, mother_high: d.mother_high, sector: d.sector,
   ema_state: d.ema_state || null, ema_dist_pct: d.ema_dist_pct != null ? Number(d.ema_dist_pct) : null,
   qty: (budgetQty[d.token] && budgetQty[d.token].qty) || null
@@ -460,6 +459,17 @@ async function runScan(isAutoRefresh = false) {
       $('tbody').innerHTML = `<tr><td colspan="15" style="text-align:center; padding: 20px; color: var(--danger);">Error: ${e.message}</td></tr>`;
     }
   }
+}
+
+// FRESH WEEK = jis week me BREAKOUT hua (mother_date nahi — wo kitna bhi purana
+// ho sakta hai). breakout_time_ist backend se IST string aati hai "YYYY-MM-DD HH:MM:SS".
+// Rows with no breakout yet = future setups, wo bhi fresh maane jaayenge.
+function isFreshWeekBreakout(d) {
+  if (!d.breakout_time_ist) return true;
+  const day = String(d.breakout_time_ist).slice(0, 10);
+  const mon = getWeekMonday();                    // current running week (Mon-Fri)
+  const fri = (() => { const x = new Date(mon + 'T00:00:00+05:30'); x.setUTCDate(x.getUTCDate() + 4); return x.toISOString().slice(0, 10); })();
+  return day >= mon && day <= fri;
 }
 
 // ─── 4. RENDER UI ─────────────────────────────────────────
@@ -621,12 +631,12 @@ $('startAutoBtn').addEventListener('click', async () => {
     return;
   }
 
-  // FRESH WEEK ONLY: entry sirf is hafte ke breakouts pe. Purani week ki list
-  // (DB cache) me breakout already ho chuka hai -> usme entry = false entry.
+  // FRESH WEEK: arm list niche breakout_time se filter hoti hai. Ye sirf tab rokta
+  // jab screen pe IS week ka setup hi nahi (jaise puri purani date ka scan).
   const thisWeekMonday = getWeekMonday();
-  if (!isLiveScanDate() || (lastScanWeek && lastScanWeek !== thisWeekMonday)) {
-    alert(`🚫 Auto-Trade is allowed only for THIS week's setups.\n\nLoaded scan week: ${lastScanWeek || 'unknown'} · Current week: ${thisWeekMonday}\n\nSelect a date inside the current week and Scan again (or tick "Force refresh").`);
-    $('liveStatus').innerHTML = '🔴 Auto-Trade blocked — past week setup';
+  if (!scanData.some(d => d.is_breakout !== 'Ignore' && isFreshWeekBreakout(d))) {
+    alert(`🚫 Auto-Trade is allowed only for THIS week's breakouts.\n\nCurrent week: ${thisWeekMonday} → +4 days\nNo row in this scan has a breakout inside that window.\n\n(Setup ki mother candle purani ho sakti hai — wo theek hai, breakout is week ka hona chahiye.)`);
+    $('liveStatus').innerHTML = '🔴 Auto-Trade blocked — no current-week breakout';
     return;
   }
 
@@ -634,34 +644,47 @@ $('startAutoBtn').addEventListener('click', async () => {
   let product = $('productType').value;
   const budget = getBudget();          // Budget is the single sizing source
 
-  // Stocks to arm: pending setups only (already-broken and Ignore rows are out)
-  const pending = scanData.filter(d => d.is_breakout !== 'Yes' && d.is_breakout !== 'Ignore');
+  // Stocks to arm: CURRENT-WEEK breakouts only.
+  // NOTE: 'Yes' ko ab block nahi kar rahe — 'Yes' ka matlab breakout IS week me hua
+  // (breakout_time check niche). Aise stocks engine LEVEL_UP state me retest ka wait
+  // karenge (+0.5% se upar kabhi chase nahi). Mother candle date purani ho to bhi
+  // chalega — wo sirf batata hai level kis din bna tha.
+  const pending = scanData.filter(d => d.is_breakout !== 'Ignore');
+  const fresh = pending.filter(isFreshWeekBreakout);
+  const stale = pending.filter(d => !isFreshWeekBreakout(d));
+  if (stale.length) {
+    console.warn(`🚫 [BTST] ${stale.length} setup(s) ka breakout IS week ka nahi -> not armed: ` +
+      stale.slice(0, 8).map(d => `${d.sym}(${String(d.breakout_time_ist).slice(0,10)})`).join(', '));
+  }
+
   // 0.5% rule: live price already above Mother High + 0.5% = extended, NOT chasing.
   // (Backend same check per-tick karta hai — ye sirf Start se pehle transparent warn.)
-  const extended = pending.filter(d => {
+  const extended = fresh.filter(d => {
     const mh = Number(d.mother_high), ltp = latestTicks[d.token] ? Number(latestTicks[d.token]) : null;
     return mh > 0 && ltp != null && ltp > mh * 1.005;
   });
   if (extended.length) {
     console.warn(`🚫 [BTST] ${extended.length} setup(s) already >0.5% above Mother High -> no chase, entry only on retest into the level: ` + extended.slice(0, 8).map(d => d.sym).join(', '));
   }
-  if (pending.length === 0) {
-    if (mode === 'REAL') alert('All stocks in this scan have already broken out or are ignored.');
+  if (fresh.length === 0) {
+    if (mode === 'REAL') alert('No CURRENT-week breakouts to arm (all are ignored or from past weeks).');
+    $('liveStatus').innerHTML = '🔴 Auto-Trade not started — no fresh-week setups';
     return;
   }
+  const ready = fresh;   // fresh = pending minus old-week breakouts
 
   // SIZE THEM FIRST. Budget -> per-stock qty uses the real Kotak margin for the
   // selected product (MTF / MIS / CNC give different leverage), so a mis-timed
   // Start used to fall through to the manual Qty box (=1) for every order.
-  $('liveStatus').innerHTML = '<span style="color:var(--warning)">⏳ Sizing ' + pending.length + ' setups from Budget…</span>';
-  await computeBudgetQtys(pending);
+  $('liveStatus').innerHTML = '<span style="color:var(--warning)">⏳ Sizing ' + ready.length + ' fresh-week setups from Budget…</span>';
+  await computeBudgetQtys(ready);
 
   // Per-stock size comes from the Qty column: global Budget, a per-stock Budget
   // override, or a qty pinned in the Entry popup. Anything unsized is NOT armed
   // (it used to fall through to a mystery 1-lot order).
   const hasSize = d => budgetQty[d.token] && budgetQty[d.token].qty > 0;
-  const sized   = pending.filter(hasSize);
-  const unsized = pending.filter(d => !hasSize(d));
+  const sized   = ready.filter(hasSize);
+  const unsized = ready.filter(d => !hasSize(d));
   const qtyOf   = d => budgetQty[d.token] ? budgetQty[d.token].qty : 0;
 
   if (budget <= 0 && sized.length === 0) {
@@ -677,6 +700,7 @@ $('startAutoBtn').addEventListener('click', async () => {
     mother_low: d.mother_low != null ? d.mother_low : null,   // weekly stop, if the scan has it
     ema_state: d.ema_state || null,                           // 10 EMA gate (2nd requirement)
     ema_dist_pct: d.ema_dist_pct != null ? Number(d.ema_dist_pct) : null,
+    breakout_time_ist: d.breakout_time_ist || null,           // fresh-week proof
     sector: d.sector,
     qty: qtyOf(d)
   }));
@@ -715,14 +739,15 @@ $('startAutoBtn').addEventListener('click', async () => {
       $('productType').value = 'MTF';
       try { localStorage.setItem('ta_btst_product', 'MTF'); } catch (e) {}
       budgetQty = {};                       // margin changes with product -> re-size
-      await computeBudgetQtys(pending);
-      const relisted = pending.map(d => ({ d, q: budgetQty[d.token] })).filter(x => x.q && x.q.qty > 0);
+      await computeBudgetQtys(ready);
+      const relisted = ready.map(d => ({ d, q: budgetQty[d.token] })).filter(x => x.q && x.q.qty > 0);
       stocksToTrade.length = 0;
       relisted.forEach(({ d, q }) => stocksToTrade.push({
         sym: d.sym, token: d.token, mother_high: d.mother_high,
         mother_low: d.mother_low != null ? d.mother_low : null, sector: d.sector, qty: q.qty,
         ema_state: d.ema_state || null,
-        ema_dist_pct: d.ema_dist_pct != null ? Number(d.ema_dist_pct) : null
+        ema_dist_pct: d.ema_dist_pct != null ? Number(d.ema_dist_pct) : null,
+        breakout_time_ist: d.breakout_time_ist || null
       }));
       $('liveStatus').innerHTML = `<span style="color: var(--warning); font-weight: 700;">🚀 Product switched to MTF — ${stocksToTrade.length} setups re-armed</span>`;
     } else if (!confirm(msg)) {

@@ -321,17 +321,15 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
     const { userId, stocks, config } = req.body;
     if (!userId || !stocks) return res.status(400).json({ success: false, error: 'Invalid payload' });
 
-    // FRESH WEEK ONLY: auto-engine sirf is hafte ke setups trade kare.
-    // Past-week list me breakout already ho chuka -> wahan entry = false entry.
+    // FRESH WEEK: asli gate frontend ka breakout_time (Mon-Fri of current week) hai.
+    // scanWeek sirf informational hai — mother candle kitni bhi purani week ka ho
+    // sakta hai, isliye usse kabhi reject nahi karte.
     const thisWeek = weekStart(todayIST());
     const _pw = new Date(thisWeek + 'T00:00:00+05:30'); _pw.setUTCDate(_pw.getUTCDate() - 7);
     const prevWeek = _pw.toISOString().slice(0, 10);
     const scanWeek = req.body.scanWeek ? String(req.body.scanWeek).slice(0, 10) : null;
     if (scanWeek && scanWeek !== thisWeek && scanWeek !== prevWeek) {
-      return res.status(400).json({
-        success: false,
-        error: `Auto-Trade allowed only for the CURRENT week's setups (scan week ${scanWeek} is old; current week ${thisWeek}). Re-scan a date inside this week.`
-      });
+      console.warn(`⚠️ [SWING] start: scanWeek ${scanWeek} is older than ${prevWeek} — rows are still filtered by breakout_time on the frontend`);
     }
 
     const list = stocks.map(s => ({
@@ -341,6 +339,7 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
       mother_low: s.mother_low != null ? Number(s.mother_low) : null,   // weekly stop = mother week low
       ema_state: s.ema_state || null,        // 10 EMA vs mother candle (scan se aata hai)
       ema_dist_pct: s.ema_dist_pct != null ? Number(s.ema_dist_pct) : null,
+      breakout_time: s.breakout_time_ist || null,   // IS week ka breakout? (frontend isko filter karta hai)
       sector: s.sector || 'MISC',
       state: 'WAITING', armed_high: null, triggered: false, breakout_seen: false
     }));

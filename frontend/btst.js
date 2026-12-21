@@ -37,6 +37,27 @@ const $ = id => document.getElementById(id);
 const fmt = (v, d = 2) => v === null || v === undefined ? '—' : Number(v).toFixed(d);
 const pctClass = v => v > 0 ? 'pos' : v < 0 ? 'neg' : '';
 
+// Helper: Monday of the CURRENT trading week (Mon-Fri), IST based.
+// Sunday is treated as part of the week that just ended, so you get that
+// week's Monday (the last completed session) instead of a future date.
+function getWeekMonday() {
+  const d = new Date(Date.now() + 5.5 * 3600 * 1000);
+  const day = d.getUTCDay();                 // weekday in IST terms
+  const diff = day === 0 ? -6 : 1 - day;     // Sun -> last Mon, Mon -> 0, Sat -> -5
+  d.setUTCDate(d.getUTCDate() + diff);
+  return d.toISOString().slice(0, 10);
+}
+
+const todayIst = () => new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().split('T')[0];
+
+// Live ticking / auto-refresh is only allowed while the selected mother date
+// belongs to the CURRENT week (or is today / last working day).
+function isLiveScanDate() {
+  const sel = $('scanDate') ? $('scanDate').value : '';
+  if (!sel) return false;
+  return sel === todayIst() || sel === getLastWorkingDay() || sel >= getWeekMonday();
+}
+
 // Helper: Get Last Working Day (Yesterday)
 function getLastWorkingDay() {
   let d = new Date(Date.now() + 5.5 * 3600 * 1000);
@@ -70,6 +91,9 @@ let motherHighMap = {};
 let refreshTimer = null;
 let budgetQty = {};      // token -> { qty, lev, perShare, est } computed from Budget
 let lastUiData = [];     // last rendered setup rows (for budget re-computation)
+let priceDir = {};       // token -> 'up' | 'down' : last tick direction (LTP colour, like the watchlist)
+let priceBase = {};      // token -> last close from the scan (baseline for the first live tick)
+let stockOverrides = {}; // token -> { budget, qty, price, product } : per-stock tweaks from the Entry modal
 
 // ─── 0b. BUDGET -> PER-STOCK QTY (real Kotak MTF margin) ─────
 // Budget = user capital PER STOCK. For each row we ask the backend's
@@ -77,6 +101,57 @@ let lastUiData = [];     // last rendered setup rows (for budget re-computation)
 // share. Qty = floor(Budget / perShare). Leverage shown in the tooltip.
 // Margin API fail -> honest 25% MTF assumption, flagged in the tooltip.
 const getBudget = () => Math.max(0, Number($('tradeBudget') ? $('tradeBudget').value : 0) || 0);
+
+// ─── 0a'. PER-STOCK OVERRIDES (set from the Entry modal) ─────
+// A manual per-stock budget/qty/price/product chosen in the popup wins over
+// the global Budget box for that one setup. Persisted per scan date so a new
+// day starts clean. Automation still uses its own path (mother-high trigger),
+// but it reads budgetQty, so an override also sizes that stock in Auto-Trade.
+const ovrKey = () => 'ta_btst_ovr_' + (($('scanDate') && $('scanDate').value) || 'none');
+function loadOverrides() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(ovrKey()) || '{}');
+    stockOverrides = raw && typeof raw === 'object' ? raw : {};
+  } catch (e) { stockOverrides = {}; }
+}
+function saveOverrides() {
+  try { localStorage.setItem(ovrKey(), JSON.stringify(stockOverrides)); } catch (e) {}
+}
+function setOverride(token, patch) {
+  const k = String(token);
+  stockOverrides[k] = Object.assign({}, stockOverrides[k] || {}, patch);
+  saveOverrides();
+  delete budgetQty[k];            // force a recompute from the new budget/qty
+}
+function clearOverride(token) {
+  delete stockOverrides[String(token)];
+  delete budgetQty[String(token)];
+  saveOverrides();
+}
+// Budget that actually sizes this stock: per-stock override first, else global.
+const budgetFor = token => {
+  const o = stockOverrides[String(token)];
+  if (o && Number(o.budget) > 0) return Number(o.budget);
+  return getBudget();
+};
+
+// Small non-blocking toast (replaces the alert() popups on entry results).
+function toast(msg, kind = 'ok', ms = 4200) {
+  let box = document.getElementById('btstToasts');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'btstToasts';
+    box.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:90;display:flex;flex-direction:column;gap:8px;max-width:min(420px,92vw);';
+    document.body.appendChild(box);
+  }
+  const t = document.createElement('div');
+  t.className = 'toast toast-' + kind;
+  t.textContent = msg;
+  box.appendChild(t);
+  const raf = (typeof requestAnimationFrame === 'function') ? requestAnimationFrame : (fn => setTimeout(fn, 16));
+  raf(() => t.classList.add('in'));
+  setTimeout(() => { t.classList.remove('in'); setTimeout(() => t.remove(), 260); }, ms);
+}
 
 function sortSetups(arr) {
   // Confirmed first, then NEAREST -> FAR from mother_high (change% desc).
@@ -102,48 +177,83 @@ function sortSetups(arr) {
   });
 }
 
+function qtyLabel(token, info) {
+  const o = stockOverrides[String(token)];
+  if (!info) return budgetFor(token) > 0 ? '…' : '—';
+  return info.qty + (o && Number(o.budget) > 0 ? ' ✎' : '');
+}
+
 function paintQty(token, info) {
   const el = document.querySelector(`td[data-qty-token="${token}"]`);
   if (!el) return;
-  if (!info) { el.textContent = getBudget() > 0 ? '…' : '—'; el.title = ''; return; }
-  el.textContent = info.qty;
-  el.title = info.est
-    ? `Budget ₹${getBudget()} / assumed 25% MTF margin ₹${info.perShare.toFixed(2)}/share (margin API failed)`
-    : `Budget ₹${getBudget()} / user margin ₹${info.perShare.toFixed(2)}/share → ${info.lev} leverage`;
+  const o = stockOverrides[String(token)];
+  if (!info) { el.textContent = qtyLabel(token, null); el.title = ''; return; }
+  el.textContent = qtyLabel(token, info);
+  el.title = (o && o.budget > 0 ? 'Per-stock budget (set in the Entry popup) — ' : '') + (info.est
+    ? `Budget ₹${budgetFor(token)} / assumed 25% MTF margin ₹${info.perShare.toFixed(2)}/share (margin API failed)`
+    : `Budget ₹${budgetFor(token)} / user margin ₹${info.perShare.toFixed(2)}/share → ${info.lev} leverage`);
+}
+
+// Margin (per share) for a given sym/qty/price/product. Cached by those keys so
+// the Qty column, the Entry popup and its live re-checks share one API budget.
+const marginCache = {};
+const marginKey = (d, qty, price, product) => `${d.token}|${qty}|${(+price).toFixed(2)}|${product}`;
+async function fetchMargin(d, qty, price, product) {
+  const key = marginKey(d, qty, price, product);
+  if (marginCache[key]) return marginCache[key];
+  let out = null;
+  try {
+    const res = await fetch(`${API}/api/watchlist/margin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
+      body: JSON.stringify({ sym: d.sym, qty, ltp: price, product, side: 'B', token: d.token })
+    });
+    const j = await res.json();
+    if (j.success && Number(j.userMargin) > 0) {
+      out = { perShare: Number(j.userMargin) / Math.max(1, Number(qty)), lev: j.leverage || '—', est: false };
+    }
+  } catch (e) {}
+  if (!out) out = { perShare: price * 0.25, lev: '4.0x', est: true };  // honest 25% MTF assumption
+  marginCache[key] = out;
+  return out;
 }
 
 async function computeBudgetQtys() {
-  const budget = getBudget();
   const product = $('productType').value;
   const rows = lastUiData || [];
-  if (!budget) { budgetQty = {}; rows.forEach(d => paintQty(d.token, null)); return; }
   const queue = rows.filter(d => !budgetQty[d.token]);
   const CONC = 4;
   await Promise.all(Array.from({ length: Math.min(CONC, queue.length) }, async () => {
     while (queue.length) {
       const d = queue.shift();
+      const o = stockOverrides[String(d.token)] || {};
+      const budget = budgetFor(d.token);
+
+      // Explicit qty typed in the Entry popup wins outright.
+      if (Number(o.qty) > 0) {
+        const price = latestTicks[d.token] ? Number(latestTicks[d.token]) : Number(d.mother_high);
+        const m = price > 0 ? await fetchMargin(d, 1, Number(o.price) > 0 ? Number(o.price) : price, o.product || product) : null;
+        budgetQty[d.token] = { qty: Math.floor(Number(o.qty)), lev: m ? m.lev : '—',
+                               perShare: m ? m.perShare : 0, est: m ? m.est : false, manual: true, price: o.price || null };
+        paintQty(d.token, budgetQty[d.token]);
+        continue;
+      }
+      if (!(budget > 0)) { paintQty(d.token, null); continue; }
+
       const price = latestTicks[d.token] ? Number(latestTicks[d.token]) : Number(d.mother_high);
       if (!(price > 0)) { paintQty(d.token, null); continue; }
-      let perShare = null, lev = null, est = false;
-      try {
-        const res = await fetch(`${API}/api/watchlist/margin`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
-          body: JSON.stringify({ sym: d.sym, qty: 1, ltp: price, product, side: 'B', token: d.token })
-        });
-        const j = await res.json();
-        if (j.success && Number(j.userMargin) > 0) { perShare = Number(j.userMargin); lev = j.leverage; }
-      } catch (e) {}
-      if (!perShare) { perShare = price * 0.25; lev = '4.0x'; est = true; }
-      const qty = Math.max(1, Math.floor(budget / perShare));
-      budgetQty[d.token] = { qty, lev, perShare, est, price };
+      const m = await fetchMargin(d, 1, price, product);
+      const qty = Math.max(1, Math.floor(budget / m.perShare));
+      budgetQty[d.token] = { qty, lev: m.lev, perShare: m.perShare, est: m.est, price };
       paintQty(d.token, budgetQty[d.token]);
     }
   }));
 }
 
-// Set default date on load
-$('scanDate').value = getLastWorkingDay();
+// Set default date on load: MONDAY of the current trading week (was: last
+// working day). Overrides are keyed by scan date, so load them with it.
+$('scanDate').value = getWeekMonday();
+loadOverrides();
 
 // ─── 1. LIVE SSE CONNECTION ───────────────────────────────
 function startSSE() {
@@ -167,8 +277,19 @@ function startSSE() {
     try {
       const msg = JSON.parse(e.data);
       if (msg.type === 'ltp' && msg.ticks) {
+        // Remember tick direction BEFORE overwriting the prices (watchlist-style
+        // LTP colouring: last move up = green, down = red).
+        for (const [tk, px] of Object.entries(msg.ticks)) {
+          // compare with the last tick, else with the scan's close -> the very
+          // first tick after a scan is coloured too
+          const prev = latestTicks[tk] !== undefined ? latestTicks[tk] : priceBase[tk];
+          if (prev !== undefined && Number(px) !== Number(prev)) {
+            priceDir[tk] = Number(px) > Number(prev) ? 'up' : 'down';
+          }
+        }
         Object.assign(latestTicks, msg.ticks);
         updateLiveUI(msg.ticks);
+        if (modalToken && msg.ticks[modalToken] !== undefined) paintModalLive();
       }
     } catch (err) {}
   };
@@ -181,17 +302,17 @@ function startSSE() {
 
 // ─── 2. UPDATE DOM (LTP + Dynamic 3-State Badge) ───────────
 function updateLiveUI(ticks) {
-  const todayIST = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().split('T')[0];
-  const selectedDate = $('scanDate').value;
-  if (selectedDate !== todayIST && selectedDate !== getLastWorkingDay()) return; // Lock older historical dates
+  if (!isLiveScanDate()) return;  // Lock historical dates outside the current week
 
   for (const [token, price] of Object.entries(ticks)) {
     const data = motherHighMap[token];
     if (!data || !data.trEl) continue;
 
-    // Update LTP
+    // Update LTP (colour = last tick direction, like the watchlist page)
     if (data.ltpEl) {
-      data.ltpEl.textContent = '₹' + (+price).toFixed(2);
+      const dir = priceDir[token];
+      data.ltpEl.innerHTML = (dir === 'up' ? '▲ ' : dir === 'down' ? '▼ ' : '') + '₹' + (+price).toFixed(2);
+      data.ltpEl.style.color = dir === 'up' ? 'var(--success)' : dir === 'down' ? 'var(--danger)' : '';
     }
 
     // Update Change % dynamically based on LTP vs Mother High
@@ -423,12 +544,18 @@ function render({ data, totalScanned, isLive, scanMs }) {
       }
     }
 
-    const currentLtp = latestTicks[d.token] ? '₹' + (+latestTicks[d.token]).toFixed(2) : '—';
+    const ltpDir = priceDir[d.token];
+    const currentLtp = latestTicks[d.token]
+      ? (ltpDir === 'up' ? '▲ ' : ltpDir === 'down' ? '▼ ' : '') + '₹' + (+latestTicks[d.token]).toFixed(2)
+      : '—';
     
     let currentPct = d.change_pct;
     if (latestTicks[d.token] && d.mother_high) {
        currentPct = ((latestTicks[d.token] - d.mother_high) / d.mother_high) * 100;
     }
+
+    if (Number(d.next_close) > 0) priceBase[d.token] = Number(d.next_close);
+    else if (Number(d.close) > 0) priceBase[d.token] = Number(d.close);
 
     motherHighMap[d.token] = { 
       mother_high: Number(d.mother_high), 
@@ -442,14 +569,14 @@ function render({ data, totalScanned, isLive, scanMs }) {
     return `<tr data-token="${d.token}">
       <td>${i + 1}</td>
       <td><span class="sym">${d.sym}</span></td>
-      <td class="ltp-cell" style="font-weight:700;">${currentLtp}</td>
+      <td class="ltp-cell" data-ltp-token="${d.token}" style="font-weight:700;${ltpDir === 'up' ? 'color:var(--success);' : ltpDir === 'down' ? 'color:var(--danger);' : ''}">${currentLtp}</td>
       <td>${formatDateOnly(d.mother_date)}</td>
       <td class="change-pct-cell ${pctClass(currentPct)}">${currentPct != null ? Number(currentPct).toFixed(2) + '%' : '—'}</td>
       <td class="${pctClass(d.t1_pct)}">${d.t1_pct != null ? d.t1_pct + '%' : '—'}</td>
       <td>${d.breakout_rvol != null ? fmt(d.breakout_rvol, 2) + 'x' : '—'}</td>
       <td>${formatDateTimeNoSec(d.breakout_ts)}</td>
       <td class="action-cell">${badge}</td>
-      <td class="qty-cell" data-qty-token="${d.token}" style="font-weight:700;">${budgetQty[d.token] ? budgetQty[d.token].qty : (getBudget() > 0 ? '…' : '—')}</td>
+      <td class="qty-cell" data-qty-token="${d.token}" style="font-weight:700;">${qtyLabel(d.token, budgetQty[d.token])}</td>
       <td>${entryCell(d)}</td>
       <td>${d.ema_state ? `<span class="${d.ema_state === 'Above' ? 'pos' : 'neg'}" style="font-weight:700;">${d.ema_state}</span> <span style="color: var(--text-muted);">${d.ema_dist_pct != null ? d.ema_dist_pct + '%' : '—'}</span>` : '—'}</td>
       <td><strong>${d.sector || '—'}</strong> (${d.sector_rank || '—'})</td>
@@ -572,50 +699,231 @@ async function loadTodayEntries() {
   } catch (e) { console.warn('entries load skipped:', e.message); }
 }
 
-async function placeBtstEntry(token, btn) {
+// ─── 5c. MANUAL ENTRY POPUP (Budget / Qty / Entry price per stock) ──────────
+// The old flow was a native confirm() with zero controls. This is a proper
+// modal: it shows the setup, lets you re-budget THIS stock, override Qty,
+// pick the exact Entry (LIMIT) price and the Product for this one order,
+// and re-checks real Kotak margin live as you type.
+// Nothing here touches Auto-Trade: that still fires on the mother-candle high
+// through /api/btst/start + the tick engine (it just reads the same Qty column,
+// so a pinned per-stock size is respected there too).
+let modalToken  = null;   // token of the row whose popup is open
+let modalDriver = 'budget'; // which field drives the other: 'budget' | 'qty'
+let modalTouched = false;   // did the user change anything from the defaults?
+let modalMargin  = null;    // last margin result for the open popup
+let marginTimer  = null;
+
+const modalRow   = () => (modalToken ? btstRows[String(modalToken)] : null) || null;
+const modalLtp   = () => (modalToken && latestTicks[modalToken] ? Number(latestTicks[modalToken]) : 0);
+const modalPx    = () => (Number($('mPrice').value) > 0 ? Number($('mPrice').value) : 0);
+const modalQty   = () => Math.floor(Number($('mQty').value) || 0);
+const modalBudget= () => Math.max(0, Number($('mBudget').value) || 0);
+
+function openEntryModal(token) {
   const d = btstRows[String(token)];
-  if (!d) return alert('Setup row not found — please rescan.');
-  const live = latestTicks[token] ? Number(latestTicks[token]) : Number(d.ltp || 0);
-  // Budget mode -> the SAME qty the Qty column shows; else manual Qty input.
-  const qty  = (getBudget() > 0 && budgetQty[token]) ? budgetQty[token].qty
-             : (parseInt($('tradeQty').value) || 1);
-  const product = $('productType').value;
+  if (!d) return toast('Setup row not found — please rescan.', 'bad');
 
-  if (!confirm(`🎯 REAL ENTRY → Kotak\n\n${d.sym}\nSide: BUY\nQty: ${qty}  |  Product: ${product}${product === 'MIS' ? '\n⚠️ MIS intraday hai — broker ~3:25 pm auto square-off kar dega.\nBTST ke liye MTF/CNC chahiye. OK dabao to MIS hi jayega.' : ''}\nOrder type: LIMIT ~${live ? '₹' + live.toFixed(2) : 'LTP'} (execute-on-touch, like the watchlist)\nSetup: mother ${d.mother_date} @ ₹${d.mother_high}\n\nConfirm?`)) return;
+  modalToken = String(token);
+  modalTouched = false;
+  const o = stockOverrides[modalToken] || {};
+  const ltp = modalLtp() || Number(d.mother_high) || 0;
+  const globalBudget = getBudget();
+  const budget = Number(o.budget) > 0 ? Number(o.budget) : globalBudget;
+  const autoQty = budgetQty[modalToken] ? budgetQty[modalToken].qty : 0;
+  const qty = Number(o.qty) > 0 ? Math.floor(Number(o.qty))
+          : (autoQty || Math.max(1, parseInt($('tradeQty').value) || 1));
+  const price = Number(o.price) > 0 ? Number(o.price) : (ltp ? +ltp.toFixed(2) : 0);
+  const product = ['MTF', 'MIS', 'CNC'].includes(o.product) ? o.product : $('productType').value;
 
-  btn.disabled = true; btn.textContent = 'Placing…';
+  $('mSym').textContent = d.sym;
+  $('mSetup').innerHTML =
+    `Mother candle <b>${formatDateOnly(d.mother_date)}</b> @ <b>₹${fmt(d.mother_high)}</b>`
+    + ` &nbsp;·&nbsp; days inside <b>${d.days_inside != null ? d.days_inside : '—'}</b>`
+    + ` &nbsp;·&nbsp; sector <b>${d.sector || '—'} (${d.sector_rank != null ? d.sector_rank : '—'})</b>`
+    + ` &nbsp;·&nbsp; 10 EMA <b>${d.ema_state || '—'}</b>`;
+  $('mHigh').textContent = '₹' + fmt(d.mother_high);
+  $('mBudget').value = budget || '';
+  $('mQty').value = qty;
+  $('mPrice').value = price || '';
+  $('mProduct').value = product;
+  $('mMode').textContent = $('tradeMode').value === 'REAL' ? '💸 REAL · Kotak' : '📝 PAPER';
+  $('mReset').style.visibility = (o.budget > 0 || o.qty > 0) ? 'visible' : 'hidden';
+  $('mWarn').textContent = '';
+  $('mSide').textContent = 'BUY';
+
+  modalDriver = Number(o.qty) > 0 && !(Number(o.budget) > 0) ? 'qty' : 'budget';
+  paintModalLive();
+  $('entryModal').classList.add('open');
+  refreshModalMargin(true);           // immediate, then debounced on typing
+  setTimeout(() => { const el = $('mPrice'); if (el) el.focus(); }, 40);
+}
+
+function closeEntryModal() {
+  $('entryModal').classList.remove('open');
+  modalToken = null;
+  modalMargin = null;
+  if (marginTimer) { clearTimeout(marginTimer); marginTimer = null; }
+}
+
+// Live LTP / distance line inside the popup (also refreshed on every tick).
+function paintModalLive() {
+  if (!modalToken) return;
+  const d = modalRow(); if (!d) return;
+  const ltp = modalLtp();
+  const dir = priceDir[modalToken];
+  const el = $('mLtp');
+  el.textContent = ltp > 0 ? (dir === 'up' ? '▲ ' : dir === 'down' ? '▼ ' : '') + '₹' + ltp.toFixed(2) : '₹—';
+  el.style.color = dir === 'up' ? 'var(--success)' : dir === 'down' ? 'var(--danger)' : '';
+  const mh = Number(d.mother_high) || 0;
+  const ref = modalPx() || ltp;
+  if (ref > 0 && mh > 0) {
+    const pct = ((ref - mh) / mh) * 100;
+    const dist = $('mDist');
+    dist.textContent = (pct >= 0 ? '+' : '') + pct.toFixed(2) + '% vs mother';
+    dist.style.color = pct >= 0 ? 'var(--success)' : 'var(--danger)';
+  } else {
+    $('mDist').textContent = '—'; $('mDist').style.color = '';
+  }
+}
+
+// Ask the same RMS margin endpoint the Qty column uses, for THIS popup's size.
+function refreshModalMargin(now) {
+  if (marginTimer) clearTimeout(marginTimer);
+  const run = async () => {
+    const d = modalRow(); if (!d) return;
+    const price = modalPx() || modalLtp() || Number(d.mother_high);
+    if (!(price > 0)) { renderModalMargin(null); return; }
+    const m = await fetchMargin(d, 1, price, $('mProduct').value);
+    if (modalToken !== String(d.token)) return;    // popup moved on
+    modalMargin = m;
+    renderModalMargin(m);
+  };
+  if (now) run(); else marginTimer = setTimeout(run, 320);
+}
+
+function renderModalMargin(m) {
+  const d = modalRow(); if (!d || !modalToken) return;
+  const price = modalPx() || modalLtp() || Number(d.mother_high) || 0;
+  let perShare = m ? m.perShare : (budgetQty[d.token] ? budgetQty[d.token].perShare : 0);
+  let lev = m ? m.lev : (budgetQty[d.token] ? budgetQty[d.token].lev : '—');
+  let budget = modalBudget();
+  let qty = modalQty();
+
+  if (perShare > 0) {
+    if (modalDriver === 'budget' && budget > 0) {
+      qty = Math.max(1, Math.floor(budget / perShare));
+      $('mQty').value = qty;
+    } else if (modalDriver === 'qty' && qty > 0) {
+      budget = Math.round(qty * perShare);
+      $('mBudget').value = budget;
+    }
+  }
+
+  const need = perShare > 0 && qty > 0 ? perShare * qty : 0;
+  $('mPerShare').textContent = perShare > 0 ? '₹' + perShare.toFixed(2) + (m && m.est ? ' (est.)' : '') : '—';
+  $('mLev').textContent = perShare > 0 ? lev : '—';
+  $('mTotal').textContent = qty > 0 && price > 0 ? '₹' + (qty * price).toLocaleString('en-IN') : '—';
+  $('mNeed').textContent = need > 0 ? '₹' + Math.round(need).toLocaleString('en-IN') : '—';
+  $('mBudgetHint').textContent = perShare > 0 && budget > 0
+    ? `≈ ${Math.floor(budget / perShare)} qty at ₹${perShare.toFixed(2)} margin/share`
+    : 'Leave 0 to use the global Budget box / manual Qty';
+  $('mQtyHint').textContent = perShare > 0 && qty > 0
+    ? `needs ₹${Math.round(perShare * qty).toLocaleString('en-IN')} margin · ${lev} leverage`
+    : 'querying margin…';
+
+  // Warnings — MIS square-off, and a limit far away from the live tick.
+  const warn = [];
+  if ($('mProduct').value === 'MIS') warn.push('⚠️ MIS intraday hai — broker ~3:25 pm auto square-off kar dega. BTST ke liye MTF/CNC chahiye.');
+  const ltp = modalLtp();
+  if (ltp > 0 && price > 0 && price < ltp * 0.98) warn.push(`LIMIT ₹${price.toFixed(2)} is ${(ltp - price).toFixed(2)} below LTP ₹${ltp.toFixed(2)} — order will sit unfilled until price comes down.`);
+  if (ltp > 0 && price > 0 && price > ltp * 1.02) warn.push(`LIMIT ₹${price.toFixed(2)} is ${(price - ltp).toFixed(2)} above LTP ₹${ltp.toFixed(2)} — you may pay more than market.`);
+  const warnEl = $('mWarn');
+  warnEl.innerHTML = warn.join('<br>');
+  warnEl.style.display = warn.length ? 'block' : 'none';
+  paintModalLive();
+}
+
+// Quick buttons for the entry price
+function setModalPrice(mode) {
+  const d = modalRow(); if (!d) return;
+  const ltp = modalLtp() || Number(d.mother_high) || 0;
+  let px = 0;
+  if (mode === 'ltp') px = ltp;
+  else if (mode === 'mother') px = Number(d.mother_high) || ltp;
+  else if (mode === 'touch') px = ltp ? Math.round((ltp * 1.003) / 0.05) * 0.05 : Number(d.mother_high);
+  if (px > 0) { $('mPrice').value = +px.toFixed(2); modalTouched = true; refreshModalMargin(true); }
+}
+
+async function submitBtstEntry() {
+  const d = modalRow(); if (!d) return closeEntryModal();
+  const qty = modalQty(), price = modalPx(), product = $('mProduct').value, budget = modalBudget();
+  if (!(qty > 0)) return toast('Qty must be at least 1.', 'bad');
+  if (!(price > 0)) return toast('Enter an Entry (LIMIT) price.', 'bad');
+
+  const btn = $('mConfirm');
+  btn.disabled = true; btn.textContent = '⏳ Placing…';
   try {
     const res = await fetch(`${API}/api/btst/entry`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
       body: JSON.stringify({
         userId: getUserId(), sym: d.sym, token: d.token, qty, product,
-        ltp: live > 0 ? live : null,
+        ltp: modalLtp() > 0 ? modalLtp() : price,
+        entryPrice: price,                       // exact LIMIT — see watchlistRoutes
         scanDate: $('scanDate').value, motherDate: d.mother_date
       })
     });
     const json = await res.json();
     if (json.ok) {
-      alert(json.queued
-        ? `⏳ Order queued as PENDING (Kotak session down).\n${json.error || ''}`
-        : `✅ Order placed on Kotak.\nOrder ID: ${json.orderId}\n${json.qty} x ${json.sym} (${json.product}) @ ₹${json.price}${json.warning ? '\n\n⚠️ ' + json.warning : ''}`);
+      // Pin the manual sizing to this stock only if the user actually changed something.
+      if (modalTouched) setOverride(d.token, { budget: budget || null, qty, price, product });
+      else clearOverride(d.token);
+      closeEntryModal();
+      await loadTodayEntries();
+      render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
+      if (json.queued) toast(`⏳ ${d.sym} queued as PENDING — ${json.error || 'Kotak session down'}`, 'warn', 7000);
+      else toast(`✅ ${json.qty || qty} x ${json.sym || d.sym} (${json.product || product}) @ ₹${json.price || price} · order ${json.orderId}${json.warning ? ' · ⚠️ ' + json.warning : ''}`, json.warning ? 'warn' : 'ok', 6000);
       if (json.warning && !json.queued) console.warn('⚠️ [BTST Entry]', json.warning);
-      await loadTodayEntries();
-      render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
     } else {
-      alert('❌ ' + (json.error || 'Order failed'));
       await loadTodayEntries();
       render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
+      toast('❌ ' + (json.error || 'Order failed'), 'bad', 8000);
     }
   } catch (err) {
-    alert('❌ Request failed: ' + err.message);
-    btn.disabled = false; btn.textContent = '🎯 Entry';
+    toast('❌ Request failed: ' + err.message, 'bad', 8000);
+  } finally {
+    btn.disabled = false; btn.textContent = '✅ Confirm Entry';
   }
 }
 
+// ─── popup wiring ───────────────────────────────────────────
+$('mBudget').addEventListener('input', () => { modalDriver = 'budget'; modalTouched = true; renderModalMargin(modalMargin); });
+$('mQty').addEventListener('input',    () => { modalDriver = 'qty';    modalTouched = true; renderModalMargin(modalMargin); });
+$('mPrice').addEventListener('input',  () => { modalTouched = true; paintModalLive(); refreshModalMargin(); });
+$('mProduct').addEventListener('change', () => { modalTouched = true; refreshModalMargin(true); });
+document.querySelectorAll('[data-mpx]').forEach(b => b.addEventListener('click', () => setModalPrice(b.dataset.mpx)));
+$('mReset').addEventListener('click', () => {
+  if (!modalToken) return;
+  clearOverride(modalToken);
+  $('mBudget').value = getBudget() || '';
+  modalDriver = 'budget'; modalTouched = false;
+  budgetQty = {}; render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
+  refreshModalMargin(true);
+  toast('↩️ Back to the global Budget / Qty settings.', 'ok', 2500);
+});
+$('mConfirm').addEventListener('click', submitBtstEntry);
+$('mCancel').addEventListener('click', closeEntryModal);
+$('mClose').addEventListener('click', closeEntryModal);
+$('entryModal').addEventListener('mousedown', (ev) => { if (ev.target === $('entryModal')) closeEntryModal(); });
+document.addEventListener('keydown', (ev) => {
+  if (!$('entryModal').classList.contains('open')) return;
+  if (ev.key === 'Escape') { ev.preventDefault(); closeEntryModal(); }
+  if (ev.key === 'Enter' && ev.target && ev.target.tagName === 'INPUT') { ev.preventDefault(); submitBtstEntry(); }
+});
+
 document.addEventListener('click', (ev) => {
   const btn = ev.target.closest('[data-entry-token]');
-  if (btn) placeBtstEntry(btn.dataset.entryToken, btn);
+  if (btn) openEntryModal(btn.dataset.entryToken);   // manual -> popup (auto path unchanged)
 });
 
 // ─── 6. INIT & EVENTS ─────────────────────────────────────
@@ -643,7 +951,11 @@ $('tradeBudget').addEventListener('change', () => {
   render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
 });
 
-$('scanDate').addEventListener('change', () => runScan(false));
+$('scanDate').addEventListener('change', () => {
+  loadOverrides();          // per-stock entry tweaks are stored per scan date
+  budgetQty = {};
+  runScan(false);
+});
 
 // 10 EMA filter is UI-only: re-render from cached scan data, no API call.
 $('emaOnly').addEventListener('change', () => {
@@ -663,10 +975,6 @@ window.addEventListener('load', () => {
   // Start auto-refresh every 60 seconds
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = setInterval(() => {
-    const date = $('scanDate').value;
-    const today = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().split('T')[0];
-    if (date === today || date === getLastWorkingDay()) {
-      runScan(true); 
-    }
+    if (isLiveScanDate()) runScan(true);   // current week (or today / last working day) only
   }, 60000); 
 });

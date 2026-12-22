@@ -195,9 +195,13 @@ async function placeEntries(tk, o, ltp) {
     const userMode = u.sideMode || 'MIX';
     if (userMode !== 'MIX' && userMode !== o.side) continue;
 
-    // v9: LIVE/PAPER is a per-user runtime toggle (users.trade_mode) —
-    // the old global AUTO_TRADE env flag is dead. Fail-safe: PAPER.
+    // v9.1: users.trade_mode runtime toggle (old AUTO_TRADE env flag is dead).
+    // OFF = NO trade at all (fail-safe); LIVE = real order. No paper positions.
     const liveUser = (await getMode(u.userId)) === 'LIVE';
+    if (!liveUser) {
+      console.log(`⏸️ AUTO ${o.tag} ${o.sym} — LIVE toggle OFF for ${u.userId} → no trade`);
+      continue;
+    }
 
     const key = pkey(u.userId, tk, o.side);
     if (positions.has(key)) continue;
@@ -218,23 +222,21 @@ async function placeEntries(tk, o, ltp) {
       entryAt: new Date().toISOString(), exitAt: null,
       entryDate: todayIST(), // 🆕 DB date tracking ke liye
       strat: o.strat,
-      real: liveUser        // v9: position remembers HOW it was opened; its exit follows it
+      real: true            // v9.1: only LIVE entries exist; is_real tracks broker success
     };
     positions.set(key, pos);
     placed++;
 
     const orderKey = `${o.side}:${tk}`;
-    if (liveUser && !liveOrdered.has(orderKey)) {
+    if (!liveOrdered.has(orderKey)) {
       liveOrdered.add(orderKey);
       try {
         const oid = await placeOrder({ token: tk, sym: pos.sym, side: pos.side, qty: pos.qty });
         console.log(`🤖 ${o.tag} ${pos.side} ${pos.sym} qty=${pos.qty} @${pos.entry} SL=${pos.sl} Tgt=${pos.target} order=${oid}`);
       } catch (e) {
         console.error(`🤖 ${o.tag} failed ${pos.sym}: ${e.message}`);
-        pos.real = false;   // order never reached the broker → treat as paper, don't exit real later
+        pos.real = false;   // order never reached the broker → don't try a real exit later
       }
-    } else {
-      console.log(`🤖 [PAPER] ${o.tag} ${pos.side} ${pos.sym} qty=${pos.qty} @${pos.entry} SL=${pos.sl} Tgt=${pos.target}`);
     }
     savePos(pos).catch(() => {});
   }

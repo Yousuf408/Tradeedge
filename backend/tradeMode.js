@@ -6,12 +6,17 @@
      - .env AUTO_TRADE flag         -> GONE (runtime toggle now)
      - config.tradeMode in /start   -> GONE (checked at order time)
 
-   Rule of the whole platform:
-     • users.trade_mode = 'PAPER' (default) | 'LIVE'
-     • The engine ALWAYS monitors & takes paper trades.
-     • The toggle ONLY decides whether a NEW order goes to Kotak.
-     • Entries follow the toggle; EXITS follow the position
-       (a real order is always squaring-off-able, even at PAPER).
+   Scope: this toggle governs ONLY the BTST/Swing page (and the legacy Angel
+   engine). The WATCHLIST page is fully INDEPENDENT — it always executes via
+   the user's active broker, no dependency on this toggle.
+
+   Rule for the BTST page:
+     • users.trade_mode = 'OFF' (default) | 'LIVE'
+     • OFF  = MONITOR ONLY — tracks breakouts, NO orders at all (no paper)
+     • LIVE = every confirmed entry goes to Kotak as a real order
+     • EXITS always follow the position (a real entry can always be
+       squared off, even after flipping back to OFF).
+     • legacy value 'PAPER' is treated as 'OFF'.
    ============================================================ */
 
 let dbRef = null;
@@ -33,17 +38,17 @@ export async function ensureTradeModeColumn(db) {
   }
 }
 
-// Fail-safe: ANY error -> 'PAPER'. The platform must never go LIVE by accident.
+// Fail-safe: ANY error -> 'OFF'. The platform must never trade by accident.
 export async function getTradeMode(userId) {
   const uid = String(userId || 'admin');
   const hit = cache.get(uid);
   if (hit && Date.now() - hit.at < CACHE_MS) return hit.mode;
-  let mode = 'PAPER';
+  let mode = 'OFF';
   try {
     if (dbRef) {
       const { rows } = await dbRef.query(
         'SELECT trade_mode FROM users WHERE username = $1 OR id::text = $1', [uid]);
-      mode = String(rows[0]?.trade_mode || 'PAPER').toUpperCase() === 'LIVE' ? 'LIVE' : 'PAPER';
+      mode = String(rows[0]?.trade_mode || 'OFF').toUpperCase() === 'LIVE' ? 'LIVE' : 'OFF';
     }
   } catch (e) {
     console.warn('🎚️ [TradeMode] read failed, defaulting PAPER:', e.message);
@@ -54,7 +59,7 @@ export async function getTradeMode(userId) {
 
 export async function setTradeMode(userId, mode) {
   const uid = String(userId || 'admin');
-  const next = String(mode).toUpperCase() === 'LIVE' ? 'LIVE' : 'PAPER';
+  const next = String(mode).toUpperCase() === 'LIVE' ? 'LIVE' : 'OFF';
   await dbRef.query(
     'UPDATE users SET trade_mode = $1 WHERE username = $2 OR id::text = $2',
     [next, uid]);
@@ -62,10 +67,10 @@ export async function setTradeMode(userId, mode) {
   try {
     await dbRef.query(
       'INSERT INTO audit_log (actor, action, details, level) VALUES ($1,$2,$3,$4)',
-      [uid, `trade_mode_${next.toLowerCase()}`, `Trade mode switched to ${next}`,
+      [uid, `trade_mode_${next.toLowerCase()}`, `BTST trade mode switched to ${next}`,
        next === 'LIVE' ? 'warn' : 'info']);
   } catch (e) { /* audit_log may not exist in dev — non-fatal */ }
-  console.log(`🎚️ [TradeMode] ${uid} → ${next === 'LIVE' ? '🔴 LIVE' : '📝 PAPER'}`);
+  console.log(`🎚️ [TradeMode] ${uid} → ${next === 'LIVE' ? '🔴 LIVE' : '⏸️ MONITOR (no trade)'}`);
   return next;
 }
 
@@ -82,8 +87,8 @@ export function registerTradeModeRoutes(app, { auth }) {
     try {
       const uid = req.user?.username || req.user?.name || 'admin';
       const want = String(req.body?.mode || '').toUpperCase();
-      if (!['LIVE', 'PAPER'].includes(want)) {
-        return res.status(400).json({ success: false, error: 'mode must be LIVE or PAPER' });
+      if (!['LIVE', 'OFF', 'PAPER'].includes(want)) {
+        return res.status(400).json({ success: false, error: 'mode must be LIVE or OFF' });
       }
       if (want === 'LIVE' && req.body?.confirm !== 'I_UNDERSTAND') {
         return res.status(400).json({

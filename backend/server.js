@@ -64,6 +64,7 @@ import {
 import { registerAdminRoutes } from './admin.js';
 import { registerBtstRoutes } from './btstRoutes.js'; 
 import { registerWatchlistRoutes } from './watchlistRoutes.js'; // <-- ADD THIS
+import { ensureTradeModeColumn, registerTradeModeRoutes, getTradeMode } from './tradeMode.js';
 import { generateAIPlan } from './aiAnalyzer.js';
 
 import {
@@ -2593,6 +2594,10 @@ registerBtstRoutes(app, db, () => {
 
 registerWatchlistRoutes(app, { db, auth });// <-- ADD THIS related to watclist
 
+// v9: ONE trade-mode system for the whole platform (LIVE toggle).
+ensureTradeModeColumn(db);
+registerTradeModeRoutes(app, { auth });
+
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, async () => {
   console.log(`✅ Server on port ${PORT} — v5.53 (Ultra Clean)`);
@@ -2654,6 +2659,7 @@ app.listen(PORT, async () => {
     perTrade: Number(process.env.AUTO_PER_TRADE || 25000),
     getDayOpen: (t) => bsCache.get(String(t))?.dayOpen ?? null,
     getUsers: buildAutoUsers,
+    getTradeMode: (uid) => getTradeMode(uid),   // v9: per-user LIVE toggle (replaces AUTO_TRADE env)
        getRvol: (t) => {
       const tk = String(t);
       const cum = lastWsVolume.get(tk) ?? bsCache.get(tk)?.volume ?? null;

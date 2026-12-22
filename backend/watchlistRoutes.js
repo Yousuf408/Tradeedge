@@ -41,6 +41,7 @@ import { placeOrder as placeKotakOrder, modifyOrder as modifyKotakOrder, getOrde
 import { calculateOrderMargin, getMargins, getHoldings, getPositions, KotakSessionExpiredError } from './brokers/kotak/Kotak_Portfolio.js';
 import { loginKotak, getKotakSession, logoutKotak } from './brokers/kotak/Kotak_Auth.js';
 import { makeMarginCache } from './marginCache.js';   // kotak_margin_cache read/write
+import { getTradeMode } from './tradeMode.js';        // 🔴 LIVE vs 📝 PAPER — single source of truth
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
 const marginCheckCooldown = new Map(); // Map<rowId, lastKotakAttemptMs> — never hammer Kotak
@@ -866,8 +867,11 @@ export function registerWatchlistRoutes(app, deps) {
 
         try {
           const broker = await getBroker(userId);
+          // v9: Kotak CONNECTED is not enough — the user's LIVE toggle must be ON
+          // for auto-execution to fire real orders. Otherwise this fills as PAPER.
+          const live = broker === 'kotak' && (await getTradeMode(userId)) === 'LIVE';
 
-          if (broker === 'kotak') {
+          if (live) {
             await ensureKotakSession(userId, db);
             const fireQty = Number(order.qty);
 
@@ -1074,8 +1078,10 @@ export function registerWatchlistRoutes(app, deps) {
       return { ok: false, error: `Active broker is "${broker}" — BTST manual entry is wired for Kotak only` };
     }
 
-    // paper user -> log a paper row, never touch the broker
-    if (broker === 'paper') {
+    // v9: the LIVE toggle decides — even a Kotak-connected user stays PAPER
+    // until they flip it ON. Paper row is logged, the broker is never touched.
+    const live = broker === 'kotak' && (await getTradeMode(username)) === 'LIVE';
+    if (!live) {
       const ins = await db.query(
         `INSERT INTO manual_watchlist
            (user_id, sym, token, target_price, qty, side, product, status,
@@ -1792,6 +1798,51 @@ export function registerWatchlistRoutes(app, deps) {
       }
 
       const broker = await getBroker(username);
+
+      /* v9: EXITS FOLLOW THE POSITION, not the toggle.
+         If every open BUY row for this sym is a PAPER fill, close it in the DB
+         (book realized P&L) — the broker is never touched. If a REAL row exists,
+         the real SELL goes out below even when the LIVE toggle is OFF, so an
+         open live position can always be squared off. */
+      const { rows: openBuys } = await db.query(
+        `SELECT id, order_id, qty, fill_price, target_price, sym, token, product FROM manual_watchlist
+          WHERE user_id = $1 AND UPPER(side) = 'BUY'
+            AND REGEXP_REPLACE(UPPER(TRIM(sym)), '[-. ](EQ|BZ|BE|SM|ST)$', '')
+                = REGEXP_REPLACE(UPPER(TRIM($2)), '[-. ](EQ|BZ|BE|SM|ST)$', '')
+            AND status IN ('EXECUTED','OPEN','FILLED')`,
+        [username, String(sym).toUpperCase()]
+      );
+      if (openBuys.length && openBuys.every(r => r.order_id === 'PAPER')) {
+        const px = Number(ltp) > 0 ? Number(ltp) : Number(openBuys[0].fill_price) || Number(openBuys[0].target_price) || 0;
+        let closed = 0;
+        for (const r of openBuys) {
+          const buyPx = Number(r.fill_price) > 0 ? Number(r.fill_price) : Number(r.target_price) || 0;
+          const realized = buyPx > 0 ? (px - buyPx) * Math.abs(Number(r.qty)) : null;
+          await db.query(
+            `UPDATE manual_watchlist
+                SET status = 'EXITED', broker_status = 'exited',
+                    realized_pnl = $1, modified_at = NOW()
+              WHERE id = $2 AND status <> 'EXITED'`,
+            [realized != null ? realized.toFixed(2) : null, r.id]
+          );
+          await db.query(
+            `INSERT INTO manual_watchlist
+               (user_id, sym, token, target_price, qty, side, product, status,
+                order_id, executed_at, user_margin, broker_margin, total_value,
+                fill_price, broker_status, note, parent_id, realized_pnl)
+             VALUES ($1,$2,$3,$4,$5,'SELL',$6,'EXECUTED','PAPER',NOW(),0,0,$7,$4,'paper',$8,$9,$10)`,
+            [username, r.sym, r.token || null, px.toFixed(2), Math.abs(Number(r.qty)),
+             r.product || 'MTF', (Math.abs(Number(r.qty)) * px).toFixed(2),
+             `Paper exit @ ₹${px.toFixed(2)}`, r.id,
+             realized != null ? realized.toFixed(2) : null]
+          );
+          closed++;
+        }
+        pushToUser(username, { type: 'portfolio_updated', reason: 'paper_exit', sym, ts: Date.now() });
+        console.log(`📝 [Exit] PAPER positions closed in DB: ${sym} × ${closed} row(s) @ ₹${px.toFixed(2)}`);
+        return res.json({ success: true, paper: true, closed });
+      }
+
       if (broker !== 'kotak') {
         return res.status(400).json({ success: false, error: 'Exit is supported only for Kotak right now' });
       }

@@ -305,10 +305,10 @@
     
     <div style="width: 1px; height: 24px; background: var(--border); margin: 0 8px;"></div>
 
-    <label class="live-toggle" title="OFF = PAPER: the engine keeps scanning, tracking levels and taking VIRTUAL trades (visible in Portfolio). ON = LIVE: every entry goes to Kotak Neo as a real order. Exits always follow the position — a real entry can be squared off even when the toggle is OFF.">
+    <label class="live-toggle" title="BTST PAGE toggle only — the Watchlist page is independent (always your active broker). ON = LIVE: every confirmed entry goes to Kotak Neo as a real order. OFF = MONITOR: breakouts are tracked & timed, but NO orders are placed at all. Real entries already open keep auto-exiting even when OFF.">
       <input type="checkbox" id="liveToggle">
       <span class="live-slider"></span>
-      <span class="live-label" id="liveLabel">📝 PAPER</span>
+      <span class="live-label" id="liveLabel">⏸️ MONITOR</span>
     </label>
 
     <select id="productType">

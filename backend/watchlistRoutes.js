@@ -1253,6 +1253,65 @@ export function registerWatchlistRoutes(app, deps) {
       const seen = new Set();
       // v5: SELL rows are exits created by /exit — never entry metadata.
       const isEntryRow = m => String(m.side || 'BUY').toUpperCase() !== 'SELL';
+
+      /* ── v6 (2026-12-22): EXIT OFFSET ──────────────────────────────────
+         Kotak's HOLDINGS feed is settlement driven (T+1) and MTF / PAY-LATER
+         lots mirror into BOTH books, so a 100% squared-off stock keeps coming
+         back live for a day even though the order book says COMPLETED.
+         Neither broker book knows about our square-off, so every exit leg —
+         FILLED *or* still sitting at the broker (EXECUTED / OPEN) — is
+         subtracted from the book here: position rows first, then holdings.
+         Rejected / cancelled exit legs never enter `recent`, so the position
+         comes straight back on the next reload.  */
+      const exitRem = new Map();          // normSym → { filled, pending }
+      for (const m of recent) {
+        if (isEntryRow(m)) continue;
+        const k = normSym(m.sym);
+        const e = exitRem.get(k) || { filled: 0, pending: 0 };
+        const q = Math.abs(Number(m.qty || 0));
+        const st = String(m.status).toUpperCase();
+        if (st === 'FILLED') e.filled += q;
+        // EXECUTED / OPEN = the square-off order sits at the broker. Anything
+        // terminal-bad (REJECTED / CANCELLED) is NOT subtracted, so the position
+        // reappears on the next reload instead of being silently hidden.
+        else if (st === 'EXECUTED' || st === 'OPEN') e.pending += q;
+        exitRem.set(k, e);
+      }
+
+      // Consume exit legs against the rows the broker actually returned.
+      function netExitRows(list, tag) {
+        if (!exitRem.size) return list;
+        const out = [];
+        for (const p of list) {
+          if (p.preNetted) { out.push(p); continue; }   // provisional rows net themselves
+          const k = normSym(p.sym);
+          const rem = exitRem.get(k);
+          const q = Math.abs(Number(p.qty) || 0);
+          if (!rem || rem.filled + rem.pending <= 0) { out.push(p); continue; }
+          const cut = Math.min(rem.filled + rem.pending, q);
+          if (cut <= 0) { out.push(p); continue; }
+          const fromFilled = Math.min(rem.filled, cut);
+          const fromPending = cut - fromFilled;
+          rem.filled -= fromFilled;
+          rem.pending -= fromPending;
+          const net = q - cut;
+          if (net <= 0) {
+            console.log(`🚪 [Portfolio] ${p.sym} squared off (${cut}/${q} sold) — dropped from ${tag} book`);
+            continue;
+          }
+          const scale = net / (q || 1);
+          out.push({
+            ...p,
+            qty: p.qty < 0 ? -net : net,
+            userMargin: p.userMargin != null ? Number(p.userMargin) * scale : null,
+            brokerMargin: p.brokerMargin != null ? Number(p.brokerMargin) * scale : null,
+            exitPending: fromPending > 0,
+            exitSoldQty: cut
+          });
+          console.log(`✂️ [Portfolio] ${p.sym} partial exit netted ${cut}/${q} — ${net} left in ${tag} book`);
+        }
+        return out;
+      }
       let positions = posRows.map(p => {
         const k = normSym(p.sym);
         seen.add(k);
@@ -1280,7 +1339,7 @@ export function registerWatchlistRoutes(app, deps) {
         const cost = buys.reduce((s, m) => s + Number(m.fill_price || m.target_price || 0) * Number(m.qty || 0), 0);
         const avgPrice = boughtQty > 0 ? cost / boughtQty : 0;
         const soldQty = mine
-          .filter(m => !isEntryRow(m) && m.status === 'FILLED')
+          .filter(m => !isEntryRow(m) && ['FILLED', 'EXECUTED', 'OPEN'].includes(String(m.status).toUpperCase()))
           .reduce((s, m) => s + Number(m.qty || 0), 0);
         const netQty = boughtQty - soldQty;
         if (netQty <= 0) {
@@ -1293,6 +1352,7 @@ export function registerWatchlistRoutes(app, deps) {
           product: /MTF/i.test(buys[0].product) ? 'MTF' : buys[0].product,
           es: 'nse_cm', token: buys[0].token || null,
           provisional: true,           // broker book not synced yet
+          preNetted: true,             // v6: soldQty already applied above
           updatedAt: buys[0].executed_at
         });
         console.log(`🧩 [Portfolio] ${buys[0].sym} filled in-app but missing from Kotak books — showing provisional (${qty} qty @ ₹${avgPrice.toFixed(2)})`);
@@ -1347,7 +1407,7 @@ export function registerWatchlistRoutes(app, deps) {
       const symBuys = sym => (orderBySym.get(normSym(sym)) || [])
         .filter(m => String(m.side).toUpperCase() !== 'SELL');
 
-      const holdings = holdRows.map(h => {
+      let holdings = holdRows.map(h => {
         const mine = symBuys(h.sym);
         const qtySum = mine.reduce((s, m) => s + Number(m.qty || 0), 0);
         // Prorate the order-log money split to the shares THIS holding row
@@ -1386,6 +1446,52 @@ export function registerWatchlistRoutes(app, deps) {
           isHolding: true
         };
       });
+
+      /* ── v6: apply the EXIT OFFSET to both broker books, then collapse the
+         position / holding duplicate. Both run BEFORE the DAY P&L enrichment so
+         every downstream total (and the frontend) sees one clean book. ── */
+      // v6b: DEDUP FIRST, then net. If both books returned the same lot, the
+      // exit legs must be consumed once (by the surviving row) — netting first
+      // would let the position row eat the offset and leave the duplicate
+      // holding row sitting there looking like the exit never happened.
+
+      // MTF / CNC delivery lots show up in BOTH Kotak books (CGCL: 200 under
+      // Investments AND 200 under Positions). That is one position, not two
+      // rows — keep the position row, trim the holding by the same qty, drop it
+      // when nothing is left. Pure intraday rows (MIS) never mirror into
+      // holdings, so the merge is limited to delivery products.
+      const dupQty = new Map();
+      for (const p of positions) {
+        if (!/MTF|CNC|NRML/i.test(String(p.product || ''))) continue;
+        const k = normSym(p.sym);
+        dupQty.set(k, (dupQty.get(k) || 0) + Math.abs(Number(p.qty) || 0));
+      }
+      if (dupQty.size) {
+        holdings = holdings.filter(h => {
+          const k = normSym(h.sym);
+          let overlap = dupQty.get(k) || 0;
+          if (overlap <= 0) return true;
+          const q = Math.abs(Number(h.qty) || 0);
+          if (q > overlap) {                       // extra delivery lot stays visible
+            const extra = q - overlap, scale = extra / (q || 1);
+            dupQty.set(k, 0);
+            h.qty = h.qty < 0 ? -extra : extra;
+            if (h.userMargin != null) h.userMargin = Number(h.userMargin) * scale;
+            if (h.brokerMargin != null) h.brokerMargin = Number(h.brokerMargin) * scale;
+            h.mktValue = (Number(h.ltp) || 0) * extra;
+            if (Number(h.ltp) && Number(h.avgPrice)) h.pnl = (h.ltp - h.avgPrice) * extra;
+            console.log(`🧹 [Portfolio] ${h.sym} in both books — holding trimmed to ${extra}`);
+            return true;
+          }
+          dupQty.set(k, overlap - q);
+          console.log(`🧹 [Portfolio] ${h.sym} duplicated in positions+holdings — holding row dropped`);
+          return false;
+        });
+      }
+
+      // ── now that each symbol owns exactly one row, subtract the exit legs ──
+      positions = netExitRows(positions, 'position');
+      holdings = netExitRows(holdings, 'holding');
 
       let pcMap = new Map();
       try {
@@ -1450,21 +1556,55 @@ export function registerWatchlistRoutes(app, deps) {
            FROM manual_watchlist
            WHERE user_id = $1
              AND ( status = 'EXITED'
-                   OR (UPPER(side) = 'SELL' AND status = 'FILLED' AND parent_id IS NOT NULL)
-                   -- parents of confirmed sells (partial exits: parent still FILLED)
+                   -- v6: a square-off is HISTORY the moment it is placed, not only
+                   -- once it fills. FILLED = booked, EXECUTED/OPEN = exit pending.
+                   OR (UPPER(side) = 'SELL' AND status IN ('FILLED','EXECUTED','OPEN') AND parent_id IS NOT NULL)
+                   -- parents of exit legs (partial exits: parent still FILLED)
                    OR id IN (SELECT parent_id FROM manual_watchlist
                              WHERE user_id = $1 AND UPPER(side) = 'SELL'
-                               AND status = 'FILLED' AND parent_id IS NOT NULL) )`,
+                               AND status IN ('FILLED','EXECUTED','OPEN') AND parent_id IS NOT NULL) )`,
           [username]
         );
         const buyParents = new Map();
         for (const r of closedRows) {
           if (String(r.side || 'BUY').toUpperCase() !== 'SELL') buyParents.set(r.id, r);
         }
+        // v6: legacy exit rows saved with parent_id = NULL (the old exact-sym
+        // lookup in /exit). Relink them by bare symbol, otherwise the trade is
+        // invisible in Exit Trades forever — the ghost row and the empty history
+        // were the same bug seen from two sides.
+        const orphans = closedRows.filter(x => String(x.side).toUpperCase() === 'SELL' && !buyParents.has(x.parent_id));
+        if (orphans.length) {
+          try {
+            const { rows: buyPool } = await db.query(
+              `SELECT id, sym, token, qty, side, product, status, fill_price, target_price,
+                      total_value, user_margin, realized_pnl, executed_at, parent_id, note
+               FROM manual_watchlist
+               WHERE user_id = $1 AND UPPER(side) = 'BUY'
+                 AND status IN ('FILLED','EXECUTED','OPEN','EXITED')
+                 AND executed_at > NOW() - INTERVAL '60 days'`,
+              [username]
+            );
+            const byBare = new Map();
+            for (const b of buyPool) {
+              const k = normSym(b.sym);
+              if (!byBare.has(k)) byBare.set(k, []);
+              byBare.get(k).push(b);
+            }
+            for (const x of orphans) {
+              const cand = (byBare.get(normSym(x.sym)) || []).find(b => !buyParents.has(b.id));
+              if (!cand) continue;
+              buyParents.set(cand.id, cand);
+              x.parent_id = cand.id;
+              console.log(`🔗 [Exit] sell #${x.id} ${x.sym} had no parent — relinked to BUY #${cand.id}`);
+            }
+          } catch (e) { console.warn('orphan exit relink failed:', e.message); }
+        }
+
         const byParent = new Map();
         for (const s of closedRows) {
           if (String(s.side).toUpperCase() !== 'SELL') continue;
-          if (!buyParents.has(s.parent_id)) continue;   // legacy orphan sell — no buy info
+          if (!buyParents.has(s.parent_id)) continue;   // still orphan after relink — no buy info
           if (!byParent.has(s.parent_id)) byParent.set(s.parent_id, []);
           byParent.get(s.parent_id).push(s);
         }
@@ -1479,9 +1619,16 @@ export function registerWatchlistRoutes(app, deps) {
           const buyPx = Number(buy.fill_price) > 0 ? Number(buy.fill_price)
                       : Number(buy.target_price) || 0;
           const invested = Number(buy.total_value) > 0 ? Number(buy.total_value) : buyPx * buyQty;
+          // v6: only FILLED legs are real money. A pending square-off is listed
+          // with an *estimate* (limit price vs buy price) so the panel is never
+          // empty, but it is kept out of TOTAL REALIZED until the fill confirms.
+          const filledLegs = sells.filter(s => String(s.status).toUpperCase() === 'FILLED');
+          const pending = filledLegs.length === 0;
           let realized = buy.realized_pnl != null ? Number(buy.realized_pnl)
-                       : sells.reduce((x, s) => x + (Number(s.realized_pnl) || 0), 0);
-          if (!realized && sellAvg > 0 && buyPx > 0) realized = (sellAvg - buyPx) * sellQty;
+                       : filledLegs.reduce((x, s) => x + (Number(s.realized_pnl) || 0), 0);
+          if (!realized && !pending && sellAvg > 0 && buyPx > 0) realized = (sellAvg - buyPx) * sellQty;
+          const estRealized = (!pending && realized) ? null
+                            : (buyPx > 0 && sellAvg > 0 ? (sellAvg - buyPx) * sellQty : null);
           const sellAt = sells.map(s => s.executed_at).filter(Boolean).sort().pop() || null;
           const daysHeld = (buy.executed_at && sellAt)
             ? Math.max(0, Math.round((new Date(sellAt) - new Date(buy.executed_at)) / 86400000))
@@ -1495,7 +1642,11 @@ export function registerWatchlistRoutes(app, deps) {
             ownCapital: Number(buy.user_margin) || null,
             roiOnCapital: (Number(buy.user_margin) > 0 && realized != null && isFinite(realized))
               ? Number(((realized / Number(buy.user_margin)) * 100).toFixed(1)) : null,
-            realized: isFinite(realized) ? Number(realized.toFixed(2)) : null,
+            realized: isFinite(realized) && realized ? Number(realized.toFixed(2)) : null,
+            estRealized: estRealized != null && isFinite(estRealized) ? Number(estRealized.toFixed(2)) : null,
+            pending,                                 // v6: exit order sitting at broker
+            sellPendingQty: sells.filter(s => String(s.status).toUpperCase() !== 'FILLED')
+                                 .reduce((x, s) => x + Number(s.qty || 0), 0),
             daysHeld,
             partial: sellQty < buyQty,               // remaining lot still open
             buyStatus: buy.status
@@ -1612,9 +1763,15 @@ export function registerWatchlistRoutes(app, deps) {
       // confirmation applyExitFill() books realized P&L + flips the parent.
       let exitRowId = null;
       try {
+        // v6: match on the BARE symbol. BUY rows were saved with whatever the
+        // caller passed ('CGCL') while /exit looks up 'CGCL-EQ' — the exact
+        // comparison missed, parent_id stayed NULL, applyExitFill() never ran
+        // and the trade never reached EXITED nor the Exit Trades list.
         const { rows: parents } = await db.query(
           `SELECT id, qty, token FROM manual_watchlist
-           WHERE user_id = $1 AND UPPER(sym) = UPPER($2) AND UPPER(side) = 'BUY'
+           WHERE user_id = $1 AND UPPER(side) = 'BUY'
+             AND REGEXP_REPLACE(UPPER(TRIM(sym)), '[-. ](EQ|BZ|BE|SM|ST)$', '')
+                 = REGEXP_REPLACE(UPPER(TRIM($2)), '[-. ](EQ|BZ|BE|SM|ST)$', '')
              AND status IN ('EXECUTED','OPEN','FILLED')
            ORDER BY CASE WHEN UPPER(product) = UPPER($3) THEN 0 ELSE 1 END,
                     executed_at DESC NULLS LAST`,

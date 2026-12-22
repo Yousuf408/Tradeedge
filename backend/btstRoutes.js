@@ -228,16 +228,33 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
             AND d.low  <= (SELECT MIN(c.low)  FROM weekly_data c WHERE c.sym = t.sym AND c.week > d.week AND c.week <= t.week)
           ORDER BY d.week DESC LIMIT 1
         ) m
-        LEFT JOIN LATERAL (                        -- first 5m close above Mother High inside the breakout WEEK
-          SELECT u.ts AS breakout_ts,
-            to_char(u.ts AT TIME ZONE 'Asia/Kolkata','HH24:MI:SS') AS breakout_time_ist,
-            (SELECT r.rvol FROM UNNEST(s.ws_1min_ts, s.ws_1min_rvol) AS r(ts, rvol)
-              WHERE r.ts >= u.ts - INTERVAL '4 minutes' AND r.ts <= u.ts ORDER BY r.ts DESC LIMIT 1) AS breakout_rvol
-          FROM strategy_bs_snapshot s, UNNEST(s.ws_5min_close, s.ws_5min_ts) AS u(close_val, ts)
-          WHERE s.sym = t.sym AND s.strategy_id = $2
-            AND s.date::date >= t.next_week AND s.date::date < t.next_week + 7
-            AND u.close_val > m.high
-          ORDER BY u.ts ASC LIMIT 1
+        /* v7 (2026-12-22): the 5-MINUTE close rule is GONE. Entry is a tick/level event
+           now, so the breakout bar must be the first 1-MINUTE close above Mother High
+           (= within a minute of the real touch). Rows that never got 1-min arrays still
+           fall back to their 5-min data, and breakout_time_ist now carries the DATE too
+           (it was time-only, so a Tue breakout was indistinguishable from a Mon one). */
+        LEFT JOIN LATERAL (
+          SELECT x.ts AS breakout_ts,
+                 to_char(x.ts AT TIME ZONE 'Asia/Kolkata','YYYY-MM-DD HH24:MI:SS') AS breakout_time_ist,
+                 x.rvol AS breakout_rvol
+          FROM (
+            SELECT u.ts,
+                   (SELECT r.rvol FROM UNNEST(s.ws_1min_ts, s.ws_1min_rvol) AS r(ts, rvol)
+                     WHERE r.ts >= u.ts - INTERVAL '2 minutes' AND r.ts <= u.ts
+                     ORDER BY r.ts DESC LIMIT 1) AS rvol
+            FROM strategy_bs_snapshot s, UNNEST(s.ws_1min_close, s.ws_1min_ts) AS u(close_val, ts)
+            WHERE s.sym = t.sym AND s.strategy_id = $2
+              AND s.date::date >= t.next_week AND s.date::date < t.next_week + 7
+              AND u.close_val > m.high
+            UNION ALL
+            SELECT u.ts, NULL::numeric AS rvol
+            FROM strategy_bs_snapshot s, UNNEST(s.ws_5min_close, s.ws_5min_ts) AS u(close_val, ts)
+            WHERE s.sym = t.sym AND s.strategy_id = $2
+              AND s.date::date >= t.next_week AND s.date::date < t.next_week + 7
+              AND u.close_val > m.high
+              AND COALESCE(array_length(s.ws_1min_ts, 1), 0) = 0   -- only when 1-min data is absent
+          ) x
+          ORDER BY x.ts ASC LIMIT 1
         ) bt ON TRUE
         WHERE t.week = $1::date          -- $1 is already the Monday of the picked date
         ORDER BY
@@ -340,6 +357,7 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
       ema_state: s.ema_state || null,        // 10 EMA vs mother candle (scan se aata hai)
       ema_dist_pct: s.ema_dist_pct != null ? Number(s.ema_dist_pct) : null,
       breakout_time: s.breakout_time_ist || null,   // IS week ka breakout? (frontend isko filter karta hai)
+      scanDate: s.scanDate || s.scan_date || s.week || null,   // v7: which btst_setups row to stamp
       sector: s.sector || 'MISC',
       state: 'WAITING', armed_high: null, triggered: false, breakout_seen: false
     }));
@@ -407,6 +425,34 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
   //   wait jab tak price wapas level (retest) ke zone me na aaye.
   // Arming: weekly setup -> confirm on a 5m close above the WEEKLY mother high.
   // (5m hook ab sirf UI/logging ke liye hai — entry tick se hi hoti hai.)
+  /* v7: the 5-min hook used to be the ENTRY gate (state = ARMED). Entry is
+     tick-based now and the breakout time is stamped in processBtstTick, so this
+     stays a no-op — server.js still calls it on every 5m candle. */
+  app.processBtst5mClose = () => {};
+  app.processSwing5mClose = app.processBtst5mClose;   // new name, same hook
+
+  /* v7: the first tick above Mother High IS the breakout moment. Write Date+Time
+     once into btst_setups so the Breakout column fills without waiting for the
+     next /scan and survives a refresh (in-memory copy for the live table too). */
+  async function stampBreakoutTime(stock, px) {
+    if (!stock || !stock.token) return;
+    try {
+      const { rowCount } = await db.query(
+        `UPDATE btst_setups
+            SET breakout_ts       = NOW(),
+                breakout_time_ist = to_char(NOW() AT TIME ZONE 'Asia/Kolkata','YYYY-MM-DD HH24:MI:SS'),
+                is_breakout       = CASE WHEN is_breakout = 'Ignore' THEN is_breakout ELSE 'Yes' END
+          WHERE token::text = $1 AND breakout_ts IS NULL
+            AND COALESCE(timeframe,'DAILY') = 'WEEKLY'
+            AND ($2::date IS NULL OR scan_date = $2::date)
+            AND scan_date >= (date_trunc('week', CURRENT_DATE))::date - 30`,
+        [String(stock.token), stock.scanDate || null]
+      );
+      console.log(`🕒 [SWING] ${stock.sym} breakout STAMPED @ ₹${Number(px).toFixed(2)} → ${rowCount ? 'btst_setups saved' : 'no weekly row for this token (memory only)'}`);
+    } catch (e) { console.warn(`🕒 [SWING] stamp failed for ${stock.sym}:`, e.message); }
+  }
+
+  /* ── retired: 5m-close arming (kept commented for reference) ──
   app.processBtst5mClose = (token, close, high) => {
     const tk = String(token);
     for (const [, data] of activeTraders.entries()) {
@@ -422,7 +468,7 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
       }
     }
   };
-  app.processSwing5mClose = app.processBtst5mClose;   // new name, same hook
+  ── retired ── */
 
   // qty resolution for the auto engine: per-stock size (Budget-derived or pinned
   // in the Entry popup) > legacy config.qty > nothing (order is skipped)
@@ -466,6 +512,13 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
 
       // 2) DO NOT CHASE: mother high se >0.5% upar = zyada mehnga.
       //    ARMED mat todo — price wapas level pe aaye tab entry.
+      // v7: yahi REAL breakout moment hai — ek baar hi stamp hota hai (Date + Time)
+      if (!stock.breakout_seen) {
+        stock.breakout_seen = true;
+        stock.breakout_ts = new Date().toISOString();
+        stampBreakoutTime(stock, px);
+      }
+
       const overPct = ((px - level) / level) * 100;
       if (overPct > ENTRY_WINDOW_PCT) {
         stock.breakout_seen = true;

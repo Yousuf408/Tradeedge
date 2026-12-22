@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -73,6 +74,27 @@
       border-radius: 10px;
       border: 1px solid var(--border);
     }
+
+    /* LIVE toggle — the ONLY paper/real control on the page */
+    .live-toggle {
+      display: inline-flex; align-items: center; gap: 8px;
+      cursor: pointer; user-select: none; padding: 4px 10px;
+      border: 1px solid var(--border); border-radius: 10px; background: var(--bg-card);
+    }
+    .live-toggle input { display: none; }
+    .live-slider {
+      width: 40px; height: 22px; border-radius: 11px; position: relative;
+      background: var(--text-muted); transition: background .2s; flex: 0 0 auto;
+    }
+    .live-slider::after {
+      content: ''; position: absolute; top: 3px; left: 3px;
+      width: 16px; height: 16px; border-radius: 50%; background: #fff;
+      transition: transform .2s;
+    }
+    .live-toggle input:checked + .live-slider { background: var(--danger); }
+    .live-toggle input:checked + .live-slider::after { transform: translateX(18px); }
+    .live-label { font-size: 12px; font-weight: 700; color: var(--text-muted); white-space: nowrap; }
+    .live-label.live-on { color: var(--danger); }
 
     input[type="date"], input[type="number"], select {
       background: var(--bg-main);
@@ -283,11 +305,12 @@
     
     <div style="width: 1px; height: 24px; background: var(--border); margin: 0 8px;"></div>
 
-    <select id="tradeMode">
-      <option value="PAPER">📝 Paper Trade</option>
-      <option value="REAL">💸 Real Trade (Kotak)</option>
-    </select>
-    
+    <label class="live-toggle" title="OFF = PAPER: the engine keeps scanning, tracking levels and taking VIRTUAL trades (visible in Portfolio). ON = LIVE: every entry goes to Kotak Neo as a real order. Exits always follow the position — a real entry can be squared off even when the toggle is OFF.">
+      <input type="checkbox" id="liveToggle">
+      <span class="live-slider"></span>
+      <span class="live-label" id="liveLabel">📝 PAPER</span>
+    </label>
+
     <select id="productType">
       <option value="MIS">Intraday (MIS)</option>
       <option value="CNC">Delivery (CNC)</option>
@@ -295,9 +318,6 @@
     </select>
 
     <input type="number" id="tradeBudget" min="0" step="500" placeholder="Budget ₹ / stock *" style="width: 165px;" title="Capital per stock — the ONLY sizing input. Qty = Budget / real Kotak margin per share for the selected product (MTF/MIS/CNC), shown in the Qty column and used by Auto-Trade. Fine-tune a single stock inside its Entry popup.">
-
-    <button class="btn btn-success" id="startAutoBtn">🚀 Start Auto-Trade</button>
-    <button class="btn btn-danger" id="stopAutoBtn" style="display: none;">🛑 Stop Auto-Trade</button>
 
     <div style="width: 1px; height: 24px; background: var(--border); margin: 0 8px;"></div>
     <label class="chk" title="Checked = setups jo 10 EMA ke ABOVE hain + BELOW setups jo −3% tak. −3% se zyada neeche aur bina EMA data wale hide. Unchecked = sab stocks.">

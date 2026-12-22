@@ -721,11 +721,12 @@ function render({ data, totalScanned, isLive, scanMs }) {
 }
 
 // ─── 5. THE LIVE TOGGLE (replaces dropdown + Start/Stop buttons) ──────
-// Monitoring & paper trading ALWAYS run: after every scan the frontend silently
-// arms the engine (POST /api/btst/start under the hood — old route, new meaning).
-// The toggle only flips users.trade_mode on the server; the engines re-read it at
-// order time. OFF = PAPER (virtual trades in Portfolio) · ON = LIVE (Kotak Neo).
-let tradeMode = 'PAPER';
+// The engine ALWAYS monitors breakouts (silent auto-arm after every scan).
+// The toggle governs the BTST PAGE ONLY — the Watchlist page is fully
+// independent (it always executes via the active broker, no toggle dependency).
+//   ON  = LIVE    → confirmed entries go to Kotak Neo as real orders
+//   OFF = MONITOR → levels tracked, breakout times stamped, NO orders at all.
+let tradeMode = 'OFF';   // 'LIVE' | 'OFF' (MONITOR — no trade)
 let engineArmed = false;
 let armedCount  = 0;
 let armTimer    = null;
@@ -741,11 +742,11 @@ async function loadTradeMode() {
 }
 
 function setModeUI(mode) {
-  tradeMode = mode === 'LIVE' ? 'LIVE' : 'PAPER';
+  tradeMode = mode === 'LIVE' ? 'LIVE' : 'OFF';   // legacy 'PAPER' also → OFF
   const t = $('liveToggle');       if (t) t.checked = tradeMode === 'LIVE';
   const l = $('liveLabel');
   if (l) {
-    l.textContent = tradeMode === 'LIVE' ? '💸 LIVE' : '📝 PAPER';
+    l.textContent = tradeMode === 'LIVE' ? '💸 LIVE' : '⏸️ MONITOR';
     l.classList.toggle('live-on', tradeMode === 'LIVE');
   }
   updateStatusPill();
@@ -762,9 +763,9 @@ async function postMode(mode) {
     if (json.success) {
       setModeUI(json.mode);
       if (json.mode === 'LIVE')
-        toast('🔴 LIVE — next entries go to Kotak Neo as REAL orders', 'warn', 6000);
+        toast('🔴 LIVE — next confirmed breakouts go to Kotak Neo as REAL orders', 'warn', 6000);
       else
-        toast('📝 PAPER — engine still monitors, trades are virtual', 'ok', 5000);
+        toast('⏸️ MONITOR — breakouts tracked, NO orders will be placed', 'ok', 5000);
       return true;
     }
     toast('⛔ ' + (json.error || 'Mode change failed'), 'bad', 6000);
@@ -776,10 +777,10 @@ async function postMode(mode) {
 }
 
 $('liveToggle').addEventListener('change', async (e) => {
-  const want = e.target.checked ? 'LIVE' : 'PAPER';
+  const want = e.target.checked ? 'LIVE' : 'OFF';
 
   // OFF is the SAFE direction — always immediate, no questions.
-  if (want === 'PAPER') { await postMode('PAPER'); return; }
+  if (want === 'OFF') { await postMode('OFF'); return; }
 
   // ON needs an explicit confirmation with the real exposure summary.
   const budget = getBudget();
@@ -791,7 +792,8 @@ $('liveToggle').addEventListener('change', async (e) => {
     + `• Trigger: price crosses Mother High (only within +0.5% — no chasing)\n`
     + `• 10 EMA gate blocks weak setups\n`
     + `• Exit: SL, +2R to cost, then 12% trail — REAL sells go out automatically\n`
-    + `• Existing positions are always squarable, even after you flip back to PAPER\n\n`
+    + `• Flip back OFF = stop NEW entries; existing real positions still auto-exit\n`
+    + `• This toggle affects the BTST page ONLY — watchlist orders are independent\n\n`
     + `Turn LIVE trading ON?`;
   if (product === 'MIS')
     msg += `\n\n🚨 MIS intraday: Kotak auto-squares-off ~3:25 pm — BTST overnight hold is lost. MTF/CNC recommended.`;
@@ -807,7 +809,7 @@ function updateStatusPill(extra) {
   if (extra) { el.innerHTML = extra; return; }
   const modeTxt = tradeMode === 'LIVE'
     ? '<span style="color:var(--danger);font-weight:700">💸 LIVE · Kotak</span>'
-    : '<span style="color:var(--text-muted);font-weight:700">📝 PAPER</span>';
+    : '<span style="color:var(--text-muted);font-weight:700">⏸️ MONITOR · no trade</span>';
   const armTxt = engineArmed
     ? ` · 🤖 ${armedCount} setups armed`
     : ' · 🤖 arming…';
@@ -963,7 +965,7 @@ function openEntryModal(token) {
   $('mQty').value = qty;
   $('mPrice').value = price || '';
   $('mProduct').value = product;
-  $('mMode').textContent = tradeMode === 'LIVE' ? '💸 REAL · Kotak' : '📝 PAPER';
+  $('mMode').textContent = tradeMode === 'LIVE' ? '💸 REAL · Kotak' : '⏸️ OFF · no trade';
   $('mReset').style.visibility = (o.budget > 0 || o.qty > 0) ? 'visible' : 'hidden';
   $('mWarn').textContent = isQueued
     ? `🛑 Already queued at ₹${Number(queued.target_price).toFixed(2)} × ${queued.qty} (${queued.product}) — saving UPDATES this row, it does not place a second order.`

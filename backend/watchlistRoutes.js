@@ -41,7 +41,7 @@ import { placeOrder as placeKotakOrder, modifyOrder as modifyKotakOrder, getOrde
 import { calculateOrderMargin, getMargins, getHoldings, getPositions, KotakSessionExpiredError } from './brokers/kotak/Kotak_Portfolio.js';
 import { loginKotak, getKotakSession, logoutKotak } from './brokers/kotak/Kotak_Auth.js';
 import { makeMarginCache } from './marginCache.js';   // kotak_margin_cache read/write
-import { getTradeMode } from './tradeMode.js';        // 🔴 LIVE vs 📝 PAPER — single source of truth
+import { getTradeMode } from './tradeMode.js';        // ONLY for the BTST page gate — watchlist never uses it
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
 const marginCheckCooldown = new Map(); // Map<rowId, lastKotakAttemptMs> — never hammer Kotak
@@ -866,12 +866,11 @@ export function registerWatchlistRoutes(app, deps) {
         }
 
         try {
+          // v9.1: WATCHLIST IS INDEPENDENT — it always executes via the user's
+          // ACTIVE BROKER. No BTST-tab toggle, no paper overlay, no dependency.
           const broker = await getBroker(userId);
-          // v9: Kotak CONNECTED is not enough — the user's LIVE toggle must be ON
-          // for auto-execution to fire real orders. Otherwise this fills as PAPER.
-          const live = broker === 'kotak' && (await getTradeMode(userId)) === 'LIVE';
 
-          if (live) {
+          if (broker === 'kotak') {
             await ensureKotakSession(userId, db);
             const fireQty = Number(order.qty);
 
@@ -1073,24 +1072,17 @@ export function registerWatchlistRoutes(app, deps) {
     );
     const alsoHeld = other[0] ? `${other[0].product} (order #${other[0].order_id})` : null;
 
-    const broker = await getBroker(username);
-    if (broker !== 'kotak' && broker !== 'paper') {
-      return { ok: false, error: `Active broker is "${broker}" — BTST manual entry is wired for Kotak only` };
+    /* v9.1 — BTST PAGE RULE: toggle ON = REAL trade, toggle OFF = NO trade.
+       No paper row is ever logged from here. The LIVE toggle is the ONLY gate
+       for this button; the watchlist page remains independent (active broker). */
+    const mode = await getTradeMode(username);
+    if (mode !== 'LIVE') {
+      return { ok: false, error: '⏸️ BTST trading is OFF (monitor mode). Turn the LIVE toggle ON to place this order.' };
     }
 
-    // v9: the LIVE toggle decides — even a Kotak-connected user stays PAPER
-    // until they flip it ON. Paper row is logged, the broker is never touched.
-    const live = broker === 'kotak' && (await getTradeMode(username)) === 'LIVE';
-    if (!live) {
-      const ins = await db.query(
-        `INSERT INTO manual_watchlist
-           (user_id, sym, token, target_price, qty, side, product, status,
-            order_id, executed_at, user_margin, broker_margin, total_value,
-            fill_price, broker_status, note)
-         VALUES ($1,$2,$3,$4,$5,'BUY',$6,'EXECUTED','PAPER',NOW(),0,0,$7,$4,'paper',$8) RETURNING id`,
-        [username, kotakSym, token || null, px.toFixed(2), q, prod, (q * px).toFixed(2), note]
-      );
-      return { ok: true, orderId: 'PAPER', status: 'EXECUTED', sym: kotakSym, qty: q, product: prod, price: px, rowId: ins.rows[0]?.id };
+    const broker = await getBroker(username);
+    if (broker !== 'kotak') {
+      return { ok: false, error: `Active broker is "${broker}" — LIVE BTST entry needs Kotak connected (Settings)` };
     }
 
     const roundTick = p => Math.round(p / 0.05) * 0.05;

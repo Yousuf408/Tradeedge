@@ -1054,6 +1054,56 @@ export function registerWatchlistRoutes(app, deps) {
     const lmtPx = manual > 0 ? (+roundTick(px).toFixed(2)) : +(roundTick(px * 1.003)).toFixed(2);
     const errText = r => String((r && (r.error || r.message || r.msg || r.errorMessage)) || '');
 
+    /* ── v7 (2026-12-22): BTST ENTRY PRICE MUST BE HONOURED ──────────────────
+       ABREL: manual ₹1298 while LTP ~₹1267 → went out as AMO and executed near
+       the OPEN (~₹1267). Two separate reasons, both wrong for a breakout:
+         1) Kotak executes AMO orders at the opening price — the LIMIT you send
+            with am='YES' is not enforced by the exchange at all.
+         2) Even as a normal LIMIT, a buy at ₹1298 when the market is ₹1267 means
+            "pay at most 1298" → it fills instantly at 1267. That is a dip buy,
+            NOT a breakout buy.
+       A breakout needs a STOP: fire only when price RISES to the level. The app
+       already has exactly that mechanism — PENDING rows in processWatchlistTick
+       (BUY fires on live price >= target_price, then sends a live+0.3% LIMIT).
+       So an explicit entry price above the LTP is queued as PENDING instead of
+       being shot at the broker as AMO / plain LMT. ─────────────────────────── */
+    const liveLtp = Number(ltp) > 0 ? Number(ltp) : 0;
+    const stopEntry = manual > 0 && liveLtp > 0 && lmtPx > liveLtp * 1.0005;
+    if (stopEntry) {
+      const ins = await db.query(
+        `INSERT INTO manual_watchlist
+           (user_id, sym, token, target_price, qty, side, product, status, note)
+         VALUES ($1,$2,$3,$4,$5,'BUY',$6,'PENDING',$7) RETURNING id`,
+        [username, kotakSym, token || null, lmtPx.toFixed(2), q, prod, `${note}|STOP`]
+      );
+      await refreshPending(username);
+      console.log(`🛑 [BTST Entry] ${username} ${kotakSym}: ₹${lmtPx} > LTP ₹${liveLtp} → STOP queued as PENDING #${ins.rows[0]?.id} (fires on touch of ₹${lmtPx}, NO AMO sent)`);
+      return {
+        ok: true, queued: true, stopEntry: true, orderId: null, status: 'PENDING',
+        sym: kotakSym, qty: q, product: prod, price: lmtPx, rowId: ins.rows[0]?.id,
+        error: `Breakout STOP queued at ₹${lmtPx} (LTP ₹${liveLtp}) — fires only when the price touches ₹${lmtPx}, never as an AMO/market-open fill.`,
+        warning: 'stop-queued, not sent as AMO'
+      };
+    }
+
+    // Manual price + market shut: queue it, don't AMO it (Kotak ignores AMO prices).
+    if (manual > 0 && !nseIsLive()) {
+      const ins = await db.query(
+        `INSERT INTO manual_watchlist
+           (user_id, sym, token, target_price, qty, side, product, status, note)
+         VALUES ($1,$2,$3,$4,$5,'BUY',$6,'PENDING',$7) RETURNING id`,
+        [username, kotakSym, token || null, lmtPx.toFixed(2), q, prod, `${note}|LIMIT`]
+      );
+      await refreshPending(username);
+      console.log(`🌙 [BTST Entry] ${username} ${kotakSym}: market closed with an explicit ₹${lmtPx} limit → PENDING #${ins.rows[0]?.id} instead of AMO`);
+      return {
+        ok: true, queued: true, orderId: null, status: 'PENDING', sym: kotakSym,
+        qty: q, product: prod, price: lmtPx, rowId: ins.rows[0]?.id,
+        error: `Market closed — your ₹${lmtPx} limit was queued (PENDING) instead of AMO, because Kotak executes AMO at the opening price and ignores the limit.`,
+        warning: 'queued, not AMO'
+      };
+    }
+
     // ── After-hours path (market closed): place as AMO straight away —
     //    Kotak Neo's AMO window (~16:00–08:55 IST) accepts it, you get a REAL
     //    order id now, and it sits in Kotak's book until the exchange opens.

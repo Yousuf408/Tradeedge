@@ -16,6 +16,7 @@
 
 import express from 'express';
 import { placeOrder } from './brokers/kotak/Kotak_Orders.js';
+import { getTradeMode } from './tradeMode.js';   // 🔴 LIVE vs 📝 PAPER — single source of truth
 import YahooFinance from 'yahoo-finance2';
 
 const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey'] });
@@ -118,14 +119,15 @@ async function savePos(db, p) {
   try {
     await db.query(
       `INSERT INTO auto_positions
-         (date, token, user_id, sym, qty, entry, sl, stage, peak, status, exit_price, exit_reason, entry_at, exit_at, updated_at, side, strategy, sector_name, sector_rank)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),$15,$16,$17,$18)
+         (date, token, user_id, sym, qty, entry, sl, stage, peak, status, exit_price, exit_reason, entry_at, exit_at, updated_at, side, strategy, sector_name, sector_rank, is_real)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),$15,$16,$17,$18,$19)
        ON CONFLICT (date, token, user_id, strategy) DO UPDATE SET
          sl=EXCLUDED.sl, stage=EXCLUDED.stage, peak=EXCLUDED.peak,
          status=EXCLUDED.status, exit_price=EXCLUDED.exit_price,
-         exit_reason=EXCLUDED.exit_reason, exit_at=EXCLUDED.exit_at, updated_at=NOW(), side=EXCLUDED.side`,
+         exit_reason=EXCLUDED.exit_reason, exit_at=EXCLUDED.exit_at, updated_at=NOW(), side=EXCLUDED.side,
+         is_real=EXCLUDED.is_real`,
       [p.entryDate, p.token, p.userId, p.sym, p.qty, p.entry, p.sl, p.stage, p.peak,
-       p.status, p.exitPrice, p.reason, p.entryAt, p.exitAt, p.side || 'BUY', 'SWING', p.sectorName || null, p.sectorRank || null]
+       p.status, p.exitPrice, p.reason, p.entryAt, p.exitAt, p.side || 'BUY', 'SWING', p.sectorName || null, p.sectorRank || null, !!p.real]
     );
   } catch (e) { console.error('SWING DB Save Error:', e.message); }
 }
@@ -333,7 +335,11 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
     }
   });
 
-  // ---------------------------------------------------------------- START / STOP
+  // ---------------------------------------------------------------- ARM / DISARM
+  // v9: no more Start/Stop buttons in the UI — the frontend calls this SILENTLY
+  // right after every scan (and when Budget/Product changes). It only REGISTERS
+  // setups for monitoring; whether a fill is real or paper is decided AT ORDER
+  // TIME by users.trade_mode (the LIVE toggle) — config.tradeMode is ignored.
   router.post('/start', (req, res) => {
     const { userId, stocks, config } = req.body;
     if (!userId || !stocks) return res.status(400).json({ success: false, error: 'Invalid payload' });
@@ -361,6 +367,20 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
       sector: s.sector || 'MISC',
       state: 'WAITING', armed_high: null, triggered: false, breakout_seen: false
     }));
+
+    // v9: the frontend re-arms silently after every scan/refresh. MERGE the new
+    // list into the existing one so already-triggered setups keep their state
+    // (a plain replace would re-arm fired setups and double the paper trades).
+    const existing = activeTraders.get(String(userId));
+    if (existing) {
+      for (const s of list) {
+        const prev = existing.watchlist.find(e => e.token === s.token);
+        if (prev) Object.assign(s, {
+          triggered: prev.triggered, state: prev.state,
+          breakout_seen: prev.breakout_seen, armed_high: prev.armed_high
+        });
+      }
+    }
 
     activeTraders.set(String(userId), { watchlist: list, config });
     res.json({ success: true, count: list.length });
@@ -552,10 +572,26 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
 
       // ── DEDUP (exactly the watchlist engine's guard) ────────────────
       // 1) memory lock = already triggered + live position in swingPositions
+      if (swingPositions.has(pkey(userId, tk))) {
+        stock.triggered = true;
+        continue;
+      }
       // 2) DB lock     = koi LIVE BUY (PENDING/EXECUTING/EXECUTED/OPEN/FILLED)
       //                  is sym+product pe pehle se hai? -> STOP.
       // Restart ke baad bhi safe: memory reset hoti hai par DB row nahi.
       // Dead rows (REJECTED/SKIPPED/CANCELLED/EXITED) retry block NAHI karti.
+      // v9: auto_positions lock bhi (paper fills live wahan, manual_watchlist
+      // me nahi) — restart ke baad duplicate paper position na bane.
+      const { rows: posDup } = await db.query(
+        `SELECT 1 FROM auto_positions
+          WHERE user_id = $1 AND token::text = $2 AND strategy = 'SWING'
+            AND status = 'open' LIMIT 1`,
+        [userId, tk]
+      );
+      if (posDup.length > 0) {
+        console.log(`⏭️ [SWING] ${stock.sym}: open position already tracked in auto_positions -> skipping duplicate entry`);
+        continue;
+      }
       const product = (config.productType || 'MTF').toUpperCase();
       const { rows: liveDup } = await db.query(
         `SELECT id, status, order_id FROM manual_watchlist
@@ -569,13 +605,16 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
         console.log(`⏭️ [SWING] ${stock.sym}: already LIVE (${liveDup[0].status}${liveDup[0].order_id ? ' #' + liveDup[0].order_id : ''}) as ${product} -> skipping duplicate entry`);
         continue;
       }
+      // v9: THE LIVE TOGGLE — mode is read at order time, per user (fail-safe PAPER).
+      const live = (await getTradeMode(userId)) === 'LIVE';
+
       // ── ENTRY-TIME FRESH RE-CHECK: SIRF yahi ek stock, REAL mode me ──
       // Qty table ke cache se aayi thi. Market me actually kitna lagta hai, wo
       // ek LIVE Kotak RMS call se confirm hota hai (~200-400ms, 1 stock) — aur
       // uska result cache me wapas save ho jata hai (agli baar DB se).
       // Call fail = cached qty pe entry (breakout miss na ho) + warn log.
       let finalQty = sizeOf(stock, config);
-      if (config.tradeMode === 'REAL' && typeof app.checkMarginFresh === 'function') {
+      if (live && typeof app.checkMarginFresh === 'function') {
         try {
           const fm = await app.checkMarginFresh(userId, {
             sym: stock.sym, token: tk, price: +Number(price).toFixed(2),
@@ -613,13 +652,14 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
         entry, sl: +(entry - risk).toFixed(2), target: +(entry + 2 * risk).toFixed(2),
         peak: entry, stage: 0, status: 'open', reason: null, exitPrice: null,
         entryAt: new Date().toISOString(), exitAt: null, entryDate: todayIST(),
-        sectorName, sectorRank
+        sectorName, sectorRank,
+        real: live      // v9: how THIS position was opened — its exit must follow it
       };
 
       swingPositions.set(pkey(userId, tk), pos);
       savePos(db, pos);
 
-      if (config.tradeMode === 'REAL') {
+      if (live) {
         console.log(`💸 [SWING] REAL: ${stock.sym} @ ₹${entry} (SL ${pos.sl} / T1 ${pos.target})`);
         placeOrder(userId, { sym: stock.sym, qty: pos.qty, side: 'BUY', price: 0, type: 'MKT', product: config.productType || 'MTF' }).catch(console.error);
       } else {
@@ -648,9 +688,12 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
         pos.exitAt = new Date().toISOString();
         savePos(db, pos); swingPositions.delete(key);
         console.log(`🤖 SWING ${pos.sym}: Exited ₹${price} (${pos.reason})`);
-        const cfg = activeTraders.get(pos.userId)?.config;
-        if (cfg?.tradeMode === 'REAL') {
-          placeOrder(pos.userId, { sym: pos.sym, qty: pos.qty, side: 'SELL', price: 0, type: 'MKT', product: cfg.productType || 'MTF' }).catch(console.error);
+        // v9: EXITS FOLLOW THE POSITION, not the toggle — a real entry is always
+        // squarable even if the user flipped to PAPER meanwhile; a paper entry
+        // never touches the broker, even if the toggle is now LIVE.
+        if (pos.real) {
+          const cfg = activeTraders.get(pos.userId)?.config;
+          placeOrder(pos.userId, { sym: pos.sym, qty: pos.qty, side: 'SELL', price: 0, type: 'MKT', product: cfg?.productType || 'MTF' }).catch(console.error);
         }
       }
     }

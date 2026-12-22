@@ -580,7 +580,7 @@ function emaPass(d) {
 
 // Action column: one button per setup -> POST /api/btst/entry -> Kotak.
 function entryCell(d) {
-  const key = String(d.sym || '').toUpperCase();
+  const key = String(d.sym || '').toUpperCase().replace(/-EQ$/, '');
   const e = todayEntries[key];
   if (e && (e.status === 'EXECUTED' || e.status === 'OPEN' || e.status === 'FILLED')) {
     return e.order_id === 'PAPER'
@@ -589,8 +589,17 @@ function entryCell(d) {
   }
   if (e && e.status === 'PENDING') {
     // v7: BTST entry price above LTP is queued as a STOP (never sent as AMO)
+    // v8: a queued row has NO broker order yet → the chip IS the edit button.
+    //     Clicking reopens the same popup prefilled with ₹/qty/product, and
+    //     saving MODIFIES that row (watchlistRoutes → dup PENDING branch).
     const isStop = String(e.note || '').includes('|STOP');
-    return `<span class="chip-entry chip-warn">${isStop ? '🛑 Stop queued' : '⏳ Queued'}</span>`;
+    const px = e.target_price != null ? Number(e.target_price).toFixed(2) : '—';
+    return `<span class="chip-entry chip-warn" data-entry-token="${d.token}" style="cursor:pointer;"
+            title="Queued ${isStop ? 'STOP' : 'LIMIT'} ₹${px} × ${e.qty || '—'} (${e.product || 'MTF'}) — no order at Kotak yet. Click to change price / qty / product or re-save.">
+            ${isStop ? '🛑' : '⏳'} ₹${px} × ${e.qty || '—'} ✎</span>`
+      + (e.id ? `<button class="chip-x" data-cancel-entry="${e.id}" data-cancel-sym="${d.sym}"
+                 title="Cancel this queued entry — nothing has gone to Kotak yet"
+                 style="margin-left:4px;border:1px solid var(--danger,#ef4444);background:transparent;color:var(--danger,#ef4444);border-radius:6px;cursor:pointer;font-size:11px;padding:1px 5px;">✕</button>` : '');
   }
   // SKIPPED / REJECTED / CANCELLED = dead row -> allow a retry click, with the
   // broker reason in the tooltip (a dead Kotak session must not lock the setup)
@@ -954,9 +963,18 @@ function openEntryModal(token) {
   const globalBudget = getBudget();
   const budget = Number(o.budget) > 0 ? Number(o.budget) : globalBudget;
   const autoQty = budgetQty[modalToken] ? budgetQty[modalToken].qty : 0;
-  const qty = Number(o.qty) > 0 ? Math.floor(Number(o.qty)) : (autoQty || 1);
-  const price = Number(o.price) > 0 ? Number(o.price) : (ltp ? +ltp.toFixed(2) : 0);
-  const product = ['MTF', 'MIS', 'CNC'].includes(o.product) ? o.product : $('productType').value;
+  // v8: if this setup is already queued (PENDING, no broker order), prefill the
+  //     popup with the queued values — otherwise you could never see/edit them.
+  const queued = todayEntries[String(d.sym || '').toUpperCase().replace(/-EQ$/, '')];
+  const isQueued = queued && queued.status === 'PENDING' && !queued.order_id;
+
+  const qty = Number(o.qty) > 0 ? Math.floor(Number(o.qty))
+          : (isQueued && Number(queued.qty) > 0 ? Math.floor(Number(queued.qty)) : (autoQty || 1));
+  const price = Number(o.price) > 0 ? Number(o.price)
+          : (isQueued && Number(queued.target_price) > 0 ? Number(queued.target_price)
+             : (ltp ? +ltp.toFixed(2) : 0));
+  const product = ['MTF', 'MIS', 'CNC'].includes(o.product) ? o.product
+          : (isQueued && ['MTF', 'MIS', 'CNC'].includes(queued.product) ? queued.product : $('productType').value);
 
   $('mSym').textContent = d.sym;
   $('mSetup').innerHTML =
@@ -971,7 +989,9 @@ function openEntryModal(token) {
   $('mProduct').value = product;
   $('mMode').textContent = $('tradeMode').value === 'REAL' ? '💸 REAL · Kotak' : '📝 PAPER';
   $('mReset').style.visibility = (o.budget > 0 || o.qty > 0) ? 'visible' : 'hidden';
-  $('mWarn').textContent = '';
+  $('mWarn').textContent = isQueued
+    ? `🛑 Already queued at ₹${Number(queued.target_price).toFixed(2)} × ${queued.qty} (${queued.product}) — saving UPDATES this row, it does not place a second order.`
+    : '';
   $('mSide').textContent = 'BUY';
 
   modalDriver = Number(o.qty) > 0 && !(Number(o.budget) > 0) ? 'qty' : 'budget';
@@ -1106,7 +1126,7 @@ async function submitBtstEntry() {
       closeEntryModal();
       await loadTodayEntries();
       render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
-      if (json.queued) toast(`${json.stopEntry ? '🛑' : '⏳'} ${d.sym} — ${json.error || 'queued as PENDING (Kotak session down)'}`, 'warn', 9000);
+      if (json.queued) toast(`${json.modified ? '✏️' : (json.stopEntry ? '🛑' : '⏳')} ${d.sym} — ${json.error || 'queued as PENDING (Kotak session down)'}`, json.modified ? 'ok' : 'warn', 9000);
       else toast(`✅ ${json.qty || qty} x ${json.sym || d.sym} (${json.product || product}) @ ₹${json.price || price} · order ${json.orderId}${json.warning ? ' · ⚠️ ' + json.warning : ''}`, json.warning ? 'warn' : 'ok', 6000);
       if (json.warning && !json.queued) console.warn('⚠️ [BTST Entry]', json.warning);
     } else {
@@ -1148,8 +1168,30 @@ document.addEventListener('keydown', (ev) => {
 
 document.addEventListener('click', (ev) => {
   const btn = ev.target.closest('[data-entry-token]');
-  if (btn) openEntryModal(btn.dataset.entryToken);   // manual -> popup (auto path unchanged)
+  if (btn) { openEntryModal(btn.dataset.entryToken); return; }   // manual -> popup
+
+  // v8: cancel a queued (PENDING, no broker order) entry straight from the row
+  const x = ev.target.closest('[data-cancel-entry]');
+  if (x) cancelQueuedEntry(x.dataset.cancelEntry, x.dataset.cancelSym);
 });
+
+async function cancelQueuedEntry(id, sym) {
+  if (!id) return;
+  if (!confirm(`Cancel the queued entry for ${sym || 'this stock'}?\nNo order has gone to Kotak, so nothing is held.`)) return;
+  try {
+    const res = await fetch(`${API}/api/watchlist/remove`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
+      body: JSON.stringify({ id: Number(id) })
+    });
+    const json = await res.json();
+    if (json.success) {
+      delete todayEntries[String(sym || '').toUpperCase().replace(/-EQ$/, '')];
+      toast(`🗑 ${sym || 'Entry'} cancelled — queue cleared, no order sent.`, 'ok', 5000);
+      render({ data: scanData.filter(d => d.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
+    } else toast('❌ ' + (json.error || 'Cancel failed'), 'bad', 6000);
+  } catch (e) { toast('❌ Cancel failed: ' + e.message, 'bad', 6000); }
+}
 
 // ─── 6. INIT & EVENTS ─────────────────────────────────────
 // Product default = MTF (set via `selected` in btst.html — BTST holds

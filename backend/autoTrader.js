@@ -1,5 +1,6 @@
 /* ============================================================
-   autoTrader.js — v6.1 (Swing Trading Engine)
+   autoTrader.js — v6.2 (Swing Trading Engine)
+   - v9: global env AUTO_TRADE removed — per-user LIVE toggle (tradeMode.js)
    - Removed MAX_ENTRIES_PER_USER limit
    - Open trades carry forward to next day (no clear)
    - Date-wise DB tracking using entryDate
@@ -22,7 +23,7 @@ let getLev = null;
 let getDayOpen = () => null;
 let getUsers = async () => [];
 let getRvol = () => null;
-let live = false;
+let getMode = async () => 'PAPER';   // v9: per-user LIVE toggle (was global env AUTO_TRADE)
 
 const positions = new Map();
 const liveOrdered = new Set();
@@ -43,9 +44,10 @@ export function initAutoTrader(deps) {
   getDayOpen = deps.getDayOpen || (() => null);
   getUsers = deps.getUsers || (async () => []);
   getRvol = deps.getRvol || (() => null);
-  live = String(process.env.AUTO_TRADE).toLowerCase() === 'true';
+  // v9: NO global env flag anymore — every fill checks the user's own LIVE toggle.
+  getMode = deps.getTradeMode || (async () => 'PAPER');
 
-  console.log(`🤖 AutoTrader v6.1 (SWING) init — mode: ${live ? '🔴 LIVE' : '📝 PAPER'}`);
+  console.log('🤖 AutoTrader v6.2 (SWING) init — mode: per-user LIVE toggle (default PAPER)');
   
   loadSwingData(); 
   scheduleSwingDataRefresh();
@@ -193,7 +195,9 @@ async function placeEntries(tk, o, ltp) {
     const userMode = u.sideMode || 'MIX';
     if (userMode !== 'MIX' && userMode !== o.side) continue;
 
-    // 🆕 MAX_ENTRIES_PER_USER logic removed
+    // v9: LIVE/PAPER is a per-user runtime toggle (users.trade_mode) —
+    // the old global AUTO_TRADE env flag is dead. Fail-safe: PAPER.
+    const liveUser = (await getMode(u.userId)) === 'LIVE';
 
     const key = pkey(u.userId, tk, o.side);
     if (positions.has(key)) continue;
@@ -213,21 +217,23 @@ async function placeEntries(tk, o, ltp) {
       status: 'open', reason: null, exitPrice: null,
       entryAt: new Date().toISOString(), exitAt: null,
       entryDate: todayIST(), // 🆕 DB date tracking ke liye
-      strat: o.strat
+      strat: o.strat,
+      real: liveUser        // v9: position remembers HOW it was opened; its exit follows it
     };
     positions.set(key, pos);
     placed++;
 
     const orderKey = `${o.side}:${tk}`;
-    if (live && !liveOrdered.has(orderKey)) {
+    if (liveUser && !liveOrdered.has(orderKey)) {
       liveOrdered.add(orderKey);
       try {
         const oid = await placeOrder({ token: tk, sym: pos.sym, side: pos.side, qty: pos.qty });
         console.log(`🤖 ${o.tag} ${pos.side} ${pos.sym} qty=${pos.qty} @${pos.entry} SL=${pos.sl} Tgt=${pos.target} order=${oid}`);
       } catch (e) {
         console.error(`🤖 ${o.tag} failed ${pos.sym}: ${e.message}`);
+        pos.real = false;   // order never reached the broker → treat as paper, don't exit real later
       }
-    } else if (!live) {
+    } else {
       console.log(`🤖 [PAPER] ${o.tag} ${pos.side} ${pos.sym} qty=${pos.qty} @${pos.entry} SL=${pos.sl} Tgt=${pos.target}`);
     }
     savePos(pos).catch(() => {});
@@ -276,7 +282,8 @@ async function exitPosition(pos, price, reason) {
 
   const exitSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
   const exitKey = `EXIT:${pos.side}:${pos.token}`;
-  if (live && !liveOrdered.has(exitKey)) {
+  // v9: exits follow the POSITION (pos.real), not the current toggle.
+  if (pos.real && !liveOrdered.has(exitKey)) {
     liveOrdered.add(exitKey);
     try {
       const oid = await placeOrder({ token: pos.token, sym: pos.sym, side: exitSide, qty: pos.qty });
@@ -284,7 +291,7 @@ async function exitPosition(pos, price, reason) {
     } catch (e) {
       console.error(`🤖 EXIT FAILED ${pos.sym}: ${e.message}`);
     }
-  } else if (!live) {
+  } else {
     console.log(`🤖 [PAPER] ${exitSide} (Exit) ${pos.sym} qty=${pos.qty} @${price} (${reason})`);
   }
   savePos(pos).catch(() => {});
@@ -298,14 +305,15 @@ async function savePos(p) {
   
    await db.query(
     `INSERT INTO auto_positions
-       (date, token, user_id, sym, qty, entry, sl, stage, peak, status, exit_price, exit_reason, entry_at, exit_at, updated_at, side, strategy)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),$15,$16)
+       (date, token, user_id, sym, qty, entry, sl, stage, peak, status, exit_price, exit_reason, entry_at, exit_at, updated_at, side, strategy, is_real)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),$15,$16,$17)
      ON CONFLICT (date, token, user_id, strategy) DO UPDATE SET
        sl=EXCLUDED.sl, stage=EXCLUDED.stage, peak=EXCLUDED.peak,
        status=EXCLUDED.status, exit_price=EXCLUDED.exit_price,
-       exit_reason=EXCLUDED.exit_reason, exit_at=EXCLUDED.exit_at, updated_at=NOW(), side=EXCLUDED.side`,
+       exit_reason=EXCLUDED.exit_reason, exit_at=EXCLUDED.exit_at, updated_at=NOW(), side=EXCLUDED.side,
+       is_real=EXCLUDED.is_real`,
     [dateToSave, p.token, p.userId, p.sym, p.qty, p.entry, p.sl, p.stage, p.entry,
-     p.status, p.exitPrice, p.reason, p.entryAt, p.exitAt, p.side || 'BUY', p.strat || 'swing']
+     p.status, p.exitPrice, p.reason, p.entryAt, p.exitAt, p.side || 'BUY', p.strat || 'swing', !!p.real]
   );
 }
 
@@ -329,7 +337,8 @@ export async function loadOpenPositions(date, userId) {
         exitPrice: r.exit_price != null ? +r.exit_price : null,
         entryAt: r.entry_at, exitAt: r.exit_at, 
         entryDate: r.date ? new Date(r.date).toISOString().split('T')[0] : date, 
-        strat: 'swing'
+        strat: 'swing',
+        real: !!r.is_real          // v9: carried positions keep their real/paper nature
       });
       bigPlayerEntered.add(String(r.token));
     }

@@ -338,8 +338,8 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
   // ---------------------------------------------------------------- ARM / DISARM
   // v9: no more Start/Stop buttons in the UI — the frontend calls this SILENTLY
   // right after every scan (and when Budget/Product changes). It only REGISTERS
-  // setups for monitoring; whether a fill is real or paper is decided AT ORDER
-  // TIME by users.trade_mode (the LIVE toggle) — config.tradeMode is ignored.
+  // setups for monitoring; users.trade_mode (the LIVE toggle) decides AT ORDER
+  // TIME: LIVE = real Kotak order, OFF = NO order at all (monitor only).
   router.post('/start', (req, res) => {
     const { userId, stocks, config } = req.body;
     if (!userId || !stocks) return res.status(400).json({ success: false, error: 'Invalid payload' });
@@ -561,6 +561,16 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
       if (stock.state === 'LEVEL_UP') console.log(`↩️ [SWING] ${stock.sym} retest ₹${px} (+${overPct.toFixed(2)}%) -> entry`);
       else console.log(`⚡ [SWING] ${stock.sym} crossed weekly Mother High ₹${level} @ ₹${px} (+${overPct.toFixed(2)}%)`);
 
+      /* v9.1 — THE LIVE TOGGLE (BTST page only):
+         OFF  = MONITOR ONLY. No order, NO paper trade either. Checked BEFORE
+                the setup is consumed, so if you flip LIVE later the breakout is
+                still tradeable (no chasing: the +0.5% window rule still applies).
+         LIVE = the entry goes to Kotak as a real MARKET BUY. */
+      if ((await getTradeMode(userId)) !== 'LIVE') {
+        console.log(`⏸️ [SWING] ${stock.sym} breakout ₹${px} @ level ₹${level} — LIVE toggle OFF → MONITOR ONLY, no order (setup stays armed)`);
+        continue;
+      }
+
       const config = data.config || {};
       // A setup with no explicit size must NOT become a mystery 1-lot order.
       if (!(sizeOf(stock, config) > 0)) {
@@ -605,16 +615,13 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
         console.log(`⏭️ [SWING] ${stock.sym}: already LIVE (${liveDup[0].status}${liveDup[0].order_id ? ' #' + liveDup[0].order_id : ''}) as ${product} -> skipping duplicate entry`);
         continue;
       }
-      // v9: THE LIVE TOGGLE — mode is read at order time, per user (fail-safe PAPER).
-      const live = (await getTradeMode(userId)) === 'LIVE';
-
-      // ── ENTRY-TIME FRESH RE-CHECK: SIRF yahi ek stock, REAL mode me ──
+      // ── ENTRY-TIME FRESH RE-CHECK (mode is LIVE here — toggle checked above) ──
       // Qty table ke cache se aayi thi. Market me actually kitna lagta hai, wo
       // ek LIVE Kotak RMS call se confirm hota hai (~200-400ms, 1 stock) — aur
       // uska result cache me wapas save ho jata hai (agli baar DB se).
       // Call fail = cached qty pe entry (breakout miss na ho) + warn log.
       let finalQty = sizeOf(stock, config);
-      if (live && typeof app.checkMarginFresh === 'function') {
+      if (typeof app.checkMarginFresh === 'function') {
         try {
           const fm = await app.checkMarginFresh(userId, {
             sym: stock.sym, token: tk, price: +Number(price).toFixed(2),
@@ -653,18 +660,15 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
         peak: entry, stage: 0, status: 'open', reason: null, exitPrice: null,
         entryAt: new Date().toISOString(), exitAt: null, entryDate: todayIST(),
         sectorName, sectorRank,
-        real: live      // v9: how THIS position was opened — its exit must follow it
+        real: true      // v9.1: BTST engine only opens REAL positions (LIVE mode)
       };
 
       swingPositions.set(pkey(userId, tk), pos);
       savePos(db, pos);
 
-      if (live) {
-        console.log(`💸 [SWING] REAL: ${stock.sym} @ ₹${entry} (SL ${pos.sl} / T1 ${pos.target})`);
-        placeOrder(userId, { sym: stock.sym, qty: pos.qty, side: 'BUY', price: 0, type: 'MKT', product: config.productType || 'MTF' }).catch(console.error);
-      } else {
-        console.log(`📝 [SWING] PAPER: ${pos.qty} x ${stock.sym} @ ₹${entry} (SL ${pos.sl} / T1 ${pos.target})`);
-      }
+      console.log(`💸 [SWING] REAL: ${stock.sym} qty=${pos.qty} @ ₹${entry} (SL ${pos.sl} / T1 ${pos.target})`);
+      placeOrder(userId, { sym: stock.sym, qty: pos.qty, side: 'BUY', price: 0, type: 'MKT', product: config.productType || 'MTF' })
+        .catch(e => { console.error(`🤖 [SWING] BUY failed ${stock.sym}:`, e.message); pos.real = false; });
     }
 
     // trailing: swing holds days-weeks, so trail off the peak, not a fixed +4%

@@ -405,7 +405,7 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
       const userId = String(req.query.userId || req.user?.username || '').trim();
       if (!userId) return res.status(400).json({ success: false, error: 'Missing userId' });
       const { rows } = await db.query(
-        `SELECT sym, token, qty, product, status, order_id, fill_price, executed_at, rej_reason, note
+        `SELECT id, sym, token, qty, product, status, order_id, fill_price, executed_at, rej_reason, note, target_price
            FROM manual_watchlist
           WHERE user_id = $1 AND note LIKE 'BTST|%'
             AND created_at::date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date

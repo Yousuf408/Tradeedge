@@ -73,6 +73,16 @@ const formatDateOnly = (dateStr) => {
   return String(dateStr).split('T')[0]; 
 };
 
+/* v7: Breakout column = DATE + TIME. Priority: broker/scanned breakout_ts →
+   the live tick stamp this browser saw → the scan's breakout_time_ist string. */
+function breakoutLabel(d, token) {
+  const tk = String(token ?? d.token);
+  const ts = d.breakout_ts || liveBreakout[tk];
+  if (ts) return formatDateTimeNoSec(ts);
+  if (d.breakout_time_ist) return String(d.breakout_time_ist).slice(0, 16);   // "YYYY-MM-DD HH:MM"
+  return '—';
+}
+
 const formatDateTimeNoSec = (ts) => {
   if (!ts) return '—';
   try {
@@ -88,7 +98,8 @@ let todayEntries = {};   // SYM -> { status, order_id } for today's manual BTST 
 let btstRows = {};       // token -> { sym, mother_high, mother_date } (for the Entry button)
 let liveSSE = null;
 let latestTicks = {}; 
-let motherHighMap = {}; 
+let motherHighMap = {};
+let liveBreakout = {};   // v7: token → ISO time of the FIRST tick above Mother High
 let refreshTimer = null;
 let budgetQty = {};      // token -> { qty, lev, perShare, est } computed from Budget
 let lastUiData = [];     // last rendered setup rows (for budget re-computation)
@@ -392,6 +403,15 @@ function updateLiveUI(ticks) {
       data.changePctEl.textContent = (pct > 0 ? '+' : '') + pct.toFixed(2) + '%';
     }
 
+    // v7: pehla cross = breakout moment — Date+Time abhi cell me likho, scan ka
+    //      wait mat karo (backend isi time ko btst_setups me stamp karta hai).
+    if (price > data.mother_high && !liveBreakout[token] && data.btEl
+        && (data.btEl.textContent || '').trim() === '—') {
+      liveBreakout[token] = new Date().toISOString();
+      data.btEl.textContent = formatDateTimeNoSec(liveBreakout[token]);
+      data.btEl.style.color = 'var(--success)';
+    }
+
     // 1. Price crossed above Mother High -> Confirmed Breakout
     if (price > data.mother_high) {
       data.hasCrossed = true;
@@ -567,7 +587,11 @@ function entryCell(d) {
       ? `<span class="chip-entry chip-warn">📝 Paper</span>`
       : `<span class="chip-entry chip-ok">✅ #${e.order_id}</span>`;
   }
-  if (e && e.status === 'PENDING')  return `<span class="chip-entry chip-warn">⏳ Queued</span>`;
+  if (e && e.status === 'PENDING') {
+    // v7: BTST entry price above LTP is queued as a STOP (never sent as AMO)
+    const isStop = String(e.note || '').includes('|STOP');
+    return `<span class="chip-entry chip-warn">${isStop ? '🛑 Stop queued' : '⏳ Queued'}</span>`;
+  }
   // SKIPPED / REJECTED / CANCELLED = dead row -> allow a retry click, with the
   // broker reason in the tooltip (a dead Kotak session must not lock the setup)
   const dead = e && ['SKIPPED', 'REJECTED', 'CANCELLED'].includes(e.status);
@@ -654,7 +678,8 @@ function render({ data, totalScanned, isLive, scanMs }) {
       trEl: null, 
       badgeEl: null, 
       ltpEl: null, 
-      changePctEl: null 
+      changePctEl: null,
+      btEl: null                       // v7
     };
 
     return `<tr data-token="${d.token}">
@@ -665,7 +690,7 @@ function render({ data, totalScanned, isLive, scanMs }) {
       <td class="change-pct-cell ${pctClass(currentPct)}">${currentPct != null ? Number(currentPct).toFixed(2) + '%' : '—'}</td>
       <td class="${pctClass(d.t1_pct)}">${d.t1_pct != null ? d.t1_pct + '%' : '—'}</td>
       <td>${d.breakout_rvol != null ? fmt(d.breakout_rvol, 2) + 'x' : '—'}</td>
-      <td>${formatDateTimeNoSec(d.breakout_ts)}</td>
+      <td class="bt-cell" data-bt-token="${d.token}">${breakoutLabel(d, d.token)}</td>
       <td class="action-cell">${badge}</td>
       <td class="qty-cell" data-qty-token="${d.token}" style="font-weight:700;">${qtyLabel(d.token, budgetQty[d.token])}</td>
       <td>${entryCell(d)}</td>
@@ -687,6 +712,7 @@ function render({ data, totalScanned, isLive, scanMs }) {
       motherHighMap[token].badgeEl = tr.querySelector('.action-cell');
       motherHighMap[token].ltpEl = tr.querySelector('.ltp-cell');
       motherHighMap[token].changePctEl = tr.querySelector('.change-pct-cell');
+      motherHighMap[token].btEl = tr.querySelector('.bt-cell');
     }
   });
 
@@ -1080,7 +1106,7 @@ async function submitBtstEntry() {
       closeEntryModal();
       await loadTodayEntries();
       render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
-      if (json.queued) toast(`⏳ ${d.sym} queued as PENDING — ${json.error || 'Kotak session down'}`, 'warn', 7000);
+      if (json.queued) toast(`${json.stopEntry ? '🛑' : '⏳'} ${d.sym} — ${json.error || 'queued as PENDING (Kotak session down)'}`, 'warn', 9000);
       else toast(`✅ ${json.qty || qty} x ${json.sym || d.sym} (${json.product || product}) @ ₹${json.price || price} · order ${json.orderId}${json.warning ? ' · ⚠️ ' + json.warning : ''}`, json.warning ? 'warn' : 'ok', 6000);
       if (json.warning && !json.queued) console.warn('⚠️ [BTST Entry]', json.warning);
     } else {

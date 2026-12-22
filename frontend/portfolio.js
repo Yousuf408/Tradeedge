@@ -138,7 +138,7 @@ async function squareOffSelected() {
         })
       });
       const json = await res.json();
-      if (json.success) okCount++;
+      if (json.success) { okCount++; optimisticExit(t.sym, Math.abs(Number(t.qty)), prod, t.ltp); }
       else { failCount++; failures.push(`${t.sym}: ${json.error || 'failed'}`); }
     } catch (e) {
       failCount++; failures.push(`${t.sym}: ${e.message}`);
@@ -156,7 +156,7 @@ async function squareOffSelected() {
     alert(`Square off done: Success ${okCount}, Failed ${failCount}`);
   }
 
-  setTimeout(() => reloadAll(), 1500);
+  setTimeout(() => reloadAll(), 3500);   // v6: after the 3s status sync
 }
 
 // ✅ Angel One token map — SSE ticks are keyed by Angel token, not Kotak token
@@ -414,7 +414,8 @@ function renderPositions() {
         <input type="checkbox" class="port-sel-cb" data-key="${rowKey}" ${isChecked}
                onclick="toggleRowSelect('${p.sym}', '${prod}', this.checked)" style="cursor:pointer;" />
       </td>
-      <td><span class="sym">${p.sym}</span>${tag}</td>
+      <td><span class="sym">${p.sym}</span>${tag}${p.exitPending
+          ? ` <span title="${p.exitSoldQty || 0} qty exit order pending at broker" style="font-size:10px;color:var(--warning,#f59e0b);font-weight:700;">⏳ exit</span>` : ''}</td>
       <td>${p.product || 'MIS'}</td>
       
       <td style="font-weight:600">${r.qty}</td>
@@ -502,18 +503,25 @@ function renderClosedTrades() {
     return;
   }
 
-  const tot = currentClosed.reduce((s, t) => s + (Number(t.realized) || 0), 0);
+  // v6: pending exits are listed but NOT counted as realized money yet.
+  const tot = currentClosed.filter(t => !t.pending).reduce((s, t) => s + (Number(t.realized) || 0), 0);
+  const pendCnt = currentClosed.filter(t => t.pending).length;
+  const cntEl = $('tabClosedCount'); if (cntEl && pendCnt) cntEl.title = `${pendCnt} exit order(s) still awaiting fill`;
 
   tbody.innerHTML = currentClosed.map(t => {
-    const r = Number(t.realized) || 0;
-    const cls = r >= 0 ? 'pos' : 'neg';
-    const pctStr = (t.invested > 0 && t.realized != null)
-      ? ` <span style="opacity:.65;font-size:11px">(${pct((t.realized / t.invested) * 100)})</span>` : '';
+    const booked = Number(t.realized) || 0;
+    const est = Number(t.estRealized) || 0;
+    const shown = t.pending ? est : booked;
+    const cls = shown >= 0 ? 'pos' : 'neg';
+    const pend = t.pending
+      ? ` <span title="Exit order placed, awaiting broker fill" style="font-size:10px;color:var(--warning,#f59e0b);font-weight:700;">⏳ pending</span>` : '';
+    const pctStr = (t.invested > 0 && shown)
+      ? ` <span style="opacity:.65;font-size:11px">(${pct((shown / t.invested) * 100)}${t.pending ? ' est' : ''})</span>` : '';
     const part = t.partial
       ? ` <span title="Partial exit — remaining qty still open" style="font-size:10px;color:var(--warning);font-weight:700;">partial</span>` : '';
     const multi = t.sellCount > 1 ? ` <span style="opacity:.6;font-size:11px">×${t.sellCount}</span>` : '';
     return `<tr>
-      <td><span class="sym">${t.sym}</span>${part}</td>
+      <td><span class="sym">${t.sym}</span>${part}${pend}</td>
       <td>${t.product || '—'}</td>
       <td>${fmtDT(t.buyAt)}</td>
       <td>${t.buyQty}</td>
@@ -524,9 +532,9 @@ function renderClosedTrades() {
       <td>${inr(t.invested)}</td>
       <td style="font-weight:600">${t.ownCapital != null ? inr(t.ownCapital) : '<span style="opacity:.5">—</span>'}</td>
       <td>${inr(t.proceeds)}</td>
-      <td class="${cls}" style="font-weight:700">${inr(r)}${pctStr}</td>
+      <td class="${cls}" style="font-weight:700">${inr(shown)}${t.pending ? ' <span style="opacity:.6;font-size:10px">est.</span>' : ''}${pctStr}</td>
       <td class="${cls}" style="font-weight:700"
-          title="Realized ${inr(r)} on own capital ${t.ownCapital != null ? inr(t.ownCapital) : '—'}">
+          title="${t.pending ? 'Estimated' : 'Realized'} ${inr(shown)} on own capital ${t.ownCapital != null ? inr(t.ownCapital) : '—'}">
         ${t.roiOnCapital == null ? '<span style="opacity:.5">—</span>' : pct(t.roiOnCapital)}</td>
       <td>${t.daysHeld == null ? '—' : t.daysHeld + 'd'}</td>
     </tr>`;
@@ -676,6 +684,61 @@ async function fetchLtpSnapshot() {
 window.fetchLtpSnapshot = fetchLtpSnapshot;
 
 // ─── 6. ACTION HANDLERS ───────────────────────────────────
+/* ─── v6 (2026-12-22): OPTIMISTIC EXIT ───────────────────────────────────
+   Click par row portfolio se turant hatni hai — Kotak ki holdings book T+1
+   settlement pe update hoti hai (CGCL 200 stayed live even though the SELL
+   was COMPLETED), isliye hum broker refresh ka wait nahi karte.
+   Same qty is also netted server-side, so a reload keeps it removed, and the
+   trade goes to Exit Trades as "⏳ pending" instantly. If the exit order is
+   later REJECTED/CANCELLED the row comes back on the next reload by itself. */
+function optimisticExit(sym, exitQty, product, ltp) {
+  const k = normSym(sym);
+  const first = currentPositions.find(x => normSym(x.sym) === k) || {};
+  const buyPx = Number(first.fillPrice || first.avgPrice) || 0;
+  const grossQty = Math.abs(Number(first.qty) || 0) || Math.abs(Number(exitQty) || 0);
+
+  let left = Math.abs(Number(exitQty) || 0);
+  const taken = [];
+  currentPositions = currentPositions.filter(p => {
+    if (normSym(p.sym) !== k) return true;
+    const q = Math.abs(Number(p.qty) || 0);
+    const cut = Math.min(left, q);
+    if (cut <= 0) return true;                       // nothing left to remove
+    left -= cut;
+    const net = q - cut;
+    if (net <= 0) { taken.push(p); return false; }    // fully squared → drop row
+    const scale = net / (q || 1);                     // partial → shrink in place
+    p.qty = p.qty < 0 ? -net : net;
+    if (p.userMargin != null) p.userMargin = Number(p.userMargin) * scale;
+    if (p.brokerMargin != null) p.brokerMargin = Number(p.brokerMargin) * scale;
+    p.exitPending = true;
+    p.exitSoldQty = cut;
+    return true;
+  });
+
+  const sellPx = Number(ltp) || 0;
+  const est = (buyPx > 0 && sellPx > 0) ? (sellPx - buyPx) * exitQty : null;
+  // Local history row — the next reload replaces it with the DB-accurate one.
+  currentClosed = [{
+    sym: first.sym || sym, product: first.product || product,
+    buyQty: grossQty, buyPx, buyAt: first.executedAt || null,
+    sellQty: exitQty, sellAvg: sellPx, sellAt: new Date().toISOString(), sellCount: 1,
+    invested: Number(first.total_value) || (buyPx * grossQty),
+    ownCapital: first.userMargin != null ? Number(first.userMargin) : null,
+    realized: null, estRealized: est, pending: true, sellPendingQty: exitQty,
+    partial: exitQty < grossQty,
+    roiOnCapital: (Number(first.userMargin) > 0 && est != null)
+      ? Number(((est / Number(first.userMargin)) * 100).toFixed(1)) : null,
+    daysHeld: first.ageDays != null ? Number(first.ageDays) : null,
+    buyStatus: 'PENDING'
+  }, ...currentClosed.filter(t => normSym(t.sym) !== k)];
+
+  renderPositions();
+  renderClosedTrades();
+  updateSquareOffButton();
+  return taken.length > 0;
+}
+
 // ✅ Modal-driven Exit: single popup with quantity field
 let pendingExit = null; // { sym, product, fullQty, ltp }
 
@@ -733,13 +796,15 @@ async function confirmExitModal() {
     const json = await res.json();
 
     if (json.success) {
+      optimisticExit(sym, exitQty, prod, ltp);   // v6: vanish NOW, not on fill
       closeExitModal();
       if (typeof showToast === 'function') {
         showToast('✅ Exit Order Sent', `${exitQty} × ${sym} (${prod}) limit order placed. ID: ${json.orderId || '—'}`);
       } else {
         alert(`✅ Exit order placed: ${exitQty} × ${sym}`);
       }
-      setTimeout(() => reloadAll(), 1500);
+      // 3.5s: syncOrderStatuses runs at 3s, so the reload sees the real fill.
+      setTimeout(() => reloadAll(), 3500);
     } else {
       $('exitModalErr').innerText = json.error || 'Kotak rejected the exit order';
       btn.disabled = false;

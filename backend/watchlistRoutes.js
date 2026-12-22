@@ -1008,7 +1008,7 @@ export function registerWatchlistRoutes(app, deps) {
     //    retry — a broker-side rejection is exactly when you want to re-click.
     const LIVE = ['PENDING', 'EXECUTING', 'EXECUTED', 'OPEN', 'FILLED'];
     const { rows: dup } = await db.query(
-      `SELECT id, status, order_id FROM manual_watchlist
+      `SELECT id, status, order_id, note, target_price, qty, product FROM manual_watchlist
        WHERE user_id = $1 AND (sym = $2 OR UPPER(sym) = UPPER($3))
          AND UPPER(side) = 'BUY' AND product = $4
          AND status IN ('PENDING','EXECUTING','EXECUTED','OPEN','FILLED')
@@ -1016,6 +1016,45 @@ export function registerWatchlistRoutes(app, deps) {
                      THEN 0 ELSE 1 END, created_at DESC LIMIT 1`,
       [username, kotakSym, String(sym).toUpperCase(), prod]
     );
+
+    /* ── v8 (2026-12-22): a queued BTST stop is NOT a locked order ──────────
+       It has no broker order id yet, so clicking Entry again with a new price /
+       qty / product must MODIFY the same row (your LICI #34 case) instead of
+       either erroring "Already placed" or leaving you with no edit UI at all.
+       Margins are recomputed for the new size so the Budget page stays honest. */
+    if (dup[0] && dup[0].status === 'PENDING' && !dup[0].order_id) {
+      const round0 = p => +(Math.round(p / 0.05) * 0.05).toFixed(2);
+      const newPx = manual > 0 ? round0(px) : round0(((Number(ltp) > 0 ? Number(ltp) : px) * 1.003));
+      const bk = await getBroker(username);
+      let um = 0, bm = 0, tv = +(newPx * q).toFixed(2);
+      try {
+        const b = await computeBudgets(username, bk === 'paper' ? 'paper' : 'kotak', kotakSym, q, newPx, prod, 'BUY');
+        um = Number(b.userMargin || 0); bm = Number(b.brokerMargin || 0);
+        tv = Number(b.totalValue || (newPx * q));
+      } catch (e) { console.warn(`⚠️ [BTST Entry] margin recompute failed for ${kotakSym}:`, e.message); }
+
+      const { rows: upd } = await db.query(
+        `UPDATE manual_watchlist
+            SET target_price = $1, qty = $2, product = $3, user_margin = $4,
+                broker_margin = $5, total_value = $6, modified_at = NOW()
+          WHERE id = $7 AND user_id = $8 AND status = 'PENDING' AND order_id IS NULL
+          RETURNING id`,
+        [newPx.toFixed(2), q, prod, um.toFixed(2), bm.toFixed(2), tv.toFixed(2), dup[0].id, username]
+      );
+      if (upd.length) {
+        await refreshPending(username);
+        pushToUser(username, { type: 'portfolio_updated', reason: 'btst_stop_modified', sym: kotakSym, ts: Date.now() });
+        console.log(`✏️ [BTST Entry] queued stop #${dup[0].id} ${kotakSym} MODIFIED → ₹${newPx} × ${q} (${prod}) · own capital ₹${um.toFixed(0)}`);
+        return {
+          ok: true, queued: true, modified: true, stopEntry: /\|STOP$/.test(String(dup[0].note || '')),
+          orderId: null, status: 'PENDING', sym: kotakSym, qty: q, price: newPx, product: prod,
+          rowId: dup[0].id, userMargin: um, totalValue: tv,
+          error: `Queued entry UPDATED → now fires at ₹${newPx} × ${q} (${prod}). Still no order at Kotak.`,
+          warning: 'modified the queued row'
+        };
+      }
+    }
+
     if (dup[0]) {
       return { ok: false, error: `Already placed for ${sym} as ${prod} — status ${dup[0].status}${dup[0].order_id && dup[0].order_id !== 'PAPER' ? ', order #' + dup[0].order_id : ''}. Exit it first if you want a fresh entry.`, orderId: dup[0].order_id, blockedBy: dup[0].id };
     }
@@ -1067,14 +1106,31 @@ export function registerWatchlistRoutes(app, deps) {
        (BUY fires on live price >= target_price, then sends a live+0.3% LIMIT).
        So an explicit entry price above the LTP is queued as PENDING instead of
        being shot at the broker as AMO / plain LMT. ─────────────────────────── */
+    /* v8: a queued row has to carry its own budget numbers — the Watchlist and
+       Budget pages read user_margin / broker_margin / total_value straight from
+       this table, so leaving them 0 made the pending stop look "unsaved". */
+    const marginFor = async (price, quantity) => {
+      try {
+        const b = await computeBudgets(username, broker === 'paper' ? 'paper' : 'kotak', kotakSym, quantity, price, prod, 'BUY');
+        return { um: Number(b.userMargin || 0), bm: Number(b.brokerMargin || 0),
+                 tv: Number(b.totalValue || (price * quantity)), src: b.marginSource };
+      } catch (e) {
+        console.warn(`⚠️ [BTST Entry] margin check failed for ${kotakSym} (queued anyway):`, e.message);
+        return { um: 0, bm: 0, tv: +(price * quantity).toFixed(2), src: 'unavailable' };
+      }
+    };
+
     const liveLtp = Number(ltp) > 0 ? Number(ltp) : 0;
     const stopEntry = manual > 0 && liveLtp > 0 && lmtPx > liveLtp * 1.0005;
     if (stopEntry) {
+      const m1 = await marginFor(lmtPx, q);
       const ins = await db.query(
         `INSERT INTO manual_watchlist
-           (user_id, sym, token, target_price, qty, side, product, status, note)
-         VALUES ($1,$2,$3,$4,$5,'BUY',$6,'PENDING',$7) RETURNING id`,
-        [username, kotakSym, token || null, lmtPx.toFixed(2), q, prod, `${note}|STOP`]
+           (user_id, sym, token, target_price, qty, side, product, status, note,
+            user_margin, broker_margin, total_value)
+         VALUES ($1,$2,$3,$4,$5,'BUY',$6,'PENDING',$7,$8,$9,$10) RETURNING id`,
+        [username, kotakSym, token || null, lmtPx.toFixed(2), q, prod, `${note}|STOP`,
+         m1.um.toFixed(2), m1.bm.toFixed(2), m1.tv.toFixed(2)]
       );
       await refreshPending(username);
       console.log(`🛑 [BTST Entry] ${username} ${kotakSym}: ₹${lmtPx} > LTP ₹${liveLtp} → STOP queued as PENDING #${ins.rows[0]?.id} (fires on touch of ₹${lmtPx}, NO AMO sent)`);
@@ -1088,11 +1144,14 @@ export function registerWatchlistRoutes(app, deps) {
 
     // Manual price + market shut: queue it, don't AMO it (Kotak ignores AMO prices).
     if (manual > 0 && !nseIsLive()) {
+      const m2 = await marginFor(lmtPx, q);
       const ins = await db.query(
         `INSERT INTO manual_watchlist
-           (user_id, sym, token, target_price, qty, side, product, status, note)
-         VALUES ($1,$2,$3,$4,$5,'BUY',$6,'PENDING',$7) RETURNING id`,
-        [username, kotakSym, token || null, lmtPx.toFixed(2), q, prod, `${note}|LIMIT`]
+           (user_id, sym, token, target_price, qty, side, product, status, note,
+            user_margin, broker_margin, total_value)
+         VALUES ($1,$2,$3,$4,$5,'BUY',$6,'PENDING',$7,$8,$9,$10) RETURNING id`,
+        [username, kotakSym, token || null, lmtPx.toFixed(2), q, prod, `${note}|LIMIT`,
+         m2.um.toFixed(2), m2.bm.toFixed(2), m2.tv.toFixed(2)]
       );
       await refreshPending(username);
       console.log(`🌙 [BTST Entry] ${username} ${kotakSym}: market closed with an explicit ₹${lmtPx} limit → PENDING #${ins.rows[0]?.id} instead of AMO`);

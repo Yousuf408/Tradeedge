@@ -25,6 +25,7 @@ const $ = id => document.getElementById(id);
 const hdr = () => ({ 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() });
 
 let DATES = [];               // [{date,setups,triggered,warned}] DESC
+let NOTE = '';                // backend ka date-remap note
 let selIdx = 0;               // calendar cursor
 let CUR = null;               // current scan payload
 let isLive = false;           // selected date ka monitor-day AAJ hai?
@@ -97,6 +98,7 @@ async function loadScan(date) {
     const j = await r.json();
     if (!j.ok) throw new Error(j.error);
     CUR = j;
+    NOTE = j.note || '';
     isLive = !!j.liveDay;            // backend bolta hai: PD=kal, monitor-day=aaj
     renderTable(); renderStats(); setupLive();
   } catch (e) {
@@ -149,7 +151,7 @@ function renderTable() {
   $('tbody').innerHTML = rows.length
     ? rows.map(rowHtml).join('')
     : `<tr><td colspan="13" class="empty">${hidden ? `Is date ke saare ${hidden} setups EXPIRED the (hidden). ⏱ Expired chip se dekho.` : 'Is date pe koi setup nahi mila (low ne EMA touch + close upar — dono condition).'}</td></tr>`;
-  $('footCount').textContent = `${rows.length} shown${hidden ? ` (${hidden} expired hidden)` : ''} · PD ${CUR.date} · scan source: strategy_bs_snapshot (${CUR.lastDataDate} last full day)`;
+  $('footCount').textContent = `${rows.length} shown${hidden ? ` (${hidden} expired hidden)` : ''} · PD ${CUR.date} · scan source: strategy_bs_snapshot (${CUR.lastDataDate} last full day)` + (NOTE ? ' · ⚠ ' + NOTE : '');
 }
 function renderStats() {
   const rows = CUR.rows || [];

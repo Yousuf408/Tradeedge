@@ -24,6 +24,11 @@ const MIN_BARS       = 30;                  // 50-day history reality
 const TOUCH_EPSILON  = 0.05;                // +1 tick: paisa-level data noise
 const GAPUP_MISS_PCT = 0.5;                 // open > pd_high*1.005 -> MISSED
 const VERIFY_WARN_PCT= 0.1;                 // db close vs official close
+/* --- quality filters (23-Dec: pasted screener logic se add kiye) ------- */
+const OPEN_ABOVE_EMA = true;                // PD open bhi EMA ke upar ho (strict pullback-reclaim)
+const PRICE_MIN      = 100;                 // pd_close >= 100  (0 = off)
+const PRICE_MAX      = 2000;                // pd_close <= 2000 (0 = off)
+const VOL_MIN        = 100000;              // PD din ka volume > 1 lakh (liquidity)
 const SCAN_HOUR_MIN  = 15 * 60 + 40;        // 15:40 IST EOD scan
 const LOAD_HOUR_MIN  = 9  * 60 + 1;         // 09:01 IST watch-map load
 const EXP_HOUR_MIN   = 15 * 60 + 31;        // 15:31 IST expire leftovers
@@ -93,7 +98,7 @@ export function registerIntradayRoutes(app, db, opts = {}) {
   async function scanPullback(pdDate) {
     const t0 = Date.now();
     const { rows: bars } = await db.query(
-      `SELECT sym, token, date::text d, day_open o, day_high h, day_low l, day_close c
+      `SELECT sym, token, date::text d, day_open o, day_high h, day_low l, day_close c, volume v
        FROM strategy_bs_snapshot
        WHERE strategy_id='momentum' AND day_close > 0 AND date <= $1
        ORDER BY sym, date`, [pdDate]);
@@ -112,8 +117,14 @@ export function registerIntradayRoutes(app, db, opts = {}) {
       if (g.length < MIN_BARS) continue;             // EMA warmup nahi -> skip
       const ema = emaSeries(g.map(x => +x.c));
       const e = ema[ema.length - 1];
-      const low = +pd.l, close = +pd.c, high = +pd.h;
+      const low = +pd.l, close = +pd.c, high = +pd.h, open = +pd.o, vol = +pd.v || 0;
+      // CORE (rule #1): wick EMA ko touch/pierce + close EMA ke upar
       if (!(low <= e + TOUCH_EPSILON && close > e)) continue;
+      // QUALITY (pasted screener logic, 23-Dec):
+      if (OPEN_ABOVE_EMA && !(open > e)) continue;          // poora body EMA ke upar
+      if (PRICE_MIN && close < PRICE_MIN) continue;         // price band
+      if (PRICE_MAX && close > PRICE_MAX) continue;
+      if (VOL_MIN && vol <= VOL_MIN) continue;              // liquidity
       hits.push({
         sym, token: pd.token, pd_date: pdDate,
         o: +pd.o, h: high, l: low, c: close,
@@ -344,10 +355,14 @@ export function registerIntradayRoutes(app, db, opts = {}) {
     conditions: [
       `pd_low  <= EMA${EMA_LEN}(pd) + ${TOUCH_EPSILON}`,
       `pd_close >  EMA${EMA_LEN}(pd)`,
+      OPEN_ABOVE_EMA ? `pd_open > EMA${EMA_LEN}(pd)` : null,
+      PRICE_MIN ? `pd_close >= ${PRICE_MIN}` : null,
+      PRICE_MAX ? `pd_close <= ${PRICE_MAX}` : null,
+      VOL_MIN ? `pd_volume > ${VOL_MIN}` : null,
       `bars(pd) >= ${MIN_BARS}`,
       `trigger: next-day LTP > pd_high (tick)`,
       `gapup: open > pd_high * ${1 + GAPUP_MISS_PCT / 100} -> MISSED`,
-    ],
+    ].filter(Boolean),
     ema: { seed: 'SMA(10)', k: EMA_K.toFixed(4), source: 'strategy_bs_snapshot raw closes' },
   }));
 

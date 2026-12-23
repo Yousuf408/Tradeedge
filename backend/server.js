@@ -17,6 +17,7 @@ process.on('uncaughtException', (err) => {
 //dotenv.config({ path: '/opt/app/backend/.env' }); // <-- EXPLICIT PATH
 
 import express from 'express';
+import { setDefaultResultOrder } from 'node:dns';
 import cors from 'cors';
 import jwt from 'jsonwebtoken';
 import pg from 'pg';
@@ -64,6 +65,7 @@ import {
 import { registerAdminRoutes } from './admin.js';
 import { registerBtstRoutes } from './btstRoutes.js'; 
 import { registerWatchlistRoutes } from './watchlistRoutes.js'; // <-- ADD THIS
+import { ensureTradeModeColumn, registerTradeModeRoutes, getTradeMode } from './tradeMode.js';
 import { generateAIPlan } from './aiAnalyzer.js';
 
 import {
@@ -87,15 +89,37 @@ const app = express();
 app.use(express.json());
 app.use(cors({ origin: process.env.FRONTEND_URL || '*' }));
 
+/* v9.2 — Neon (serverless Postgres) tuning:
+   Neon suspends the compute after a few idle minutes (weekends/nights) and the
+   next connect needs a cold start (10-30s). The old 15s timeout gave up exactly
+   in that window → the boot-migration & scan "connection timeout" storm. */
+setDefaultResultOrder('ipv4first');   // Neon has AAAA records but the VPS has no IPv6 route (ENETUNREACH noise)
+
 const db = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false },
   max: 10,
-  connectionTimeoutMillis: 15000,
+  connectionTimeoutMillis: 45000,     // ride out a Neon cold start instead of failing
   idleTimeoutMillis: 30000,
   keepAlive: true,
   keepAliveInitialDelayMillis: 5000
 });
+
+// Keep-warm heartbeat: pings every 4 min so Neon never sleeps mid-session,
+// and wakes it up on boot before any scheduled query needs it.
+let dbWarm = false;
+async function warmDb() {
+  try {
+    await db.query('SELECT 1');
+    if (!dbWarm) console.log('🔥 [Neon] DB awake & responding');
+    dbWarm = true;
+  } catch (e) {
+    if (dbWarm) console.warn('⏳ [Neon] DB went idle/asleep:', e.message);
+    dbWarm = false;
+  }
+}
+warmDb();
+setInterval(warmDb, 4 * 60 * 1000);
 
 db.on('error', (err) => {
   console.error('💥 DB pool error:', err.message);
@@ -2593,6 +2617,10 @@ registerBtstRoutes(app, db, () => {
 
 registerWatchlistRoutes(app, { db, auth });// <-- ADD THIS related to watclist
 
+// v9: ONE trade-mode system for the whole platform (LIVE toggle).
+ensureTradeModeColumn(db);
+registerTradeModeRoutes(app, { auth });
+
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, async () => {
   console.log(`✅ Server on port ${PORT} — v5.53 (Ultra Clean)`);
@@ -2654,6 +2682,7 @@ app.listen(PORT, async () => {
     perTrade: Number(process.env.AUTO_PER_TRADE || 25000),
     getDayOpen: (t) => bsCache.get(String(t))?.dayOpen ?? null,
     getUsers: buildAutoUsers,
+    getTradeMode: (uid) => getTradeMode(uid),   // v9: per-user LIVE toggle (replaces AUTO_TRADE env)
        getRvol: (t) => {
       const tk = String(t);
       const cum = lastWsVolume.get(tk) ?? bsCache.get(tk)?.volume ?? null;

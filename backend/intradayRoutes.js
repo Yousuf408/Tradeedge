@@ -182,6 +182,16 @@ export function registerIntradayRoutes(app, db, opts = {}) {
          h.margin_pct, status, trigPx, nd, nO, nH, nC, outcome]);
     }
 
+    /* stale cleanup: is date ki aisi WATCH rows jo AB rule pass nahi karti
+       (filters badalne ke baad purane hits table me nahi dikhne chahiye).
+       TRIGGERED/GAPUP/EXPIRED history delete nahi hoti. */
+    const keep = hits.map(h => h.sym);
+    const del = await db.query(
+      `DELETE FROM intraday_setups
+       WHERE pd_date=$1 AND status='WATCH' AND NOT (sym = ANY($2))`,
+      [pdDate, keep]);
+    if (del.rowCount) console.log(`🧹 [INTRA] removed ${del.rowCount} stale WATCH rows (${pdDate})`);
+
     console.log(`🔍 [INTRA] pullback scan ${pdDate}: ${hits.length} setups (${Date.now() - t0}ms)`);
     await loadWatch();
     return hits.length;

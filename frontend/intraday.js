@@ -21,7 +21,8 @@ const getToken = () => {
   return null;
 };
 const $ = id => document.getElementById(id);
-const H = { 'Content-Type':'application/json', Authorization:'Bearer ' + getToken() };
+// HAR baar fresh token — stale JWT = 401 'Invalid token' (server.js:1073)
+const hdr = () => ({ 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() });
 
 let DATES = [];               // [{date,setups,triggered,warned}] DESC
 let selIdx = 0;               // calendar cursor
@@ -41,7 +42,7 @@ const pctCls = v => v == null ? '' : (v > 0 ? 'pos' : v < 0 ? 'neg' : '');
 /* ---------------- calendar ---------------- */
 async function loadDates() {
   try {
-    const r = await fetch(`${API}/api/intraday/dates`, { headers: H });
+    const r = await fetch(`${API}/api/intraday/dates`, { headers: hdr() });
     const ct = r.headers.get('content-type') || '';
     if (!r.ok || !ct.includes('json')) throw new Error('backend not deployed');
     const j = await r.json();
@@ -88,7 +89,7 @@ function selectIdx(i) {
 /* ---------------- scan load ---------------- */
 async function loadScan(date) {
   try {
-    const r = await fetch(`${API}/api/intraday?date=${date}`, { headers: H });
+    const r = await fetch(`${API}/api/intraday?date=${date}`, { headers: hdr() });
     const ct = r.headers.get('content-type') || '';
     if (!r.ok || !ct.includes('json')) throw new Error('backend not deployed');
     const j = await r.json();
@@ -193,7 +194,7 @@ function paintLive() {
   });
 }
 async function refreshStatus() {
-  const r = await fetch(`${API}/api/intraday?date=${CUR.date}`, { headers: H });
+  const r = await fetch(`${API}/api/intraday?date=${CUR.date}`, { headers: hdr() });
   const j = await r.json();
   if (j.ok) { CUR.rows = j.rows; renderTable(); renderStats(); paintLive(); }
 }
@@ -202,7 +203,7 @@ async function refreshStatus() {
 async function rescan() {
   $('btnRescan').disabled = true; $('btnRescan').textContent = '⏳ Scanning…';
   try {
-    const r = await fetch(`${API}/api/intraday/scan`, { method:'POST', headers:H, body: JSON.stringify({ date: CUR.date }) });
+    const r = await fetch(`${API}/api/intraday/scan`, { method:'POST', headers:hdr(), body: JSON.stringify({ date: CUR.date }) });
     const j = await r.json();
     toast(j.ok ? `Scan done — ${j.setups} setups` : 'scan failed: ' + j.error);
     if (j.ok) { await loadDates(); selectIdx(DATES.findIndex(d => d.date === CUR.date) < 0 ? 0 : DATES.findIndex(d => d.date === CUR.date)); }
@@ -211,12 +212,12 @@ async function rescan() {
 async function verify() {
   $('btnVerify').disabled = true; $('btnVerify').textContent = '⏳ Checking…';
   try {
-    const r = await fetch(`${API}/api/intraday/verify`, { method:'POST', headers:H, body: JSON.stringify({ date: CUR.date }) });
+    const r = await fetch(`${API}/api/intraday/verify`, { method:'POST', headers:hdr(), body: JSON.stringify({ date: CUR.date }) });
     const j = await r.json();
     if (j.ok) {
       const wn = j.results.filter(x => x.warn).length;
       toast(`Verified ${j.results.length}/${(CUR.rows || []).length} — ${wn} close-mismatch ⚠ (>0.1% vs NSE official)`);
-      const rr = await fetch(`${API}/api/intraday?date=${CUR.date}`, { headers: H });
+      const rr = await fetch(`${API}/api/intraday?date=${CUR.date}`, { headers: hdr() });
       const jj = await rr.json(); if (jj.ok) { CUR.rows = jj.rows; renderTable(); renderStats(); }
     } else toast('verify: ' + j.error);
   } finally { $('btnVerify').disabled = false; $('btnVerify').textContent = '🔎 Verify (Yahoo)'; }
@@ -224,7 +225,7 @@ async function verify() {
 function openTV(sym) { window.open(`https://www.tradingview.com/chart/?symbol=NSE%3A${encodeURIComponent(sym)}`, '_blank'); }
 async function queueEntry(sym, tk, pdHigh) {
   const uid = (localStorage.getItem('ta_user') || localStorage.getItem('username') || 'admin');
-  const r = await fetch(`${API}/api/btst/entry`, { method:'POST', headers:H, body: JSON.stringify({
+  const r = await fetch(`${API}/api/btst/entry`, { method:'POST', headers:hdr(), body: JSON.stringify({
     userId: uid, sym, token: tk, entryPrice: +pdHigh, scanDate: CUR.date, source: 'PULLBACK' }) });
   const j = await r.json();
   toast(j.success ? `★ ${sym} queued → Watchlist` : 'queue: ' + (j.error || 'failed'));

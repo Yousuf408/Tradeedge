@@ -32,7 +32,9 @@ let liveSSE = null, ticks = {}, pollTimer = null;
 
 /* ---------------- helpers ---------------- */
 const fmtDate = ds => {
-  const d = new Date(ds + 'T00:00:00+05:30');
+  const iso = String(ds).slice(0, 10);            // pg Date / ISO-string dono safe
+  const d = new Date(iso + 'T00:00:00+05:30');
+  if (isNaN(d)) return '—';
   return d.toLocaleDateString('en-IN', { weekday:'short', day:'2-digit', month:'short', timeZone:'Asia/Kolkata' });
 };
 const num = (v, dp = 2) => v == null ? '—' : Number(v).toFixed(dp);
@@ -139,12 +141,15 @@ function rowHtml(r, i) {
     </td>
   </tr>`;
 }
+let SHOW_EXPIRED = false;                 // expired default hidden
 function renderTable() {
-  const rows = CUR.rows || [];
+  const all = CUR.rows || [];
+  const rows = all.filter(r => SHOW_EXPIRED || r.status !== 'EXPIRED');
+  const hidden = all.length - rows.length;
   $('tbody').innerHTML = rows.length
     ? rows.map(rowHtml).join('')
-    : `<tr><td colspan="13" class="empty">Is date pe koi setup nahi mila (low ne EMA touch + close upar — dono condition).</td></tr>`;
-  $('footCount').textContent = `${rows.length} setups · PD ${CUR.date} · scan source: strategy_bs_snapshot (${CUR.lastDataDate} last full day)`;
+    : `<tr><td colspan="13" class="empty">${hidden ? `Is date ke saare ${hidden} setups EXPIRED the (hidden). ⏱ Expired chip se dekho.` : 'Is date pe koi setup nahi mila (low ne EMA touch + close upar — dono condition).'}</td></tr>`;
+  $('footCount').textContent = `${rows.length} shown${hidden ? ` (${hidden} expired hidden)` : ''} · PD ${CUR.date} · scan source: strategy_bs_snapshot (${CUR.lastDataDate} last full day)`;
 }
 function renderStats() {
   const rows = CUR.rows || [];
@@ -153,10 +158,13 @@ function renderStats() {
   const avg = outs.length ? (outs.reduce((a, b) => a + b, 0) / outs.length) : null;
   $('stats').innerHTML = [
     ['Setups', rows.length], ['⚡ Triggered', g('TRIGGERED')],
-    ['🟠 Gap-up', g('GAPUP')], ['⏱ Expired', g('EXPIRED')],
-    ['👀 Watching', g('WATCH')],
+    ['🟠 Gap-up', g('GAPUP')], ['👀 Watching', g('WATCH')],
     ['Avg outcome', avg == null ? '—' : avg.toFixed(2) + '%'],
-  ].map(([l, v]) => `<div class="stat"><div class="l">${l}</div><div class="v">${v}</div></div>`).join('');
+  ].map(([l, v]) => `<div class="stat"><div class="l">${l}</div><div class="v">${v}</div></div>`).join('')
+   + `<div class="stat" id="tgExp" style="cursor:pointer;${SHOW_EXPIRED ? 'outline:2px solid var(--brand);' : 'opacity:.6;'}"
+       title="Click: expired rows table me dikhao / chhupao">
+       <div class="l">⏱ Expired</div><div class="v">${g('EXPIRED')} <small style="font-size:9px">${SHOW_EXPIRED ? 'shown' : 'hidden'}</small></div></div>`;
+  $('tgExp').onclick = () => { SHOW_EXPIRED = !SHOW_EXPIRED; renderTable(); renderStats(); };
 }
 
 /* ---------------- live: SSE ticks + status poll ---------------- */

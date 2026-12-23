@@ -97,11 +97,14 @@ export function registerIntradayRoutes(app, db, opts = {}) {
      ============================================================ */
   async function scanPullback(pdDate) {
     const t0 = Date.now();
+    // DISTINCT ON: ek sym+date ke multiple rows (different token / 3D-backfill
+    // overwrite) ho to SABSE NAYA fetched_at wala hi chalega — 613.50 wala bug
     const { rows: bars } = await db.query(
-      `SELECT sym, token, date::text d, day_open o, day_high h, day_low l, day_close c, volume v
+      `SELECT DISTINCT ON (sym, date) sym, token, date::text d,
+              day_open o, day_high h, day_low l, day_close c, volume v, fetched_at
        FROM strategy_bs_snapshot
        WHERE strategy_id='momentum' AND day_close > 0 AND date <= $1
-       ORDER BY sym, date`, [pdDate]);
+       ORDER BY sym, date, fetched_at DESC NULLS LAST, token`, [pdDate]);
 
     // group by sym
     const bySym = new Map();
@@ -358,6 +361,22 @@ export function registerIntradayRoutes(app, db, opts = {}) {
       const date = String(req.body?.date || '').trim() || todayIST();
       const out = await verifySetups(date);
       res.json({ ok: true, date, results: out });
+    } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+  });
+
+  // DEBUG: scan ko ek sym ke liye kaunsi rows dikh rahi hain (dup/data-check)
+  router.get('/dbg', auth, async (req, res) => {
+    try {
+      const sym = String(req.query.sym || '').toUpperCase().trim();
+      if (!sym) return res.json({ ok: false, error: 'sym required' });
+      const { rows } = await db.query(
+        `SELECT DISTINCT ON (sym, date) sym, token, date::text d, day_low, day_close,
+                fetched_at, (SELECT COUNT(*) FROM strategy_bs_snapshot x
+                 WHERE x.sym=s.sym AND x.date=s.date AND x.strategy_id='momentum') dupes
+         FROM strategy_bs_snapshot s
+         WHERE strategy_id='momentum' AND sym=$1 AND day_close > 0 AND date >= CURRENT_DATE - 40
+         ORDER BY sym, date, fetched_at DESC NULLS LAST, token`, [sym]);
+      res.json({ ok: true, bars: rows });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
   });
 

@@ -324,12 +324,38 @@ export function registerIntradayRoutes(app, db, opts = {}) {
   router.get('/', auth, async (req, res) => {
     try {
       let date = String(req.query.date || '').trim();
+      let note = null;
       const ldd = await lastDataDate();
-      if (!date) date = (istMin() >= SCAN_HOUR_MIN && ldd === todayIST()) ? ldd : await prevDataDate(ldd);
-      // forming-candle guard: aaj ka bar abhi ban raha hai -> PD = pichhla completed din
-      if (date === todayIST() && istMin() < SCAN_HOUR_MIN) date = await prevDataDate(ldd) || date;
-      const cnt = await db.query(`SELECT COUNT(*)::int n FROM intraday_setups WHERE pd_date=$1`, [date]);
-      if (!cnt.rows[0].n && !scanLock.has(date)) {
+      const today = todayIST();
+
+      /* us date ki snapshot row KAB likhi gayi (bar freshness) */
+      const freshAt = async (d) => {
+        const q = await db.query(
+          `SELECT MAX(fetched_at) mf FROM strategy_bs_snapshot
+             WHERE strategy_id='momentum' AND date=$1 AND day_close > 0`, [d]);
+        return q.rows[0].mf ? new Date(String(q.rows[0].mf)).getTime() : 0;
+      };
+
+      if (!date) date = (istMin() >= SCAN_HOUR_MIN && ldd === today) ? ldd : await prevDataDate(ldd);
+
+      /* ⚡ CALENDAR CONTRACT (BTST-jaisa): jis date pe click = USI date ka
+         scan. Ek hi exception — 'today' market-close se pehle (bar adhoora,
+         15:31 fetch baaki) -> pichhla completed din + screen pe note. */
+      if (date === today) {
+        const ready = (await freshAt(today)) >= new Date(today + 'T15:25:00').getTime();
+        if (!ready) {
+          const prev = await prevDataDate(ldd);
+          if (prev && prev !== today) { note = 'Today ' + today + ' ka bar abhi complete nahi (15:31 ke baad ready hoga) — showing ' + prev; date = prev; }
+        }
+      }
+
+      /* ⚡ stale-scan auto-refresh: scan ke BAAD us date ka data dobara
+         aaya (15:31 final fetch / 3D rewrite) -> rows khud re-scan hongi. */
+      const cnt = await db.query(`SELECT COUNT(*)::int n, MAX(scanned_at) m FROM intraday_setups WHERE pd_date=$1`, [date]);
+      const mf = await freshAt(date);
+      const ms = cnt.rows[0].m ? new Date(String(cnt.rows[0].m)).getTime() : 0;
+      const staleScan = !!mf && !!ms && ms < mf;
+      if ((!cnt.rows[0].n || staleScan) && !scanLock.has(date)) {
         scanLock.add(date);
         try { await scanPullback(date); } finally { scanLock.delete(date); }
       }
@@ -338,7 +364,7 @@ export function registerIntradayRoutes(app, db, opts = {}) {
          ORDER BY status='TRIGGERED' DESC, touch_depth_pct ASC, sym`, [date]);
       // live = PD kal hai aur monitor-day AAJ (ticks chal rahe hain)
       const liveDay = ldd === todayIST() && date === await prevDataDate(ldd);
-      res.json({ ok: true, date, rows, scanned: true, liveDay, lastDataDate: ldd });
+      res.json({ ok: true, date, rows, scanned: true, liveDay, lastDataDate: ldd, note });
     } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
   });
 

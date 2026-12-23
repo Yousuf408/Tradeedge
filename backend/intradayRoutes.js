@@ -154,8 +154,10 @@ export function registerIntradayRoutes(app, db, opts = {}) {
       let status = 'WATCH', trigPx = null, nd = null, nO = null, nH = null,
           nC = null, outcome = null;
       const nx = nextInfo.get(h.sym);
-      if (nx && pdDate !== liveDay) {                    // past date -> proxy
-        nd = nx.d; nO = +nx.o; nH = +nx.h; nC = +nx.c;
+      if (nx) { nd = nx.d; nO = +nx.o; nH = +nx.h; nC = +nx.c; }   // info always store
+      // VERDICT sirf COMPLETED next bar pe — aaj ki forming bar se EXPIRED/GAPUP
+      // galat aata hai; live tick hi aaj ka sahi trigger karega.
+      if (nx && String(nx.d).slice(0, 10) < liveDay) {
         if (nO > h.h * (1 + GAPUP_MISS_PCT / 100)) { status = 'GAPUP';  trigPx = nO; }
         else if (nH > h.h)                           { status = 'TRIGGERED'; trigPx = h.h; }
         else                                         { status = 'EXPIRED'; }

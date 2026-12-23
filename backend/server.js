@@ -1834,7 +1834,10 @@ async function fetchDailyVolumes(token, daysBack) {
   for (const b of raw) {
     const ms = typeof b[0] === 'number' ? b[0] : new Date(b[0]).getTime();
     if (!Number.isFinite(ms)) continue;
-    const date = new Date(ms + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+    /* ⚡ same double-+5.5h bug: ONE_DAY candle ts UTC-based hi aata hai */
+    const date = typeof b[0] === 'string'
+      ? b[0].slice(0, 10)
+      : new Date(ms < 1e12 ? ms * 1000 : ms).toISOString().slice(0, 10);
     const vol  = +b[5] || 0;
     if (vol <= 0) continue;
     if (date === today && nowMins < 15 * 60 + 35) continue;
@@ -2018,7 +2021,14 @@ async function processAngel3dFetch() {
             const ms = typeof b[0] === 'number' ? b[0] : new Date(b[0]).getTime();
             if (!Number.isFinite(ms)) continue;
             
-            const date = new Date(ms + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+            /* ⚡ 3D-date FIX: Angel ka candle ts UTC hota hai (9:15 IST = 03:45Z,
+               15:30 IST = 10:00Z). Purana +5.5h evening ts (18:30Z+ wale) ko AGLE
+               din ke bucket me daal deta tha -> 21-Dec ka candle 22-Dec row me
+               overwrite (fetched_at chhooTa tak nahi). Ab: string ts -> direct
+               date part; number ts -> seconds/ms detect, NO +5.5h. */
+            const date = typeof b[0] === 'string'
+              ? b[0].slice(0, 10)
+              : new Date(ms < 1e12 ? ms * 1000 : ms).toISOString().slice(0, 10);
             const vol = +b[5] || 0;
             if (vol <= 0) continue;
 
@@ -2030,7 +2040,8 @@ async function processAngel3dFetch() {
                day_high = EXCLUDED.day_high,
                day_low = EXCLUDED.day_low,
                day_close = EXCLUDED.day_close,
-               volume = EXCLUDED.volume`,
+               volume = EXCLUDED.volume,
+               fetched_at = NOW()`,
               [date, stock.sym, String(stock.token), +b[1], +b[2], +b[3], +b[4], vol]
             );
             savedRows++;

@@ -95,15 +95,34 @@ app.use(cors({ origin: process.env.FRONTEND_URL || '*' }));
 const db = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false },
-  max: 10,
-  connectionTimeoutMillis: 15000,
-  idleTimeoutMillis: 30000,
+  /* v9.4 — pool hardening. The repeating 'read ETIMEDOUT / ECONNRESET /
+     connection timeout' loop (btstRoutes.js:188, WS flushes, the Positions
+     page and the SWING tick dedup ALL dying together) is classic dead-idle-
+     connection poisoning:
+       · max 20       — WS flush + scans + per-tick dedup starved a 10-slot pool
+       · conn 5s      — fail fast; a dead connection used to eat 15s per query
+       · idle 5s      — recycle hard: whatever NAT/firewall kills the idle IPv6
+                        socket now barely gets the chance to hand back a corpse
+       · query 10s    — no single hung query may freeze a page (or a tick)
+       · family 4     — the logs show the DB dialled IPv6 (2406:da18...) and
+                        timed out; force IPv4 unless PG_IP_FAMILY says otherwise
+                        (needs pg >= 8.7 — if the pool refuses to start, delete
+                        this line and set DATABASE_URL to the IPv4 host instead) */
+  max: Number(process.env.PG_POOL_MAX || 20),
+  connectionTimeoutMillis: 5000,
+  idleTimeoutMillis: 5000,
+  query_timeout: 10000,
+  family: Number(process.env.PG_IP_FAMILY || 4),
   keepAlive: true,
   keepAliveInitialDelayMillis: 5000
 });
 
 db.on('error', (err) => {
   console.error('💥 DB pool error:', err.message);
+  // v9.4: an error raised on an IDLE client leaves that client in the pool —
+  // destroy it, or the next borrower gets the same dead socket (the observed
+  // ECONNRESET loop).
+  try { if (err.client) err.client.destroy(); } catch { /* already gone */ }
 });
 
 const SECRET = process.env.JWT_SECRET;
@@ -907,11 +926,16 @@ function handleTick(token, ltp, tickMs, extra) {
   // v9.3: onTickPos (Angel autoTrader) removed — one less consumer per tick
   
   // Send tick to BTST Engine
-  if (app.processBtstTick) app.processBtstTick(token, ltp); 
+  // v9.4: processBtstTick is async — a rejection used to be an unhandledRejection:
+  // the order path could die mid-await (DB blip, broker hiccup) with NO log line,
+  // which is exactly why "price crossed but nothing was sent" left no trace.
+  if (app.processBtstTick) Promise.resolve(app.processBtstTick(token, ltp))
+    .catch(e => console.error('⚠️ [SWING] tick threw:', e.message));
   if (app.processIntradayTick) app.processIntradayTick(token, ltp); // ⚡ pullback trigger check
-  
+
   // Send tick to Watchlist Engine
-  if (app.processWatchlistTick) app.processWatchlistTick(token, ltp);
+  if (app.processWatchlistTick) Promise.resolve(app.processWatchlistTick(token, ltp))
+    .catch(e => console.error('⚠️ [WATCHLIST] tick threw:', e.message));
 }
 
 function startWebSocketForReadyPhase() {

@@ -148,9 +148,6 @@ export function registerWatchlistRoutes(app, deps) {
       app.emit('sse:send', username, payload);
     } catch (e) { /* never let a broadcast break a trade */ }
   }
-  /* v9.2: the SWING/BTST engine also broadcasts its fills (same SSE channels),
-     so an auto entry lights up the BTST page chip without a refresh. */
-  app.pushToUser = pushToUser;
   app.registerWatchlistPush = (fn) => { app.__watchlistPush = fn; };
   app.invalidateBalance = (username) => balanceCache.delete(username);
 
@@ -399,10 +396,6 @@ export function registerWatchlistRoutes(app, deps) {
   const cacheRefreshInflight = new Set();     // sym|product -> call in-flight
   const cacheRefreshRetryAt = new Map();      // sym|product -> next allowed attempt
   const CACHE_RETRY_MS = 15 * 60 * 1000;      // fail hone pe 15 min chup (stCode 300015 loop)
-  // v9.4 (LIVE = source of truth): even a row that still looks "fresh" gets ONE
-  // background Kotak RMS re-call after this many hours — leverage stops being a
-  // week-old manual guess. Page load is never blocked by it (fire-and-forget).
-  const MARGIN_REVALIDATE_H = 12;
 
   // ONE real Kotak RMS call for ONE stock + write-back to the cache.
   async function liveMarginCheck(username, sym, price, product, token, qty = 1) {
@@ -431,15 +424,7 @@ export function registerWatchlistRoutes(app, deps) {
     (async () => {
       try {
         const r = await liveMarginCheck(username, sym, price, product, token, 1);
-        if (r) {
-          cacheRefreshRetryAt.delete(key);
-          console.log(`🧾 [margin-cache] ${sym} ${product}: ₹${r.perShare}/share → table me save (ab se DB se)`);
-          // v9.4: the live value arrived AFTER the page already painted the old
-          // one -> push it over SSE so Qty/leverage cells correct themselves
-          // without a reload (btst.js listens for 'margin_updated').
-          if (typeof pushToUser === 'function')
-            pushToUser(username, { type: 'margin_updated', sym, product, perShare: r.perShare, lev: r.lev, ts: Date.now() });
-        }
+        if (r) { cacheRefreshRetryAt.delete(key); console.log(`🧾 [margin-cache] ${sym} ${product}: ₹${r.perShare}/share → table me save (ab se DB se)`); }
         else cacheRefreshRetryAt.set(key, Date.now() + CACHE_RETRY_MS);
       } catch (e) {
         cacheRefreshRetryAt.set(key, Date.now() + CACHE_RETRY_MS);
@@ -451,22 +436,7 @@ export function registerWatchlistRoutes(app, deps) {
   // BTST/Swing engine ke liye: entry time pe SIRF us ek stock ka fresh margin.
   app.checkMarginFresh = async (username, { sym, token, price, product, qty } = {}) => {
     try { return await liveMarginCheck(username, sym, price, product, token, qty || 1); }
-    catch (e) {
-      console.error(`[margin-cache] fresh check ${sym}:`, e.message);
-      // v9.4 (LIVE = source of truth): Kotak unreachable -> fall back ONLY to a
-      // cache row fetched within CACHE_MAX_AGE_DAYS (1d). Anything older/unknown
-      // returns null, and the swing engine SKIPS the entry instead of blind-buying.
-      try {
-        const c = mcache.perShare(await mcache.read(sym), price, product);
-        if (c && !c.blocked && c.fresh && Number(c.perShare) > 0) {
-          console.warn(`📦 [margin-cache] ${sym} ${product}: Kotak fail (${e.message}) -> fresh-cache ₹${c.perShare}/share (age ${c.ageDays}d)`);
-          const q = Math.max(1, Number(qty) || 1);
-          return { perShare: +c.perShare.toFixed(2), userMargin: +(c.perShare * q).toFixed(2),
-                   availableBalance: 0, insufficientFunds: 0, lev: c.lev, fromCache: true };
-        }
-      } catch (e2) { /* stays null */ }
-      return null;
-    }
+    catch (e) { console.error(`[margin-cache] fresh check ${sym}:`, e.message); return null; }
   };
 
   // ─── 2. CHECK EXACT MARGIN (cache-first, real-time Kotak RMS) ─────────
@@ -490,7 +460,7 @@ export function registerWatchlistRoutes(app, deps) {
         if (c && Number(c.perShare) > 0) {
           const userMargin = +(c.perShare * Math.max(1, Number(qty) || 1)).toFixed(2);
           console.log(`📦 [Margin] ${sym} ${product}: cache(${c.how}) ₹${c.perShare}/share, age ${c.ageDays}d${c.fresh ? '' : ' STALE'} — no Kotak call`);
-          if (broker === 'kotak' && (+c.ageDays || 99) * 24 > MARGIN_REVALIDATE_H) refreshCacheInBackground(username, sym, ltp, product, token);
+          if (!c.fresh && broker === 'kotak') refreshCacheInBackground(username, sym, ltp, product, token);
           return res.json({
             success: true, source: 'cache', cached: true, stale: !c.fresh,
             cacheHow: c.how, cacheAgeDays: c.ageDays, leverage: c.lev,
@@ -587,7 +557,7 @@ export function registerWatchlistRoutes(app, deps) {
         if (c && !c.blocked && Number(c.perShare) > 0) {
           data[key] = { ok: true, perShare: c.perShare, lev: c.lev, stale: !c.fresh, how: c.how, product, price };
           hits++;
-          if (broker === 'kotak' && (+c.ageDays || 99) * 24 > MARGIN_REVALIDATE_H) { stale++; refreshCacheInBackground(username, it.sym, price, product, it.token); }
+          if (!c.fresh && broker === 'kotak') { stale++; refreshCacheInBackground(username, it.sym, price, product, it.token); }
         } else {
           data[key] = { ok: false, blocked: !!(c && c.blocked), product, price };
           misses++;
@@ -602,35 +572,6 @@ export function registerWatchlistRoutes(app, deps) {
       res.status(500).json({ success: false, error: err.message });
     }
   });
-
-  /* v9.4 — PRE-MARKET batch warm: ~09:07 IST, every cache row older than
-     MARGIN_REVALIDATE_H hours gets ONE live Kotak RMS call (paced 400ms,
-     self-throttled by the in-flight set + 15-min failure backoff), run under
-     the first Kotak-connected user. After this, kotak_margin_cache is broker-
-     verified for the day — leverage on the watchlist/BTST pages stops being a
-     stale manual guess, and NO page load ever waits for it. */
-  let warmRanOn = null;
-  setInterval(async () => {
-    try {
-      const ist = new Date(Date.now() + 5.5 * 3600 * 1000);
-      const dow = ist.getUTCDay();
-      if (dow === 0 || dow === 6) return;                       // weekend
-      const m = ist.getUTCHours() * 60 + ist.getUTCMinutes();   // istNow mins
-      const day = ist.toISOString().slice(0, 10);
-      if (m < 547 || m > 600 || warmRanOn === day) return;      // 09:07–10:00, once/day
-      const { rows: u } = await db.query(
-        `SELECT username FROM users WHERE active_broker = 'kotak' ORDER BY username LIMIT 1`);
-      if (!u.length) return;
-      const due = await mcache.listDue(MARGIN_REVALIDATE_H);
-      if (!due.length) return;
-      warmRanOn = day;
-      console.log(`🔥 [margin-cache] pre-market warm: ${due.length} rows due -> live RMS via ${u[0].username}`);
-      for (const it of due) {
-        refreshCacheInBackground(u[0].username, it.sym, it.ref_price, it.product, it.token);
-        await new Promise(s => setTimeout(s, 400));
-      }
-    } catch (e) { console.error('[margin-cache] pre-market warm:', e.message); }
-  }, 60 * 1000);
 
   // ─── 3. ADD TO WATCHLIST (with budget snapshot + dup guard) ──
   router.post('/add', auth, async (req, res) => {

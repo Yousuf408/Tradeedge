@@ -57,12 +57,9 @@ import { initDynFeed, addDynamicTokens, restoreDynamicTokens, getDynStats, noteD
 import { startDepthWS, resubscribeDepth, getDepthStatus } from './brokers/angelone/Angel_Depth.js';
 import * as AngelDepth from './brokers/angelone/Angel_Depth.js';
 
-/* v9.3 (2026-12-24) — the legacy Angel autoTrader is REMOVED from the app.
-   It was a 4th per-tick consumer, it wrote auto_positions rows nobody reads
-   (strategy='swing'), and it hammered apiconnect.angelone.in (the '[BS] retry',
-   'fetch failed' and '🤖 [PAPER] SELL (Exit)' log spam). Kotak (watchlistRoutes
-   + btstRoutes) is the only execution path now. backend/autoTrader.js is kept
-   on disk as dead reference code and is self-disabled (see its header). */
+import {
+  initAutoTrader, onTickPos, loadOpenPositions, getPositions, getPositionDate
+} from './autoTrader.js';
 
 import { registerAdminRoutes } from './admin.js';
 import { registerBtstRoutes } from './btstRoutes.js'; 
@@ -95,34 +92,15 @@ app.use(cors({ origin: process.env.FRONTEND_URL || '*' }));
 const db = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false },
-  /* v9.4 — pool hardening. The repeating 'read ETIMEDOUT / ECONNRESET /
-     connection timeout' loop (btstRoutes.js:188, WS flushes, the Positions
-     page and the SWING tick dedup ALL dying together) is classic dead-idle-
-     connection poisoning:
-       · max 20       — WS flush + scans + per-tick dedup starved a 10-slot pool
-       · conn 5s      — fail fast; a dead connection used to eat 15s per query
-       · idle 5s      — recycle hard: whatever NAT/firewall kills the idle IPv6
-                        socket now barely gets the chance to hand back a corpse
-       · query 10s    — no single hung query may freeze a page (or a tick)
-       · family 4     — the logs show the DB dialled IPv6 (2406:da18...) and
-                        timed out; force IPv4 unless PG_IP_FAMILY says otherwise
-                        (needs pg >= 8.7 — if the pool refuses to start, delete
-                        this line and set DATABASE_URL to the IPv4 host instead) */
-  max: Number(process.env.PG_POOL_MAX || 20),
-  connectionTimeoutMillis: 5000,
-  idleTimeoutMillis: 5000,
-  query_timeout: 10000,
-  family: Number(process.env.PG_IP_FAMILY || 4),
+  max: 10,
+  connectionTimeoutMillis: 15000,
+  idleTimeoutMillis: 30000,
   keepAlive: true,
   keepAliveInitialDelayMillis: 5000
 });
 
 db.on('error', (err) => {
   console.error('💥 DB pool error:', err.message);
-  // v9.4: an error raised on an IDLE client leaves that client in the pool —
-  // destroy it, or the next borrower gets the same dead socket (the observed
-  // ECONNRESET loop).
-  try { if (err.client) err.client.destroy(); } catch { /* already gone */ }
 });
 
 const SECRET = process.env.JWT_SECRET;
@@ -888,7 +866,7 @@ function handleTick(token, ltp, tickMs, extra) {
     setCachedLTP(token, ltp);
     broadcastLTP(token, ltp);
     lastLtpAt.set(tk, Date.now());
-    // v9.3: onTickPos (Angel autoTrader) removed
+    onTickPos(token, ltp);
     if (app.processWatchlistTick) app.processWatchlistTick(token, ltp);
     return;
   }
@@ -923,19 +901,14 @@ function handleTick(token, ltp, tickMs, extra) {
   setCachedLTP(token, ltp);
   broadcastLTP(token, ltp);
   lastLtpAt.set(String(token), Date.now());
-  // v9.3: onTickPos (Angel autoTrader) removed — one less consumer per tick
+  onTickPos(token, ltp);
   
   // Send tick to BTST Engine
-  // v9.4: processBtstTick is async — a rejection used to be an unhandledRejection:
-  // the order path could die mid-await (DB blip, broker hiccup) with NO log line,
-  // which is exactly why "price crossed but nothing was sent" left no trace.
-  if (app.processBtstTick) Promise.resolve(app.processBtstTick(token, ltp))
-    .catch(e => console.error('⚠️ [SWING] tick threw:', e.message));
+  if (app.processBtstTick) app.processBtstTick(token, ltp); 
   if (app.processIntradayTick) app.processIntradayTick(token, ltp); // ⚡ pullback trigger check
-
+  
   // Send tick to Watchlist Engine
-  if (app.processWatchlistTick) Promise.resolve(app.processWatchlistTick(token, ltp))
-    .catch(e => console.error('⚠️ [WATCHLIST] tick threw:', e.message));
+  if (app.processWatchlistTick) app.processWatchlistTick(token, ltp);
 }
 
 function startWebSocketForReadyPhase() {
@@ -1044,9 +1017,9 @@ function computeDepthList() {
   }).sort((a, b) => b.chg - a.chg);
   const set = new Set(scored.slice(0, 300).map(x => x.t));
   for (const t of chipList.keys()) set.add(String(t));
-  // v9.3: Angel autoTrader gone — open-position depth now follows the Kotak
-  // BTST/SWING positions (registered by btstRoutes.registerSwingRoutes).
-  for (const t of (app.getSwingOpenTokens ? app.getSwingOpenTokens() : [])) set.add(String(t));
+  for (const p of getPositions()) {
+    if (p.status === 'open') set.add(String(p.token));
+  }
   const cap = depthRestarts >= 3 ? 150 : (depthRestarts >= 1 ? 250 : 330);
   return [...set].slice(0, cap);
 }
@@ -1100,15 +1073,6 @@ function auth(req, res, next) {
   if (!token) return res.status(401).json({ error: 'No token' });
   try { req.user = jwt.verify(token, SECRET); next(); }
   catch { res.status(401).json({ error: 'Invalid token' }); }
-}
-
-/* v9.2 — softAuth: same as auth(), but a missing/invalid token is NOT a 401.
-   It only fills req.user when the caller is logged in, so btstRoutes can use
-   the SAME identity as the LIVE toggle (req.user.username). */
-function softAuth(req, res, next) {
-  const token = req.headers.authorization?.replace('Bearer ', '');
-  if (token) { try { req.user = jwt.verify(token, SECRET); } catch (e) { /* stale/expired token: ignore */ } }
-  next();
 }
 
 function adminOnly(req, res, next) {
@@ -1290,7 +1254,7 @@ app.get('/api/auto/positions', auth, async (req, res) => {
       [date, uid]
     );
      
-    const live = [];   // v9.3: Angel autoTrader removed — rows come from auto_positions only
+    const live = getPositions(uid);
     const out = rows.map(r => {
       const lp = live.find(p => p.token === String(r.token) && p.side === r.side);
       const ltp = getCachedLTP(String(r.token)) ?? bsCache.get(String(r.token))?.ltp ?? null;
@@ -2321,7 +2285,6 @@ async function autoFetchBS({ volumeOnly = false, silent = false } = {}) {
   finally { bsRunning = false; }
 }
 
-// v9.3: unused since the Angel autoTrader was removed (kept so nothing else breaks).
 async function buildAutoUsers() {
   const { rows: dbUsers } = await db.query(`SELECT id, username, side_mode FROM users`);
   const users = dbUsers.map(dbU => {
@@ -2640,7 +2603,7 @@ registerBtstRoutes(app, db, () => {
   const rankMap = {};
   sectors.forEach((s, i) => { rankMap[s.sector] = i + 1; });
   return rankMap;
-}, { softAuth });   // v9.2: BTST routes now know who is calling (LIVE toggle identity)
+});
 
 registerWatchlistRoutes(app, { db, auth });// <-- ADD THIS related to watclist
 registerIntradayRoutes(app, db, { auth }); // ⚡ EMA10 Intraday Screener (/api/intraday)
@@ -2699,11 +2662,28 @@ app.listen(PORT, async () => {
     }
   } catch(e) { console.log('Indices Quote fetch failed', e.message); }
 
-  /* v9.3 — initAutoTrader(...) + loadOpenPositions(...) removed.
-     The Angel engine it started (per-user paper/live entries, +4% target, trailing
-     exits, the daily 09:00 swing-data reload) no longer runs, and it no longer
-     occupies DB pool connections or Angel API quota on every tick.
-     Everything below (WS closes / VWAP bootstrapping) is unchanged. */
+  initAutoTrader({
+    db,
+    getJwt: getJwtREST,
+    apiKey: process.env.ANGEL_API_KEY,
+    clientCode: process.env.ANGEL_CLIENT_ID,
+    symByToken: SYM_BY_TOKEN,
+    getLtp: getCachedLTP,
+    getLeverage: (broker, token) => getLeverage(broker, token),
+    perTrade: Number(process.env.AUTO_PER_TRADE || 25000),
+    getDayOpen: (t) => bsCache.get(String(t))?.dayOpen ?? null,
+    getUsers: buildAutoUsers,
+    getTradeMode: (uid) => getTradeMode(uid),   // v9: per-user LIVE toggle (replaces AUTO_TRADE env)
+       getRvol: (t) => {
+      const tk = String(t);
+      const cum = lastWsVolume.get(tk) ?? bsCache.get(tk)?.volume ?? null;
+      const avg = avgVolume5D.get(tk) || 0;
+      return (cum != null && avg > 0) ? +(cum / avg).toFixed(2) : null;
+    },
+     
+    getPrevClose: (t) => prevCloseCache.get(String(t)) ?? null   // ← ADDED: v5.1 requires this
+  });
+  await loadOpenPositions(getIST().toISOString().split('T')[0]);
   
   await loadTodayWSClosesFromDB();
 

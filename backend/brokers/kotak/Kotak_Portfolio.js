@@ -528,7 +528,11 @@ export async function calculateOrderMargin(userId, sym, qty, price, product, sid
       : ((isFinite(marginSlice) && marginSlice > 0) ? marginSlice : NaN);
 
     // Sanity: a BUY MIS/MTF/NRML order can never legitimately block ₹0.
-    const needsMargin = ['MIS', 'MTF', 'NRML'].includes(String(product).toUpperCase())
+    // A SELL (exit of holdings) CAN — v6: treat ₹0 as the real answer for
+    // sells instead of "margin unavailable" (old check made every SELL row
+    // loop through retries/backfill forever showing ERR / NULL margins).
+    const isBuy = !String(side || 'B').toUpperCase().startsWith('S');
+    const needsMargin = isBuy && ['MIS', 'MTF', 'NRML'].includes(String(product).toUpperCase())
       && Number(qty) > 0 && Number(price) > 0;
     if (!isFinite(requiredMargin) && !needsMargin) requiredMargin = isFinite(orderMargin) ? orderMargin : 0;
     const marginAvailable = !(needsMargin && !isFinite(requiredMargin));

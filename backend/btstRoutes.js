@@ -854,6 +854,14 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
   };
   app.processSwingTick = app.processBtstTick;
 
+  /* v9.3 — Angel autoTrader is removed from the app. server.js used to ask IT
+     for "which tokens am I holding" when building the depth-subscription list
+     (computeDepthList). The Kotak BTST engine now answers that instead, so open
+     positions keep getting depth — and it is the positions you actually hold. */
+  app.getSwingOpenTokens = () => [...swingPositions.values()]
+    .filter(p => p.status === 'open')
+    .map(p => String(p.token));
+
   // v9.2: hand /api/trading/diag a snapshot of the armed engines (identities).
   setSwingDiagProvider(() => [...activeTraders.entries()].map(([u, d]) => ({
     userId: u,

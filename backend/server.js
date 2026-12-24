@@ -1297,7 +1297,11 @@ app.post('/api/user/broker-credentials', auth, async (req, res) => {
         totp_secret = EXCLUDED.totp_secret,
         mpin = EXCLUDED.mpin
     `, [username, broker, client_id, user_api_key, totp_secret, mpin]);
-    
+
+    // v7: fresh creds saved → drop the watchlist's in-memory creds copy and
+    // force a re-login with the new ones on the next Kotak call
+    if (typeof app.invalidateBrokerCreds === 'function') app.invalidateBrokerCreds(username);
+
     res.json({ success: true });
   } catch (e) {
     console.error('Save Credentials Error:', e.message);

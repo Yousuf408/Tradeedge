@@ -16,13 +16,12 @@
 
 import express from 'express';
 import { placeOrder } from './brokers/kotak/Kotak_Orders.js';
-import { getTradeMode, canonicalUserId, setSwingDiagProvider } from './tradeMode.js';   // 🔴 LIVE vs 📝 PAPER — single source of truth
+import { getTradeMode } from './tradeMode.js';   // 🔴 LIVE vs 📝 PAPER — single source of truth
 import YahooFinance from 'yahoo-finance2';
 
 const yahooFinance = new YahooFinance({ suppressNotices: ['yahooSurvey'] });
 const activeTraders = new Map();
 const swingPositions = new Map();
-const monitorLogAt = new Map();   // v9.2: throttle of the ⏸️ MONITOR log (was 1 line/tick/stock)
 
 // ── ENTRY WINDOW (do-not-chase) ──────────────────────────────────────
 // Entry = mother high se lekar mother_high * (1 + ENTRY_WINDOW_PCT/100) tak.
@@ -120,53 +119,27 @@ async function savePos(db, p) {
   try {
     await db.query(
       `INSERT INTO auto_positions
-         (date, token, user_id, sym, qty, entry, sl, stage, peak, status, exit_price, exit_reason, entry_at, exit_at, updated_at, side, strategy, sector_name, sector_rank, is_real, order_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),$15,$16,$17,$18,$19,$20)
+         (date, token, user_id, sym, qty, entry, sl, stage, peak, status, exit_price, exit_reason, entry_at, exit_at, updated_at, side, strategy, sector_name, sector_rank, is_real)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),$15,$16,$17,$18,$19)
        ON CONFLICT (date, token, user_id, strategy) DO UPDATE SET
          sl=EXCLUDED.sl, stage=EXCLUDED.stage, peak=EXCLUDED.peak,
          status=EXCLUDED.status, exit_price=EXCLUDED.exit_price,
          exit_reason=EXCLUDED.exit_reason, exit_at=EXCLUDED.exit_at, updated_at=NOW(), side=EXCLUDED.side,
-         is_real=EXCLUDED.is_real, order_id=COALESCE(EXCLUDED.order_id, auto_positions.order_id)`,
+         is_real=EXCLUDED.is_real`,
       [p.entryDate, p.token, p.userId, p.sym, p.qty, p.entry, p.sl, p.stage, p.peak,
-       p.status, p.exitPrice, p.reason, p.entryAt, p.exitAt, p.side || 'BUY', 'SWING', p.sectorName || null, p.sectorRank || null, !!p.real, p.orderId || null]
+       p.status, p.exitPrice, p.reason, p.entryAt, p.exitAt, p.side || 'BUY', 'SWING', p.sectorName || null, p.sectorRank || null, !!p.real]
     );
   } catch (e) { console.error('SWING DB Save Error:', e.message); }
 }
 
-export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
+export function registerSwingRoutes(app, db, getSectorRanks) {
   const router = express.Router();
-
-  /* v9.2 — soft auth: decode the Bearer token when present (no 401s, the old
-     frontend keeps working), so every route can use the SAME identity that the
-     LIVE toggle writes. */
-  router.use(deps.softAuth || ((req, res, next) => next()));
-
-  /* v9.2 — ONE identity rule for the whole BTST page: the JWT username wins
-     over whatever the browser sent. btst.js used to fall back to "admin" when
-     localStorage had no ta_user, so the engine armed as "admin" and read
-     users.trade_mode of a DIFFERENT row than the one the toggle flipped —
-     the log then said "LIVE toggle OFF" forever, no matter what you clicked. */
-  const who = (req, bodyId) => {
-    const jwtUser  = canonicalUserId(req);
-    const bodyUser = String(bodyId || '').trim();
-    if (jwtUser && bodyUser && jwtUser !== bodyUser) {
-      console.warn(`🆘 [SWING] identity mismatch: browser sent userId="${bodyUser}", token says "${jwtUser}" → using "${jwtUser}"`);
-    }
-    return jwtUser || bodyUser || 'admin';
-  };
 
   // One-time safe migration for the 10-EMA column (runs at boot).
   db.query(`ALTER TABLE btst_setups
               ADD COLUMN IF NOT EXISTS ema_state    TEXT,
               ADD COLUMN IF NOT EXISTS ema_dist_pct NUMERIC`)
     .catch(e => console.error('SWING EMA columns migration:', e.message));
-
-  /* v9.2 — auto (engine) orders must be as visible as manual ones: the broker
-     order id is stored on the position, and every fill also writes a
-     manual_watchlist row (that is what the ✅ #order chip, /api/btst/entries,
-     the Orders page and Exit Trades read). */
-  db.query(`ALTER TABLE auto_positions ADD COLUMN IF NOT EXISTS order_id TEXT`)
-    .catch(e => console.error('SWING order_id migration:', e.message));
 
   // ---------------------------------------------------------------- SCAN
   router.get('/scan', async (req, res) => {
@@ -368,10 +341,8 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
   // setups for monitoring; users.trade_mode (the LIVE toggle) decides AT ORDER
   // TIME: LIVE = real Kotak order, OFF = NO order at all (monitor only).
   router.post('/start', (req, res) => {
-    const bodyUserId = req.body?.userId;
-    const { stocks, config } = req.body;
-    const userId = who(req, bodyUserId);            // v9.2: token identity wins
-    if (!stocks) return res.status(400).json({ success: false, error: 'Invalid payload' });
+    const { userId, stocks, config } = req.body;
+    if (!userId || !stocks) return res.status(400).json({ success: false, error: 'Invalid payload' });
 
     // FRESH WEEK: asli gate frontend ka breakout_time (Mon-Fri of current week) hai.
     // scanWeek sirf informational hai — mother candle kitni bhi purani week ka ho
@@ -411,26 +382,12 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
       }
     }
 
-    // v9.2: if this same browser previously armed the engine under the wrong
-    // identity (e.g. "admin"), move those setups over instead of leaving a
-    // second armed copy that could fire a duplicate order.
-    if (bodyUserId && String(bodyUserId) !== String(userId) && activeTraders.has(String(bodyUserId))) {
-      const old = activeTraders.get(String(bodyUserId));
-      for (const s of old.watchlist) {
-        const mine = list.find(x => x.token === s.token);
-        if (mine && s.triggered) Object.assign(mine, { triggered: true, state: s.state, breakout_seen: s.breakout_seen });
-      }
-      activeTraders.delete(String(bodyUserId));
-      console.warn(`🔀 [SWING] re-homing ${old.watchlist.length} setups: "${bodyUserId}" → "${userId}"`);
-    }
-
     activeTraders.set(String(userId), { watchlist: list, config });
-    console.log(`🌊 [SWING] /start armed as "${userId}": ${list.length} setups · product=${(config?.productType || 'MTF')} · budget=₹${Number(config?.budget || 0)} · qty set on ${list.filter(s => Number(s.qty) > 0).length}/${list.length}`);
-    res.json({ success: true, count: list.length, userId });
+    res.json({ success: true, count: list.length });
   });
 
   router.post('/stop', (req, res) => {
-    activeTraders.delete(String(who(req, req.body?.userId)));
+    activeTraders.delete(String(req.body.userId));
     res.json({ success: true });
   });
 
@@ -440,7 +397,7 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
   // so there is exactly ONE place in the app that talks to the broker.
   router.post('/entry', async (req, res) => {
     try {
-      const userId = who(req, req.body?.userId);   // v9.2: token identity wins (same row as the LIVE toggle)
+      const userId = String(req.body?.userId || req.user?.username || '').trim();
       const { sym, token, qty, product, ltp, entryPrice, scanDate, week, motherDate } = req.body || {};
       if (!userId) return res.status(400).json({ success: false, error: 'Missing userId' });
       if (!sym) return res.status(400).json({ success: false, error: 'Missing sym' });
@@ -465,7 +422,7 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
   // instead of a second BUY button (same rows the watchlist page uses).
   router.get('/entries', async (req, res) => {
     try {
-      const userId = who(req, req.query.userId);   // v9.2
+      const userId = String(req.query.userId || req.user?.username || '').trim();
       if (!userId) return res.status(400).json({ success: false, error: 'Missing userId' });
       const { rows } = await db.query(
         `SELECT id, sym, token, qty, product, status, order_id, fill_price, executed_at, rej_reason, note, target_price
@@ -535,12 +492,6 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
 
   // qty resolution for the auto engine: per-stock size (Budget-derived or pinned
   // in the Entry popup) > legacy config.qty > nothing (order is skipped)
-  // Kotak's trading symbol for an NSE equity carry the -EQ suffix, and the
-  // manual 🎯 Entry button stores that form — auto rows use it too so the same
-  // UI/dedup logic matches.
-  const kotSym = x => (String(x || '').includes('-') ? String(x).toUpperCase() : `${String(x).toUpperCase()}-EQ`);
-  const autoNote = (stock) => `BTST|${stock.scanDate || todayIST()}|AUTO|${stock.sym}`;
-
   const sizeOf = (stock, config = {}) => {
     const q = Number(stock.qty) > 0 ? Math.floor(Number(stock.qty))
           : Number(config.qty) > 0 ? Math.floor(Number(config.qty)) : 0;
@@ -560,9 +511,6 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
     for (const [userId, data] of activeTraders.entries()) {
       const stock = data.watchlist.find(s => s.token === tk && !s.triggered);
       if (!stock) continue;
-      // v9.4: one setup's DB/network hiccup must not abort the tick for
-      // everybody else (and must never surface as an unhandled rejection).
-      try {
 
       const px = Number(price);
       if (!(px > 0)) continue;
@@ -617,17 +565,9 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
          OFF  = MONITOR ONLY. No order, NO paper trade either. Checked BEFORE
                 the setup is consumed, so if you flip LIVE later the breakout is
                 still tradeable (no chasing: the +0.5% window rule still applies).
-         LIVE = the entry goes to Kotak as a real MARKET BUY.
-         v9.2 — the log now names WHICH identity it checked (that was the whole
-         bug: the toggle and the engine were reading different users rows) and
-         prints at most once a minute per stock instead of once per tick. */
-      const mode = await getTradeMode(userId);
-      if (mode !== 'LIVE') {
-        const lk = pkey(userId, tk);
-        if (Date.now() - (monitorLogAt.get(lk) || 0) > 60000) {
-          monitorLogAt.set(lk, Date.now());
-          console.log(`⏸️ [SWING] ${stock.sym} breakout ₹${px} @ level ₹${level} — MONITOR ONLY: users.trade_mode for "${userId}" = ${mode} (your toggle may be saved on another account). Setup stays armed · no order.`);
-        }
+         LIVE = the entry goes to Kotak as a real MARKET BUY. */
+      if ((await getTradeMode(userId)) !== 'LIVE') {
+        console.log(`⏸️ [SWING] ${stock.sym} breakout ₹${px} @ level ₹${level} — LIVE toggle OFF → MONITOR ONLY, no order (setup stays armed)`);
         continue;
       }
 
@@ -638,12 +578,9 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
         console.warn(`⛔ [SWING] ${stock.sym}: no qty (Budget/size missing) -> skipped instead of trading 1 lot`);
         continue;
       }
+      stock.triggered = true; stock.state = 'TRIGGERED';
+
       // ── DEDUP (exactly the watchlist engine's guard) ────────────────
-      // v9.4: the setup is consumed ONLY once the order actually goes out.
-      // Before, `stock.triggered = true` sat ABOVE the dedup awaits — any
-      // transient DB blip (ETIMEDOUT/ECONNRESET) threw right there, the tick
-      // died AND the breakout was burned forever: price crossed, no order,
-      // no retry, no log. That is your exact symptom.
       // 1) memory lock = already triggered + live position in swingPositions
       if (swingPositions.has(pkey(userId, tk))) {
         stock.triggered = true;
@@ -655,39 +592,28 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
       // Dead rows (REJECTED/SKIPPED/CANCELLED/EXITED) retry block NAHI karti.
       // v9: auto_positions lock bhi (paper fills live wahan, manual_watchlist
       // me nahi) — restart ke baad duplicate paper position na bane.
-      let product;
-      try {
-        const { rows: posDup } = await db.query(
-          `SELECT 1 FROM auto_positions
-            WHERE user_id = $1 AND token::text = $2 AND strategy = 'SWING'
-              AND status = 'open' LIMIT 1`,
-          [userId, tk]
-        );
-        if (posDup.length > 0) {
-          console.log(`⏭️ [SWING] ${stock.sym}: open position already tracked in auto_positions -> skipping duplicate entry`);
-          stock.triggered = true;
-          continue;
-        }
-        product = (config.productType || 'MTF').toUpperCase();
-        const { rows: liveDup } = await db.query(
-          `SELECT id, status, order_id FROM manual_watchlist
-            WHERE user_id = $1 AND UPPER(sym) IN (UPPER($2), UPPER($2) || '-EQ') AND UPPER(side) = 'BUY'
-              AND product = $3
-              AND status IN ('PENDING','EXECUTING','EXECUTED','OPEN','FILLED')
-            ORDER BY created_at DESC LIMIT 1`,
-          [userId, stock.sym, product]
-        );
-        if (liveDup.length > 0) {
-          console.log(`⏭️ [SWING] ${stock.sym}: already LIVE (${liveDup[0].status}${liveDup[0].order_id ? ' #' + liveDup[0].order_id : ''}) as ${product} -> skipping duplicate entry`);
-          stock.triggered = true;
-          continue;
-        }
-      } catch (dupErr) {
-        // v9.4: DB blip at dedup -> keep the memory lock (above) and TRADE.
-        // A duplicate could only bite after a hard restart + same-day re-arm,
-        // while burning the breakout was losing EVERY order during an outage.
-        product = (config.productType || 'MTF').toUpperCase();
-        console.warn(`🚨 [SWING] ${stock.sym}: dedup DB check failed (${dupErr.message}) -> memory-lock only, continuing`);
+      const { rows: posDup } = await db.query(
+        `SELECT 1 FROM auto_positions
+          WHERE user_id = $1 AND token::text = $2 AND strategy = 'SWING'
+            AND status = 'open' LIMIT 1`,
+        [userId, tk]
+      );
+      if (posDup.length > 0) {
+        console.log(`⏭️ [SWING] ${stock.sym}: open position already tracked in auto_positions -> skipping duplicate entry`);
+        continue;
+      }
+      const product = (config.productType || 'MTF').toUpperCase();
+      const { rows: liveDup } = await db.query(
+        `SELECT id, status, order_id FROM manual_watchlist
+          WHERE user_id = $1 AND UPPER(sym) = UPPER($2) AND UPPER(side) = 'BUY'
+            AND product = $3
+            AND status IN ('PENDING','EXECUTING','EXECUTED','OPEN','FILLED')
+          ORDER BY created_at DESC LIMIT 1`,
+        [userId, stock.sym, product]
+      );
+      if (liveDup.length > 0) {
+        console.log(`⏭️ [SWING] ${stock.sym}: already LIVE (${liveDup[0].status}${liveDup[0].order_id ? ' #' + liveDup[0].order_id : ''}) as ${product} -> skipping duplicate entry`);
+        continue;
       }
       // ── ENTRY-TIME FRESH RE-CHECK (mode is LIVE here — toggle checked above) ──
       // Qty table ke cache se aayi thi. Market me actually kitna lagta hai, wo
@@ -705,9 +631,6 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
             const budget = Number(config.budget) > 0 ? Number(config.budget) : fm.perShare * finalQty;
             const fit = Math.floor(budget / fm.perShare);
             if (fit < 1) {
-              // Budget genuinely cannot fit 1 share at LIVE margin -> consume
-              // (v9.4: used to re-ask Kotak RMS on EVERY tick inside the window).
-              stock.triggered = true;
               console.warn(`⛔ [SWING] ${stock.sym}: fresh margin ₹${fm.perShare}/share > Budget ₹${budget} -> entry skipped`);
               continue;
             }
@@ -718,22 +641,10 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
               console.log(`✅ [SWING] ${stock.sym}: fresh margin ₹${fm.perShare}/share verified · qty ${finalQty}`);
             }
           } else {
-            // v9.4 (LIVE RMS = source of truth): unverifiable margin = NO blind
-            // buy. checkMarginFresh itself already falls back to a <=1d cache
-            // row, so null here means BOTH Kotak RMS and fresh cache failed.
-            // Setup STAYS ARMED — retried at most once a minute while in window.
-            if (Date.now() - (stock.marginRetryAt || 0) > 60000) {
-              stock.marginRetryAt = Date.now();
-              console.warn(`⛔ [SWING] ${stock.sym}: margin unverifiable (Kotak RMS + fresh cache both failed) -> entry skipped, setup armed (recheck ~60s)`);
-            }
-            continue;
+            console.warn(`⚠️ [SWING] ${stock.sym}: fresh margin nahi mila -> cached qty ${finalQty} pe entry`);
           }
         } catch (e) {
-          if (Date.now() - (stock.marginRetryAt || 0) > 60000) {
-            stock.marginRetryAt = Date.now();
-            console.warn(`⛔ [SWING] ${stock.sym}: fresh margin check threw (${e.message}) -> entry skipped, setup armed (recheck ~60s)`);
-          }
-          continue;
+          console.warn(`⚠️ [SWING] ${stock.sym}: fresh check failed (${e.message}) -> cached qty ${finalQty}`);
         }
       }
 
@@ -752,55 +663,12 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
         real: true      // v9.1: BTST engine only opens REAL positions (LIVE mode)
       };
 
-      stock.triggered = true; stock.state = 'TRIGGERED';  // v9.4: consumed HERE — every gate passed, order goes out now
       swingPositions.set(pkey(userId, tk), pos);
       savePos(db, pos);
 
-      console.log(`💸 [SWING] REAL: ${stock.sym} qty=${pos.qty} @ ₹${entry} (SL ${pos.sl} / T1 ${pos.target}) → MARKET BUY ${product} to Kotak…`);
-      const kSym = kotSym(stock.sym), aNote = autoNote(stock);
-      placeOrder(userId, { sym: stock.sym, qty: pos.qty, side: 'BUY', price: 0, type: 'MKT', product: product })
-        .then(async r => {
-          if (r && r.success) {
-            pos.orderId = String(r.orderId || '');
-            pos.real = true;
-            savePos(db, pos).catch(() => {});
-            try {
-              const ins = await db.query(
-                `INSERT INTO manual_watchlist
-                   (user_id, sym, token, target_price, qty, side, product, status,
-                    order_id, executed_at, user_margin, broker_margin, total_value,
-                    broker_status, note)
-                 VALUES ($1,$2,$3,$4,$5,'BUY',$6,'EXECUTED',$7,NOW(),0,0,$8,'auto engine',$9)
-                 RETURNING id`,
-                [userId, kSym, tk, entry.toFixed(2), pos.qty, product, pos.orderId,
-                 (entry * pos.qty).toFixed(2), aNote]);
-              pos.rowId = ins.rows[0]?.id || null;
-              console.log(`🧾 [SWING] AUTO BUY logged → order #${pos.orderId} · row #${pos.rowId} · ${kSym} ${pos.qty} × ₹${entry} (${product}) — ✅ chip on the BTST page, row in Orders/Portfolio`);
-            } catch (e) { console.error('🧾 [SWING] order placed but NOT recorded:', e.message); }
-            if (typeof app.pushToUser === 'function') app.pushToUser(userId, { type: 'portfolio_updated', reason: 'swing_auto_entry', sym: kSym, orderId: pos.orderId, ts: Date.now() });
-          } else {
-            const why = String((r && (r.error || r.message)) || 'order not accepted by Kotak');
-            pos.real = false; savePos(db, pos).catch(() => {});
-            console.error(`⛔ [SWING] AUTO BUY REJECTED ${stock.sym}: ${why} — engine tracks it, broker does NOT hold it`);
-            try {
-              await db.query(
-                `INSERT INTO manual_watchlist
-                   (user_id, sym, token, target_price, qty, side, product, status,
-                    executed_at, user_margin, broker_margin, total_value, broker_status, rej_reason, note)
-                 VALUES ($1,$2,$3,$4,$5,'BUY',$6,'SKIPPED',NOW(),0,0,$7,'rejected',$8,$9)`,
-                [userId, kSym, tk, entry.toFixed(2), pos.qty, product, (entry * pos.qty).toFixed(2), why.slice(0, 300), aNote]);
-            } catch (e) { /* non-fatal */ }
-            if (typeof app.pushToUser === 'function') app.pushToUser(userId, { type: 'portfolio_updated', reason: 'swing_auto_failed', sym: kSym, error: why, ts: Date.now() });
-          }
-        })
-        .catch(e => {
-          pos.real = false;
-          console.error(`🤖 [SWING] BUY failed ${stock.sym}:`, e.message);
-          if (typeof app.pushToUser === 'function') app.pushToUser(userId, { type: 'portfolio_updated', reason: 'swing_auto_failed', sym: kSym, error: e.message, ts: Date.now() });
-        });
-      } catch (tickErr) {
-        console.warn(`⚠️ [SWING] ${stock.sym || tk} tick aborted (${tickErr.message}) — setup left ARMED for the next tick`);
-      }
+      console.log(`💸 [SWING] REAL: ${stock.sym} qty=${pos.qty} @ ₹${entry} (SL ${pos.sl} / T1 ${pos.target})`);
+      placeOrder(userId, { sym: stock.sym, qty: pos.qty, side: 'BUY', price: 0, type: 'MKT', product: config.productType || 'MTF' })
+        .catch(e => { console.error(`🤖 [SWING] BUY failed ${stock.sym}:`, e.message); pos.real = false; });
     }
 
     // trailing: swing holds days-weeks, so trail off the peak, not a fixed +4%
@@ -829,85 +697,12 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
         // never touches the broker, even if the toggle is now LIVE.
         if (pos.real) {
           const cfg = activeTraders.get(pos.userId)?.config;
-          const prod = String(cfg?.productType || 'MTF').toUpperCase();
-          const xp = Number(pos.exitPrice);
-          /* v9.2: the exit is recorded the same way the engine records an entry —
-             a SELL leg with parent_id + the BUY flipped to EXITED, i.e. exactly
-             the shape watchlistRoutes'/exit and the Exit-Trades page read.
-             A failed exit order is RETRIED (3x) because an unmanaged real
-             position is the one thing this must never leave. */
-          const sendExit = (attempt) => placeOrder(pos.userId, { sym: pos.sym, qty: pos.qty, side: 'SELL', price: 0, type: 'MKT', product: prod })
-            .then(async r => {
-              if (r && r.success) {
-                const oid = String(r.orderId || '');
-                const pnl = +((xp - pos.entry) * pos.qty).toFixed(2);
-                console.log(`🧾 [SWING] AUTO EXIT logged → order #${oid} · ${kotSym(pos.sym)} sell ${pos.qty} @ ₹${xp} (${pos.reason}) · realized ₹${pnl}`);
-                try {
-                  await db.query(
-                    `INSERT INTO manual_watchlist
-                       (user_id, sym, token, target_price, qty, side, product, status, order_id,
-                        executed_at, fill_price, realized_pnl, total_value, user_margin, broker_margin, parent_id, broker_status, note)
-                     VALUES ($1,$2,$3,$4,$5,'SELL',$6,'EXECUTED',$7,NOW(),$8,$9,$10,0,0,$11,'auto engine',$12)`,
-                    [pos.userId, kotSym(pos.sym), pos.token, xp.toFixed(2), pos.qty, prod, oid,
-                     xp, pnl, (xp * pos.qty).toFixed(2), pos.rowId || null,
-                     `BTST|AUTO EXIT|${pos.reason || 'SL'}`]);
-                  if (pos.rowId) {
-                    await db.query(
-                      `UPDATE manual_watchlist
-                          SET status = 'EXITED', broker_status = 'exited', realized_pnl = $1, modified_at = NOW()
-                        WHERE id = $2 AND status <> 'EXITED'`,
-                      [String(pnl), pos.rowId]);
-                  }
-                } catch (e) { console.error('🧾 [SWING] exit placed but NOT recorded:', e.message); }
-                if (typeof app.pushToUser === 'function') app.pushToUser(pos.userId, { type: 'portfolio_updated', reason: 'swing_auto_exit', sym: pos.sym, orderId: oid, ts: Date.now() });
-              } else {
-                const why = String((r && (r.error || r.message)) || 'order not accepted');
-                if (attempt < 3) {
-                  console.warn(`🔁 [SWING] exit #${attempt} for ${pos.sym} failed (${why}) — retrying in 4s, position still OPEN at broker`);
-                  setTimeout(() => sendExit(attempt + 1).catch(() => {}), 4000);
-                } else {
-                  console.error(`🚨 [SWING] EXIT FAILED 3x for ${pos.sym} qty=${pos.qty} (${why}) — REAL POSITION STILL OPEN AT KOTAK, SQUAR OFF MANUALLY NOW`);
-                  try {
-                    await db.query(
-                      `INSERT INTO manual_watchlist
-                         (user_id, sym, token, target_price, qty, side, product, status,
-                          executed_at, broker_status, rej_reason, parent_id, note)
-                       VALUES ($1,$2,$3,$4,$5,'SELL',$6,'SKIPPED',NOW(),'rejected',$7,$8,$9)`,
-                      [pos.userId, kotSym(pos.sym), pos.token, xp.toFixed(2), pos.qty, prod,
-                       why.slice(0, 300), pos.rowId || null, `BTST|AUTO EXIT|FAILED|${pos.reason || 'SL'}`]);
-                  } catch (e) { /* non-fatal */ }
-                  if (typeof app.pushToUser === 'function') app.pushToUser(pos.userId, { type: 'portfolio_updated', reason: 'swing_auto_exit_failed', sym: pos.sym, error: why, ts: Date.now() });
-                }
-              }
-            }).catch(e => {
-              console.error(`🤖 [SWING] SELL error ${pos.sym} (attempt ${attempt}):`, e.message);
-              if (attempt < 3) setTimeout(() => sendExit(attempt + 1).catch(() => {}), 4000);
-            });
-          sendExit(1);
+          placeOrder(pos.userId, { sym: pos.sym, qty: pos.qty, side: 'SELL', price: 0, type: 'MKT', product: cfg?.productType || 'MTF' }).catch(console.error);
         }
       }
     }
   };
   app.processSwingTick = app.processBtstTick;
-
-  /* v9.3 — Angel autoTrader is removed from the app. server.js used to ask IT
-     for "which tokens am I holding" when building the depth-subscription list
-     (computeDepthList). The Kotak BTST engine now answers that instead, so open
-     positions keep getting depth — and it is the positions you actually hold. */
-  app.getSwingOpenTokens = () => [...swingPositions.values()]
-    .filter(p => p.status === 'open')
-    .map(p => String(p.token));
-
-  // v9.2: hand /api/trading/diag a snapshot of the armed engines (identities).
-  setSwingDiagProvider(() => [...activeTraders.entries()].map(([u, d]) => ({
-    userId: u,
-    setups: d.watchlist.length,
-    armedSetups: d.watchlist.filter(s => !s.triggered).length,
-    product: d.config?.productType || 'MTF',
-    budget: Number(d.config?.budget || 0),
-    qtyMissing: d.watchlist.filter(s => !(Number(s.qty) > 0)).length,
-    openPositions: [...swingPositions.keys()].filter(k => k.startsWith(u + '|')).length
-  })));
 
   // Same router on BOTH paths: /api/btst = aapka purana frontend bilkul as-is chalega,
   // /api/swing naya/optional. (Dono ek hi weekly pipeline par point karte hain.)

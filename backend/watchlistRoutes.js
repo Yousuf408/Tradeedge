@@ -41,6 +41,7 @@ import { placeOrder as placeKotakOrder, modifyOrder as modifyKotakOrder, getOrde
 import { calculateOrderMargin, getMargins, getHoldings, getPositions, KotakSessionExpiredError } from './brokers/kotak/Kotak_Portfolio.js';
 import { loginKotak, getKotakSession, logoutKotak } from './brokers/kotak/Kotak_Auth.js';
 import { makeMarginCache } from './marginCache.js';   // kotak_margin_cache read/write
+import { syncWebMargins } from './brokers/kotak/Kotak_MarginList.js';   // v7 step 5: Kotak public margin list
 import { getTradeMode } from './tradeMode.js';        // ONLY for the BTST page gate — watchlist never uses it
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
@@ -495,11 +496,12 @@ export function registerWatchlistRoutes(app, deps) {
       const want = Math.max(1, Math.min(Number(req.body?.limit) || RELOAD_MAX_ROWS, 1000));
       const { rows } = await db.query(`
         SELECT UPPER(w.sym) AS sym, MAX(w.token) AS token,
-               (ARRAY_AGG(w.price ORDER BY w.id DESC))[1] AS price
+               COALESCE((ARRAY_AGG(w.fill_price  ORDER BY w.id DESC))[1],
+                        (ARRAY_AGG(w.target_price ORDER BY w.id DESC))[1]) AS price   -- v7 fix: manual_watchlist has NO price column
           FROM manual_watchlist w
          WHERE w.user_id = $1
            AND w.status IN ('EXECUTED','OPEN','FILLED')
-           AND w.price > 0
+           AND COALESCE(w.fill_price, w.target_price) > 0
            AND UPPER(w.sym) !~ '^(NIFTY\s?50|BANKNIFTY|FINNIFTY|MIDCPNIFTY|SENSEX|INDIA\s?VIX)$'
            ${onlyNull ? "AND NOT EXISTS (SELECT 1 FROM kotak_margin_cache c\n                          WHERE UPPER(c.kotak_sym) = UPPER(w.sym) || '-EQ'\n                            AND c.mtf_leverage IS NOT NULL)" : ''}
          GROUP BY 1
@@ -536,6 +538,36 @@ export function registerWatchlistRoutes(app, deps) {
 
   router.get('/margin/reload/status', reloadAuth, (req, res) => {
     res.json({ success: true, ...marginReload, secs: marginReload.startedAt ? Math.round(((marginReload.finishedAt || Date.now()) - marginReload.startedAt) / 1000) : 0 });
+  });
+
+  // ─── 1c-2. SYNC FROM KOTAK WEBSITE (the real bulk path) ──────
+  // Kotak publishes its MTF list (scrip + leverage_multiple) on the public
+  // margin pages — no broker session, no API key. Watchlist page button:
+  // "🌐 Sync from Kotak website" → POST /api/watchlist/margin/sync-web
+  const webSync = { running: false, mode: '', pages: 0, parsed: 0, updated: 0, skipped: 0, startedAt: 0, finishedAt: 0, error: '' };
+  router.post('/margin/sync-web', reloadAuth, async (req, res) => {
+    try {
+      const internal = req.body?.internalKey && req.body.internalKey === RELOAD_INTERNAL_KEY;
+      if (!internal && getUser(req) !== 'admin') return res.status(403).json({ success: false, error: 'admin only' });
+      if (webSync.running) return res.json({ success: true, started: false, ...webSync });
+      const mode = String(req.body?.mode || 'MTF').toUpperCase();
+      const maxPages = Math.max(1, Math.min(Number(req.body?.maxPages) || 200, 400));
+      Object.assign(webSync, { running: true, mode, pages: 0, parsed: 0, updated: 0, skipped: 0, startedAt: Date.now(), finishedAt: 0, error: '' });
+      res.json({ success: true, started: true, mode });
+      (async () => {
+        try {
+          const r = await syncWebMargins({ mcache, product: mode, maxPages, log: (m) => console.log(String(m)) });
+          webSync.pages = r.pages; webSync.parsed = r.parsed; webSync.updated = r.inserted; webSync.skipped = r.skipped;
+          if (!r.inserted) webSync.error = 'nothing written — Kotak page exposes no NSE symbol for this list';
+          console.log(`🌐 [margin-sync-web] ${mode}: ${r.inserted}/${r.parsed} rows (${r.pages} pages)`);
+        } catch (e) {
+          webSync.error = e.message; console.error('[margin-sync-web]', e.message);
+        } finally { webSync.running = false; webSync.finishedAt = Date.now(); }
+      })();
+    } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+  });
+  router.get('/margin/sync-web/status', reloadAuth, (req, res) => {
+    res.json({ success: true, ...webSync, secs: webSync.startedAt ? Math.round(((webSync.finishedAt || Date.now()) - webSync.startedAt) / 1000) : 0 });
   });
 
   // ─── 1d. MTF LIST UPLOAD (the real bulk path) ────────────────

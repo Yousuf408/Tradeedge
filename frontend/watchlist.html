@@ -364,7 +364,8 @@
        border-radius: 10px; padding: 10px 12px; box-shadow: 0 6px 18px rgba(0,0,0,.12); font-size: 12px;">
     <div style="font-weight: 600; margin-bottom: 6px;">MTF margin cache</div>
     <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-      <button id="mtfReloadBtn" class="btn btn-ghost" style="margin: 0; font-size: 12px; padding: 6px 10px;">🔄 Reload from Kotak</button>
+      <button id="mtfSyncWebBtn" class="btn btn-primary" style="margin: 0; font-size: 12px; padding: 6px 10px;">🌐 Sync from Kotak website</button>
+      <button id="mtfReloadBtn" class="btn btn-ghost" style="margin: 0; font-size: 12px; padding: 6px 10px;">🔄 Reload selected</button>
       <label class="btn btn-ghost" style="margin: 0; font-size: 12px; padding: 6px 10px; cursor: pointer;">📄 Upload MTF CSV
         <input id="mtfCsvFile" type="file" accept=".csv,.txt" style="display: none;">
       </label>
@@ -393,6 +394,26 @@
         if (!j.running && poll) { clearInterval(poll); poll = null; }
       } catch (e) { say('status failed: ' + e.message); }
     }
+
+    async function syncStatus() {
+      try {
+        const r = await fetch('/api/watchlist/margin/sync-web/status', { headers: H() });
+        const j = await r.json();
+        say(`website sync: ${j.pages} pages · ${j.parsed} scrips · ${j.updated} saved · ${j.secs}s${j.running ? ' · running…' : ''}${j.error ? ' · ' + j.error : ''}`);
+        if (!j.running && webPoll) { clearInterval(webPoll); webPoll = null; }
+      } catch (e) { say('status failed: ' + e.message); }
+    }
+    let webPoll = null;
+    document.getElementById('mtfSyncWebBtn')?.addEventListener('click', async () => {
+      say('fetching Kotak MTF list (118 pages)…');
+      try {
+        const r = await fetch('/api/watchlist/margin/sync-web', { method: 'POST', headers: H(), body: JSON.stringify({ mode: 'MTF' }) });
+        const j = await r.json();
+        if (!j.success) return say('failed: ' + (j.error || r.status));
+        say(j.started ? 'syncing from kotakneo.com — ~1 min, do not close the page' : `already running: ${j.pages || 0} pages done`);
+        if (!webPoll) webPoll = setInterval(syncStatus, 4000);
+      } catch (e) { say('request failed: ' + e.message); }
+    });
 
     document.getElementById('mtfReloadBtn')?.addEventListener('click', async () => {
       say('starting sweep…');

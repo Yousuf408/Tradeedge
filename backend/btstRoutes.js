@@ -560,6 +560,9 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
     for (const [userId, data] of activeTraders.entries()) {
       const stock = data.watchlist.find(s => s.token === tk && !s.triggered);
       if (!stock) continue;
+      // v9.4: one setup's DB/network hiccup must not abort the tick for
+      // everybody else (and must never surface as an unhandled rejection).
+      try {
 
       const px = Number(price);
       if (!(px > 0)) continue;
@@ -635,9 +638,12 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
         console.warn(`⛔ [SWING] ${stock.sym}: no qty (Budget/size missing) -> skipped instead of trading 1 lot`);
         continue;
       }
-      stock.triggered = true; stock.state = 'TRIGGERED';
-
       // ── DEDUP (exactly the watchlist engine's guard) ────────────────
+      // v9.4: the setup is consumed ONLY once the order actually goes out.
+      // Before, `stock.triggered = true` sat ABOVE the dedup awaits — any
+      // transient DB blip (ETIMEDOUT/ECONNRESET) threw right there, the tick
+      // died AND the breakout was burned forever: price crossed, no order,
+      // no retry, no log. That is your exact symptom.
       // 1) memory lock = already triggered + live position in swingPositions
       if (swingPositions.has(pkey(userId, tk))) {
         stock.triggered = true;
@@ -649,28 +655,39 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
       // Dead rows (REJECTED/SKIPPED/CANCELLED/EXITED) retry block NAHI karti.
       // v9: auto_positions lock bhi (paper fills live wahan, manual_watchlist
       // me nahi) — restart ke baad duplicate paper position na bane.
-      const { rows: posDup } = await db.query(
-        `SELECT 1 FROM auto_positions
-          WHERE user_id = $1 AND token::text = $2 AND strategy = 'SWING'
-            AND status = 'open' LIMIT 1`,
-        [userId, tk]
-      );
-      if (posDup.length > 0) {
-        console.log(`⏭️ [SWING] ${stock.sym}: open position already tracked in auto_positions -> skipping duplicate entry`);
-        continue;
-      }
-      const product = (config.productType || 'MTF').toUpperCase();
-      const { rows: liveDup } = await db.query(
-        `SELECT id, status, order_id FROM manual_watchlist
-          WHERE user_id = $1 AND UPPER(sym) IN (UPPER($2), UPPER($2) || '-EQ') AND UPPER(side) = 'BUY'
-            AND product = $3
-            AND status IN ('PENDING','EXECUTING','EXECUTED','OPEN','FILLED')
-          ORDER BY created_at DESC LIMIT 1`,
-        [userId, stock.sym, product]
-      );
-      if (liveDup.length > 0) {
-        console.log(`⏭️ [SWING] ${stock.sym}: already LIVE (${liveDup[0].status}${liveDup[0].order_id ? ' #' + liveDup[0].order_id : ''}) as ${product} -> skipping duplicate entry`);
-        continue;
+      let product;
+      try {
+        const { rows: posDup } = await db.query(
+          `SELECT 1 FROM auto_positions
+            WHERE user_id = $1 AND token::text = $2 AND strategy = 'SWING'
+              AND status = 'open' LIMIT 1`,
+          [userId, tk]
+        );
+        if (posDup.length > 0) {
+          console.log(`⏭️ [SWING] ${stock.sym}: open position already tracked in auto_positions -> skipping duplicate entry`);
+          stock.triggered = true;
+          continue;
+        }
+        product = (config.productType || 'MTF').toUpperCase();
+        const { rows: liveDup } = await db.query(
+          `SELECT id, status, order_id FROM manual_watchlist
+            WHERE user_id = $1 AND UPPER(sym) IN (UPPER($2), UPPER($2) || '-EQ') AND UPPER(side) = 'BUY'
+              AND product = $3
+              AND status IN ('PENDING','EXECUTING','EXECUTED','OPEN','FILLED')
+            ORDER BY created_at DESC LIMIT 1`,
+          [userId, stock.sym, product]
+        );
+        if (liveDup.length > 0) {
+          console.log(`⏭️ [SWING] ${stock.sym}: already LIVE (${liveDup[0].status}${liveDup[0].order_id ? ' #' + liveDup[0].order_id : ''}) as ${product} -> skipping duplicate entry`);
+          stock.triggered = true;
+          continue;
+        }
+      } catch (dupErr) {
+        // v9.4: DB blip at dedup -> keep the memory lock (above) and TRADE.
+        // A duplicate could only bite after a hard restart + same-day re-arm,
+        // while burning the breakout was losing EVERY order during an outage.
+        product = (config.productType || 'MTF').toUpperCase();
+        console.warn(`🚨 [SWING] ${stock.sym}: dedup DB check failed (${dupErr.message}) -> memory-lock only, continuing`);
       }
       // ── ENTRY-TIME FRESH RE-CHECK (mode is LIVE here — toggle checked above) ──
       // Qty table ke cache se aayi thi. Market me actually kitna lagta hai, wo
@@ -688,6 +705,9 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
             const budget = Number(config.budget) > 0 ? Number(config.budget) : fm.perShare * finalQty;
             const fit = Math.floor(budget / fm.perShare);
             if (fit < 1) {
+              // Budget genuinely cannot fit 1 share at LIVE margin -> consume
+              // (v9.4: used to re-ask Kotak RMS on EVERY tick inside the window).
+              stock.triggered = true;
               console.warn(`⛔ [SWING] ${stock.sym}: fresh margin ₹${fm.perShare}/share > Budget ₹${budget} -> entry skipped`);
               continue;
             }
@@ -698,10 +718,22 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
               console.log(`✅ [SWING] ${stock.sym}: fresh margin ₹${fm.perShare}/share verified · qty ${finalQty}`);
             }
           } else {
-            console.warn(`⚠️ [SWING] ${stock.sym}: fresh margin nahi mila -> cached qty ${finalQty} pe entry`);
+            // v9.4 (LIVE RMS = source of truth): unverifiable margin = NO blind
+            // buy. checkMarginFresh itself already falls back to a <=1d cache
+            // row, so null here means BOTH Kotak RMS and fresh cache failed.
+            // Setup STAYS ARMED — retried at most once a minute while in window.
+            if (Date.now() - (stock.marginRetryAt || 0) > 60000) {
+              stock.marginRetryAt = Date.now();
+              console.warn(`⛔ [SWING] ${stock.sym}: margin unverifiable (Kotak RMS + fresh cache both failed) -> entry skipped, setup armed (recheck ~60s)`);
+            }
+            continue;
           }
         } catch (e) {
-          console.warn(`⚠️ [SWING] ${stock.sym}: fresh check failed (${e.message}) -> cached qty ${finalQty}`);
+          if (Date.now() - (stock.marginRetryAt || 0) > 60000) {
+            stock.marginRetryAt = Date.now();
+            console.warn(`⛔ [SWING] ${stock.sym}: fresh margin check threw (${e.message}) -> entry skipped, setup armed (recheck ~60s)`);
+          }
+          continue;
         }
       }
 
@@ -720,6 +752,7 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
         real: true      // v9.1: BTST engine only opens REAL positions (LIVE mode)
       };
 
+      stock.triggered = true; stock.state = 'TRIGGERED';  // v9.4: consumed HERE — every gate passed, order goes out now
       swingPositions.set(pkey(userId, tk), pos);
       savePos(db, pos);
 
@@ -765,6 +798,9 @@ export function registerSwingRoutes(app, db, getSectorRanks, deps = {}) {
           console.error(`🤖 [SWING] BUY failed ${stock.sym}:`, e.message);
           if (typeof app.pushToUser === 'function') app.pushToUser(userId, { type: 'portfolio_updated', reason: 'swing_auto_failed', sym: kSym, error: e.message, ts: Date.now() });
         });
+      } catch (tickErr) {
+        console.warn(`⚠️ [SWING] ${stock.sym || tk} tick aborted (${tickErr.message}) — setup left ARMED for the next tick`);
+      }
     }
 
     // trailing: swing holds days-weeks, so trail off the peak, not a fixed +4%

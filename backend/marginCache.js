@@ -170,6 +170,62 @@ export function makeMarginCache(db) {
     }
   }
 
+  // ── BULK WRITE (step 5) ─────────────────────────────────────────────
+  // One multi-row INSERT ... ON CONFLICT for rows coming from an external
+  // source (e.g. the Kotak MTF-eligible CSV you download from the website).
+  // MANUAL SAFETY: every leverage/eligibility column uses COALESCE(existing, new)
+  // -> an already-entered value is NEVER overwritten by the bulk file.
+  // margin_per_share / ref_price stay optional (per-share is derived as
+  // (price / leverage) * MARGIN_BUFFER in perShare()).
+  async function bulkUpsert(rows, product = 'MTF') {
+    const p = productOf(product);
+    const c = COLS[p];
+    if (!c) return { inserted: 0, skipped: 0 };
+    const clean = [];
+    for (const r of rows || []) {
+      const key = bareSym(r && r.sym);
+      if (!key) continue;
+      const lev = r.lev == null || r.lev === '' ? null : Number(r.lev);
+      const mps = r.marginPerShare == null || r.marginPerShare === '' ? null : Number(r.marginPerShare);
+      const rp  = r.refPrice == null || r.refPrice === '' ? null : Number(r.refPrice);
+      const el  = r.eligible === undefined ? true : !!r.eligible;
+      if (!(lev === null || lev > 0) || !(mps === null || mps > 0)) continue;
+      if (lev === null && mps === null) continue;              // nothing usable
+      clean.push({ key, lev: lev ?? null, mps: mps !== null && mps > 0 ? mps.toFixed(4) : null, rp: rp !== null && rp > 0 ? rp.toFixed(2) : null, el });
+    }
+    if (!clean.length) return { inserted: 0, skipped: (rows || []).length };
+    let inserted = 0, skipped = 0;
+    const CHUNK = 500;
+    for (let i = 0; i < clean.length; i += CHUNK) {
+      const part = clean.slice(i, i + CHUNK);
+      const vals = [], params = [];
+      part.forEach((r, j) => {
+        const a = j * 5;
+        vals.push(`($${a + 1}, $${a + 2}, $${a + 3}, $${a + 4}, $${a + 5})`);
+        params.push(r.key, `${r.key}-EQ`, r.lev, r.mps, r.el);
+      });
+      try {
+        const res = await db.query(`
+          INSERT INTO kotak_margin_cache (sym, kotak_sym, ${c.lev}, ${c.mps}, ${c.el})
+          VALUES ${vals.join(', ')}
+          ON CONFLICT (sym) DO UPDATE SET
+            ${c.lev} = COALESCE(kotak_margin_cache.${c.lev}, EXCLUDED.${c.lev}),
+            ${c.mps} = COALESCE(kotak_margin_cache.${c.mps}, EXCLUDED.${c.mps}),
+            ${c.el}  = COALESCE(kotak_margin_cache.${c.el},  EXCLUDED.${c.el}),
+            ${c.ts}  = CASE WHEN EXCLUDED.${c.lev} IS NOT NULL OR EXCLUDED.${c.mps} IS NOT NULL
+                            THEN NOW() ELSE kotak_margin_cache.${c.ts} END,
+            updated_at = NOW()`,
+          params);
+        inserted += res.rowCount || part.length;
+      } catch (e) {
+        skipped += part.length;
+        console.error(`[margin-cache] bulkUpsert chunk ${i}:`, e.message);
+      }
+    }
+    console.log(`🧾 [margin-cache] BULK ${p}: ${inserted} rows written, ${skipped} skipped (manual values preserved)`);
+    return { inserted, skipped };
+  }
+
   // Last error / ineligible reason bhi note kar sakte ho (debug ke liye)
   async function markError(sym, product, msg) {
     const p = productOf(product), c = COLS[p], key = bareSym(sym);
@@ -181,5 +237,5 @@ export function makeMarginCache(db) {
     ).catch(() => {});
   }
 
-  return { read, readBatch, perShare, upsert, markError, bareSym, kotakSym, CACHE_MAX_AGE_DAYS, MARGIN_BUFFER };
+  return { read, readBatch, perShare, upsert, bulkUpsert, markError, bareSym, kotakSym, CACHE_MAX_AGE_DAYS, MARGIN_BUFFER };
 }

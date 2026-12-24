@@ -148,17 +148,11 @@ function ddMove(step) {
 function ddPick(i) {
   const st = ddMatches[i];
   if (!st || !ddInput) return;
-  const changed = ddInput.value !== st.sym;
   ddInput.value = st.sym;          // exact symbol → allStocks.find(...) keeps working
   ddClose();
-  if (changed) {
-    ddSuppressChange = true;       // blur() ke native 'change' ko kha jao (double-fire fix)
-    ddInput.blur();
-    setTimeout(() => { ddSuppressChange = false; }, 0);  // flag kabhi stuck na ho
-    scheduleMarginCheck(80);       // pick pe EXACTLY EK margin call
-  } else {
-    ddInput.blur();
-  }
+  ddInput.blur();
+  // keep the existing margin flow alive: checkMargin is bound to 'change'
+  try { ddInput.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
 }
 
 function initStockSearch() {
@@ -324,54 +318,18 @@ function renderMarginBox(json) {
   if (json.retry) marginRetryTimer = setTimeout(checkMargin, 5000);
 }
 
-/* ── ANTI-HAMMER GUARDS (2026-12-24) ─────────────────────────────────
-   Search box = wSym, isliye har keystroke / pick pe ek REAL Kotak RMS
-   call jaati thi (aur ddPick ka synthetic change + blur ka native change
-   = pick pe 2 calls). Ab:
-     • debounce 400ms           -> typing ke pause pe sirf EK call
-     • in-flight + queued flag  -> do concurrent Kotak calls kabhi nahi
-     • identical-request dedupe -> same sym|qty|price|product|side = 0 call
-     • useCache:true            -> repeats kotak_margin_cache se (0 Kotak
-                                   call), stale row server background me
-                                   refresh kar leta hai
-   ──────────────────────────────────────────────────────────────────── */
-let marginTimer = null;
-let marginInflight = false;
-let marginQueued = false;
-let marginLastKey = '';
-let ddSuppressChange = false;   // blur ke native 'change' ko kha jaata hai
-
-function marginRequestKey(sym, qty, ltp, product, side) {
-  return [sym, qty, Number(ltp || 0).toFixed(2), product, side].join('|');
-}
-
-function scheduleMarginCheck(delay = 400) {
-  clearTimeout(marginTimer);
-  marginTimer = setTimeout(runMarginCheck, delay);
-}
-
-// purana naam retained — saare existing bindings / retry timers isi ko call karte hain
-function checkMargin() { scheduleMarginCheck(); }
-
-async function runMarginCheck() {
-  if (marginInflight) { marginQueued = true; return; }
-
+async function checkMargin() {
   const symInput = $('wSym').value.trim();
   const qty = $('wQty').value;
   const product = $('wProduct').value;
-
-  if (!symInput || !qty) { $('marginInfo').style.display = 'none'; marginLastKey = ''; return; }
-
+  
+  if (!symInput || !qty) { $('marginInfo').style.display = 'none'; return; }
+  
   const stock = allStocks.find(s => s.sym === symInput);
-  if (!stock) { $('marginInfo').style.display = 'none'; marginLastKey = ''; return; }
+  if (!stock) { $('marginInfo').style.display = 'none'; return; }
 
   const currentLtp = livePrices[stock.token] || lastSeenPrices[stock.token] || $('wPrice').value || 100;
-  const sym = stock.sym.includes('-') ? stock.sym : `${stock.sym}-EQ`;
-  const key = marginRequestKey(sym, qty, currentLtp, product, $('wType').value);
-  if (key === marginLastKey) return;        // kuch nahi badla -> zero calls
-  marginLastKey = key;
 
-  marginInflight = true;
   try {
     const res = await fetch(`${API}/api/watchlist/margin`, {
       method: 'POST',
@@ -379,29 +337,25 @@ async function runMarginCheck() {
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + getToken()
       },
-      body: JSON.stringify({
-        sym, qty, ltp: currentLtp, product, side: $('wType').value,
-        useCache: true                      // cache-first: repeat = 0 Kotak call
+      body: JSON.stringify({ 
+        sym: stock.sym.includes('-') ? stock.sym : `${stock.sym}-EQ`, 
+        qty: qty, 
+        ltp: currentLtp, 
+        product: product,
+        side: $('wType').value
       })
     });
-
+    
     const json = await res.json();
     renderMarginBox(json);
     if (!json.success && json.error) console.warn('Real margin unavailable (auto-retry):', json.error);
   } catch (err) {
     console.error('Margin check failed:', err);
-    marginLastKey = '';                     // network error -> same values retry ho sakein
-  } finally {
-    marginInflight = false;
-    if (marginQueued) { marginQueued = false; scheduleMarginCheck(150); }
   }
 }
 
 // Attach listeners to recalculate margin when you change inputs
-$('wSym').addEventListener('change', () => {
-  if (ddSuppressChange) { ddSuppressChange = false; return; }  // ddPick ne already schedule kiya
-  checkMargin();
-});
+$('wSym').addEventListener('change', checkMargin);
 $('wQty').addEventListener('input', checkMargin);
 $('wProduct').addEventListener('change', checkMargin);
 $('wPrice').addEventListener('input', checkMargin);
@@ -503,7 +457,6 @@ function openEdit(id) {
   $('eTotal').innerText = inr2(row.total_value);
   $('eWarn').style.display = 'none';
   $('editModal').style.display = 'flex';
-  editMarginLastKey = '';   // modal khulte hi pehla preview hamesha chale
   previewEditMargin();
 }
 
@@ -513,7 +466,6 @@ function closeEdit() {
 }
 
 let editMarginTimer = null;
-let editMarginLastKey = '';      // anti-hammer: same values = no repeat call
 function previewEditMargin() {
   clearTimeout(editMarginTimer);
   editMarginTimer = setTimeout(async () => {
@@ -521,14 +473,11 @@ function previewEditMargin() {
     if (!row) return;
     const qty = $('eQty').value || row.qty;
     const price = $('ePrice').value || row.target_price;
-    const key = [editingId, qty, Number(price || 0).toFixed(2), $('eProduct').value, $('eSide').value].join('|');
-    if (key === editMarginLastKey) return;   // kuch nahi badla -> zero calls
-    editMarginLastKey = key;
     try {
       const res = await fetch(`${API}/api/watchlist/margin`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
-        body: JSON.stringify({ sym: row.sym, qty, ltp: price, product: $('eProduct').value, side: $('eSide').value, useCache: true })
+        body: JSON.stringify({ sym: row.sym, qty, ltp: price, product: $('eProduct').value, side: $('eSide').value })
       });
       const json = await res.json();
       if (!json.success) {

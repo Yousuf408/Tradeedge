@@ -280,34 +280,73 @@ async function loadWatchlist() {
 }
 
 // ─── 3. CALCULATE MARGIN (Dynamic from Kotak) ─────────────
+// v6: debounced + deduped + capped-retry margin strip.
+//   WHY: the old code fired /api/watchlist/margin on EVERY keystroke
+//   ('input' on qty/price) and, on failure, re-fired forever every 5s. One
+//   symbol therefore produced 5-10 Kotak RMS calls (server-log spam), raced
+//   stale responses against fresh ones (panel flickered between values and
+//   ERR), and sent nonsense ltp values while typing (₹1 → ₹13 → ₹130 …)
+//   which Kotak RMS rejects → "blank / never shows" margin box.
+//   Now: 450ms debounce, identical-payload dedup, out-of-order response
+//   guard, max 3 retries (5s/10s/20s) until the next input change.
 let marginRetryTimer = null;
+let marginDebounceTimer = null;
+let marginAttempts = 0;      // consecutive failed auto-retries (reset on input)
+let marginSeq = 0;           // stale-response guard
+let lastMarginKey = '';      // dedupes double 'change' (dropdown pick fires blur-change + dispatched change)
+let lastMarginKeyAt = 0;
+
+function scheduleMarginCheck(delay = 450) {
+  clearTimeout(marginDebounceTimer);
+  clearTimeout(marginRetryTimer);     // a fresh input supersedes any pending auto-retry
+  marginAttempts = 0;
+  marginDebounceTimer = setTimeout(checkMargin, delay);
+}
+
+const stripSuffix = s => String(s || '').toUpperCase().replace(/[-. ](EQ|BZ|BE|SM|ST)$/g, '').trim();
+
+// Case-insensitive + suffix-tolerant lookup. The old exact `s.sym === symInput`
+// failed on lower-case typing / a failed /api/stocks/all load and silently
+// HID the whole margin box ("some times it will not show anything").
+function resolveStock(symRaw) {
+  const typed = String(symRaw || '').trim().toUpperCase();
+  const bare = stripSuffix(typed);
+  if (!bare) return null;
+  return allStocks.find(x => String(x.sym).toUpperCase() === typed)
+      || allStocks.find(x => stripSuffix(x.sym) === bare)
+      || null;
+}
 
 function renderMarginBox(json) {
   clearTimeout(marginRetryTimer);
+  const src = $('mSrc');
 
-  if (json.success && json.source === 'kotak') {
+  if (json.success && (json.source === 'kotak' || json.source === 'cache')) {
     $('marginInfo').style.display = 'flex';
-    $('mLev').innerText = json.leverage;
-    $('mUser').innerText = inr2(json.userMargin);
-    $('mBroker').innerText = inr2(json.brokerMargin);
-    $('mTotal').innerText = inr2(json.totalValue);
-    $('mAvail').innerText = inr2(json.availableBalance);
+    $('mLev').innerText = json.leverage || '—';
+    $('mUser').innerText = json.userMargin != null ? inr2(json.userMargin) : '—';
+    $('mBroker').innerText = json.brokerMargin != null ? inr2(json.brokerMargin) : '—';
+    $('mTotal').innerText = json.totalValue != null ? inr2(json.totalValue) : '—';
+    $('mAvail').innerText = json.availableBalance != null ? inr2(json.availableBalance) : '—';
 
-    const src = $('mSrc');
-    src.innerText = 'LIVE'; src.className = 'badge b-executed';
-
-    if (Number(json.availableBalance) > 0 && Number(json.availableBalance) < Number(json.userMargin)) {
-      $('mAvail').style.color = 'var(--danger)';
+    if (json.source === 'kotak') {
+      src.innerText = 'LIVE'; src.className = 'badge b-executed';
+      src.title = 'Live Kotak RMS margin';
     } else {
-      $('mAvail').style.color = 'var(--success)';
+      src.innerText = 'CACHE'; src.className = 'badge b-open';
+      src.title = `kotak_margin_cache (${json.cacheHow || 'db'}, ${json.cacheAgeDays ?? '?'}d old) — instant answer, live check running in background`;
     }
+
+    const avail = Number(json.availableBalance);
+    $('mAvail').style.color = (isFinite(avail) && avail > 0 && avail < Number(json.userMargin))
+      ? 'var(--danger)' : 'var(--success)';
     return;
   }
 
-  // ❌ No real margin → honest error state + auto retry
+  // ❌ No real margin → honest error state + CAPPED auto retry (5s → 10s → 20s, stop)
   $('marginInfo').style.display = 'flex';
-  const src = $('mSrc');
   src.innerText = 'ERR'; src.className = 'badge b-rejected';
+  src.title = json.error || 'margin unavailable';
   $('mLev').innerText = '—';
   $('mUser').innerText = '—';
   $('mBroker').innerText = '—';
@@ -315,21 +354,50 @@ function renderMarginBox(json) {
   $('mAvail').innerText = '—';
   $('mAvail').style.color = 'var(--text-muted)';
   console.warn('Real margin unavailable:', json.error || json.source);
-  if (json.retry) marginRetryTimer = setTimeout(checkMargin, 5000);
+  if (json.retry && marginAttempts < 3) {
+    marginAttempts += 1;
+    marginRetryTimer = setTimeout(checkMargin, 5000 * Math.pow(2, marginAttempts - 1));
+  }
 }
 
-async function checkMargin() {
-  const symInput = $('wSym').value.trim();
-  const qty = $('wQty').value;
+async function checkMargin(forceLive = false) {
+  clearTimeout(marginDebounceTimer);
+  const raw = $('wSym').value.trim();
+  const qty = Number($('wQty').value);
   const product = $('wProduct').value;
-  
-  if (!symInput || !qty) { $('marginInfo').style.display = 'none'; return; }
-  
-  const stock = allStocks.find(s => s.sym === symInput);
-  if (!stock) { $('marginInfo').style.display = 'none'; return; }
 
-  const currentLtp = livePrices[stock.token] || lastSeenPrices[stock.token] || $('wPrice').value || 100;
+  if (!raw || !(qty > 0)) { $('marginInfo').style.display = 'none'; return; }
 
+  // Margin no longer depends on allStocks membership — the backend resolves
+  // the Kotak token from its own scrip master. allStocks is only needed for
+  // the WS token (live LTP). If the universe failed to load at boot, retry it.
+  const stock = resolveStock(raw);
+  if (!stock && !allStocks.length) loadStockList();
+
+  const sym = stock
+    ? (stock.sym.includes('-') ? stock.sym : `${stock.sym}-EQ`)
+    : `${stripSuffix(raw)}-EQ`;
+
+  // Real LTP only. Do NOT fabricate ₹100 when the feed has no tick — that
+  // produced wrong margins and guaranteed ERRs for catalog (dyn:true) scrips.
+  const ltp = Number((stock && (livePrices[stock.token] || lastSeenPrices[stock.token]))
+                  || $('wPrice').value || 0);
+
+  if (!(ltp > 0)) {
+    $('marginInfo').style.display = 'flex';
+    $('mSrc').innerText = 'WAIT'; $('mSrc').className = 'badge b-pending';
+    $('mSrc').title = 'Waiting for a live LTP — type the Trigger Price to size at your own level';
+    ['mLev', 'mUser', 'mBroker', 'mAvail'].forEach(id => { $(id).innerText = '—'; });
+    $('mTotal').innerText = '—';
+    return;
+  }
+
+  // Dedup identical asks (double change events, retry re-fires) → 1 network call.
+  const key = `${sym}|${qty}|${ltp}|${product}|${$('wType').value}|${forceLive ? 'L' : ''}`;
+  if (key === lastMarginKey && Date.now() - lastMarginKeyAt < 4000) return;
+  lastMarginKey = key; lastMarginKeyAt = Date.now();
+
+  const seq = ++marginSeq;   // a late response for an OLD ask must not overwrite a NEWER one
   try {
     const res = await fetch(`${API}/api/watchlist/margin`, {
       method: 'POST',
@@ -337,29 +405,28 @@ async function checkMargin() {
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + getToken()
       },
-      body: JSON.stringify({ 
-        sym: stock.sym.includes('-') ? stock.sym : `${stock.sym}-EQ`, 
-        qty: qty, 
-        ltp: currentLtp, 
-        product: product,
-        side: $('wType').value
-      })
+      body: JSON.stringify({ sym, qty, ltp, product, side: $('wType').value, live: forceLive || undefined })
     });
-    
     const json = await res.json();
+    if (seq !== marginSeq) return;
     renderMarginBox(json);
-    if (!json.success && json.error) console.warn('Real margin unavailable (auto-retry):', json.error);
   } catch (err) {
+    if (seq !== marginSeq) return;
     console.error('Margin check failed:', err);
+    renderMarginBox({ success: false, source: 'network', retry: true, error: err.message, totalValue: qty * ltp });
   }
 }
 
-// Attach listeners to recalculate margin when you change inputs
-$('wSym').addEventListener('change', checkMargin);
-$('wQty').addEventListener('input', checkMargin);
-$('wProduct').addEventListener('change', checkMargin);
-$('wPrice').addEventListener('input', checkMargin);
-$('wType').addEventListener('change', checkMargin);
+// Inputs: ALWAYS debounced — never bind checkMargin to raw keystrokes
+$('wSym').addEventListener('change', () => scheduleMarginCheck());
+$('wQty').addEventListener('input', () => scheduleMarginCheck());
+$('wProduct').addEventListener('change', () => scheduleMarginCheck());
+$('wPrice').addEventListener('input', () => scheduleMarginCheck());
+$('wType').addEventListener('change', () => scheduleMarginCheck());
+
+// Click the badge to force a LIVE Kotak RMS call (bypasses the cache path)
+$('mSrc').style.cursor = 'pointer';
+$('mSrc').addEventListener('click', () => { marginAttempts = 0; checkMargin(true); });
 
 // ─── 4. ADD NEW ORDER ─────────────────────────────────────
 async function addOrder() {
@@ -375,9 +442,13 @@ async function addOrder() {
     return;
   }
 
-  const stock = allStocks.find(s => s.sym === symInput);
+  // v6: tolerant lookup (was exact `s.sym === symInput` — typed lower-case or
+  // a not-yet-loaded universe made valid symbols "Invalid Symbol")
+  const stock = resolveStock(symInput);
   if (!stock) {
-    alert('Invalid Symbol. Please select a stock from the dropdown list.');
+    alert(allStocks.length
+      ? 'Invalid Symbol. Please select a stock from the dropdown list.'
+      : 'Stock list is still loading — try again in a moment.');
     return;
   }
 

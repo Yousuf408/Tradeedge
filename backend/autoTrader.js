@@ -1,3 +1,16 @@
+/* ═══════════════════════════════════════════════════════════════════════════
+   ⛔ v9.3 (2026-12-24) — DEPRECATED / DISCONNECTED — Angel autoTrader
+   ---------------------------------------------------------------------------
+   server.js no longer imports this file: the tick handlers no longer call
+   onTickPos(), initAutoTrader()/loadOpenPositions() were removed from boot, and
+   computeDepthList() now takes open positions from the Kotak BTST engine
+   (app.getSwingOpenTokens, registered in btstRoutes.js).
+   Why: a 4th per-tick consumer writing auto_positions (strategy='swing') that
+   no page reads, plus Angel quote/order calls that keep failing — DB pool
+   exhaustion, 'fetch failed', '[BS] retry' spam and '[PAPER] SELL (Exit)' noise.
+   The guards below keep it dead even if somebody re-wires an import.
+   Kotak execution lives in: btstRoutes.js (BTST/SWING) and watchlistRoutes.js.
+   ═══════════════════════════════════════════════════════════════════════════ */
 /* ============================================================
    autoTrader.js — v6.2 (Swing Trading Engine)
    - v9: global env AUTO_TRADE removed — per-user LIVE toggle (tradeMode.js)
@@ -34,6 +47,10 @@ const todayIST = () => getIST().toISOString().split('T')[0];
 const pkey = (userId, token, side) => `${userId}|${token}|${side}`;
 
 export function initAutoTrader(deps) {
+  // ⛔ v9.3: intentionally disabled — see the file header. Do not re-enable
+  // without removing the Kotak engines' duplicate work first.
+  console.log('⛔ [autoTrader] DISABLED since v9.3 — Angel engine not started (Kotak only).');
+  if (!process.env.ALLOW_AUTO_TRADER_LEGACY) return;
   db = deps.db;
   getJwt = deps.getJwt;
   apiKey = deps.apiKey;
@@ -247,6 +264,8 @@ async function placeEntries(tk, o, ltp) {
    MAIN TICK HANDLER
    ============================================================ */
 export function onTickPos(token, ltp) {
+  // ⛔ v9.3: dead — server.js no longer routes ticks here (see file header).
+  if (!process.env.ALLOW_AUTO_TRADER_LEGACY) return;
   const tk = String(token);
   swingOnTick(tk, ltp);
 
@@ -320,6 +339,7 @@ async function savePos(p) {
 }
 
 export async function loadOpenPositions(date, userId) {
+  if (!process.env.ALLOW_AUTO_TRADER_LEGACY) return;   // ⛔ v9.3: dead
   if (!db) return;
   try {
     // 🆕 Date filter hataya taaki kal ke Open trades aaj bhi load hon

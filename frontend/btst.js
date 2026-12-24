@@ -21,16 +21,46 @@ const getToken = () => {
   return '';
 };
 
-// Extracts just the username string, preventing duplicate orders
-const getUserId = () => {
-  let uid = localStorage.getItem('ta_user') || localStorage.getItem('username') || 'admin';
+/* Extracts just the username string, preventing duplicate orders.
+   v9.2 — the server trusts the JWT, and so must this page. This used to return
+   'admin' whenever localStorage had no ta_user (fresh browser, cleared storage,
+   storage partitioning inside the iframe). The BTST engine then armed as
+   "admin" and read users.trade_mode of the admin row, while the LIVE toggle was
+   saved on YOUR row -> log: "LIVE toggle OFF" forever, no order at the broker.
+   Order of resolution now: parent window -> localStorage -> decoded JWT. */
+function usernameFromJwt(t) {
   try {
-    if (uid.startsWith('{')) {
-      const parsed = JSON.parse(uid);
-      uid = parsed.username || parsed.id || 'admin';
-    }
+    if (!t || t.split('.').length < 2) return '';
+    const b = t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b + '='.repeat((4 - b.length % 4) % 4);
+    const json = decodeURIComponent(escape(atob(padded)));
+    const p = JSON.parse(json);
+    return String(p.username || p.name || '').trim();
+  } catch (e) { return ''; }
+}
+
+const getUserId = () => {
+  // 1) parent frame keeps the logged-in user object (this page is an iframe)
+  try {
+    const pu = window.parent?.currentUser;
+    if (pu && (pu.username || pu.name)) return String(pu.username || pu.name);
   } catch (e) {}
-  return uid;
+
+  // 2) this frame's localStorage
+  let uid = '';
+  try {
+    uid = localStorage.getItem('ta_user') || localStorage.getItem('username') || '';
+    if (uid.startsWith('{')) { const parsed = JSON.parse(uid); uid = parsed.username || parsed.id || ''; }
+  } catch (e) {}
+  if (uid) return String(uid);
+
+  // 3) the token itself — same identity the server uses for the LIVE toggle
+  const fromJwt = usernameFromJwt(getToken());
+  if (fromJwt) return fromJwt;
+
+  // 4) last resort (and say so loudly — no more silent 'admin')
+  console.warn('⚠️ getUserId(): no username in localStorage or token — BTST will arm as "admin" and will NOT see your LIVE toggle');
+  return 'admin';
 };
 
 const $ = id => document.getElementById(id);
@@ -575,9 +605,11 @@ function entryCell(d) {
   const key = String(d.sym || '').toUpperCase().replace(/-EQ$/, '');
   const e = todayEntries[key];
   if (e && (e.status === 'EXECUTED' || e.status === 'OPEN' || e.status === 'FILLED')) {
-    return e.order_id === 'PAPER'
-      ? `<span class="chip-entry chip-warn">📝 Paper</span>`
-      : `<span class="chip-entry chip-ok">✅ #${e.order_id}</span>`;
+    // v9.2: the swing engine writes the same rows as the manual button, tagged
+    // |AUTO in the note — so you can see which fills came from the engine.
+    const isAuto = String(e.note || '').includes('|AUTO');
+    if (e.order_id === 'PAPER') return `<span class="chip-entry chip-warn">📝 Paper${isAuto ? ' · auto' : ''}</span>`;
+    return `<span class="chip-entry chip-ok" title="${isAuto ? 'Auto entry by the BTST engine' : 'Manual BTST entry'} · qty ${e.qty || '—'}">✅ #${e.order_id}${isAuto ? ' · auto' : ''}</span>`;
   }
   if (e && e.status === 'PENDING') {
     // v7: BTST entry price above LTP is queued as a STOP (never sent as AMO)
@@ -737,7 +769,14 @@ async function loadTradeMode() {
       headers: { Authorization: 'Bearer ' + getToken() }
     });
     const json = await res.json();
-    if (json.success) setModeUI(json.mode);
+    if (json.success) {
+      setModeUI(json.mode);
+      // v9.2: the whole bug class was "UI says LIVE, engine says OFF". Surface it.
+      if (json.identity && json.identity !== getUserId()) {
+        console.warn(`⚠️ LIVE toggle belongs to "${json.identity}" but this page arms the engine as "${getUserId()}"`);
+        toast(`⚠️ Toggle is saved for "${json.identity}" but this page trades as "${getUserId()}" — reload after login`, 'bad', 9000);
+      }
+    }
   } catch (e) { console.warn('trade mode load failed:', e.message); }
 }
 
@@ -763,7 +802,7 @@ async function postMode(mode) {
     if (json.success) {
       setModeUI(json.mode);
       if (json.mode === 'LIVE')
-        toast('🔴 LIVE — next confirmed breakouts go to Kotak Neo as REAL orders', 'warn', 6000);
+        toast(`🔴 LIVE for "${json.savedFor || getUserId()}" — next confirmed breakouts go to Kotak Neo as REAL orders`, 'warn', 6000);
       else
         toast('⏸️ MONITOR — breakouts tracked, NO orders will be placed', 'ok', 5000);
       return true;
@@ -965,7 +1004,7 @@ function openEntryModal(token) {
   $('mQty').value = qty;
   $('mPrice').value = price || '';
   $('mProduct').value = product;
-  $('mMode').textContent = tradeMode === 'LIVE' ? '💸 REAL · Kotak' : '⏸️ OFF · no trade';
+  $('mMode').textContent = (tradeMode === 'LIVE' ? '💸 REAL · Kotak' : '⏸️ OFF · no trade') + ' · ' + getUserId();
   $('mReset').style.visibility = (o.budget > 0 || o.qty > 0) ? 'visible' : 'hidden';
   $('mWarn').textContent = isQueued
     ? `🛑 Already queued at ₹${Number(queued.target_price).toFixed(2)} × ${queued.qty} (${queued.product}) — saving UPDATES this row, it does not place a second order.`

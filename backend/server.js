@@ -57,9 +57,12 @@ import { initDynFeed, addDynamicTokens, restoreDynamicTokens, getDynStats, noteD
 import { startDepthWS, resubscribeDepth, getDepthStatus } from './brokers/angelone/Angel_Depth.js';
 import * as AngelDepth from './brokers/angelone/Angel_Depth.js';
 
-import {
-  initAutoTrader, onTickPos, loadOpenPositions, getPositions, getPositionDate
-} from './autoTrader.js';
+/* v9.3 (2026-12-24) — the legacy Angel autoTrader is REMOVED from the app.
+   It was a 4th per-tick consumer, it wrote auto_positions rows nobody reads
+   (strategy='swing'), and it hammered apiconnect.angelone.in (the '[BS] retry',
+   'fetch failed' and '🤖 [PAPER] SELL (Exit)' log spam). Kotak (watchlistRoutes
+   + btstRoutes) is the only execution path now. backend/autoTrader.js is kept
+   on disk as dead reference code and is self-disabled (see its header). */
 
 import { registerAdminRoutes } from './admin.js';
 import { registerBtstRoutes } from './btstRoutes.js'; 
@@ -866,7 +869,7 @@ function handleTick(token, ltp, tickMs, extra) {
     setCachedLTP(token, ltp);
     broadcastLTP(token, ltp);
     lastLtpAt.set(tk, Date.now());
-    onTickPos(token, ltp);
+    // v9.3: onTickPos (Angel autoTrader) removed
     if (app.processWatchlistTick) app.processWatchlistTick(token, ltp);
     return;
   }
@@ -901,7 +904,7 @@ function handleTick(token, ltp, tickMs, extra) {
   setCachedLTP(token, ltp);
   broadcastLTP(token, ltp);
   lastLtpAt.set(String(token), Date.now());
-  onTickPos(token, ltp);
+  // v9.3: onTickPos (Angel autoTrader) removed — one less consumer per tick
   
   // Send tick to BTST Engine
   if (app.processBtstTick) app.processBtstTick(token, ltp); 
@@ -1017,9 +1020,9 @@ function computeDepthList() {
   }).sort((a, b) => b.chg - a.chg);
   const set = new Set(scored.slice(0, 300).map(x => x.t));
   for (const t of chipList.keys()) set.add(String(t));
-  for (const p of getPositions()) {
-    if (p.status === 'open') set.add(String(p.token));
-  }
+  // v9.3: Angel autoTrader gone — open-position depth now follows the Kotak
+  // BTST/SWING positions (registered by btstRoutes.registerSwingRoutes).
+  for (const t of (app.getSwingOpenTokens ? app.getSwingOpenTokens() : [])) set.add(String(t));
   const cap = depthRestarts >= 3 ? 150 : (depthRestarts >= 1 ? 250 : 330);
   return [...set].slice(0, cap);
 }
@@ -1263,7 +1266,7 @@ app.get('/api/auto/positions', auth, async (req, res) => {
       [date, uid]
     );
      
-    const live = getPositions(uid);
+    const live = [];   // v9.3: Angel autoTrader removed — rows come from auto_positions only
     const out = rows.map(r => {
       const lp = live.find(p => p.token === String(r.token) && p.side === r.side);
       const ltp = getCachedLTP(String(r.token)) ?? bsCache.get(String(r.token))?.ltp ?? null;
@@ -2294,6 +2297,7 @@ async function autoFetchBS({ volumeOnly = false, silent = false } = {}) {
   finally { bsRunning = false; }
 }
 
+// v9.3: unused since the Angel autoTrader was removed (kept so nothing else breaks).
 async function buildAutoUsers() {
   const { rows: dbUsers } = await db.query(`SELECT id, username, side_mode FROM users`);
   const users = dbUsers.map(dbU => {
@@ -2671,28 +2675,11 @@ app.listen(PORT, async () => {
     }
   } catch(e) { console.log('Indices Quote fetch failed', e.message); }
 
-  initAutoTrader({
-    db,
-    getJwt: getJwtREST,
-    apiKey: process.env.ANGEL_API_KEY,
-    clientCode: process.env.ANGEL_CLIENT_ID,
-    symByToken: SYM_BY_TOKEN,
-    getLtp: getCachedLTP,
-    getLeverage: (broker, token) => getLeverage(broker, token),
-    perTrade: Number(process.env.AUTO_PER_TRADE || 25000),
-    getDayOpen: (t) => bsCache.get(String(t))?.dayOpen ?? null,
-    getUsers: buildAutoUsers,
-    getTradeMode: (uid) => getTradeMode(uid),   // v9: per-user LIVE toggle (replaces AUTO_TRADE env)
-       getRvol: (t) => {
-      const tk = String(t);
-      const cum = lastWsVolume.get(tk) ?? bsCache.get(tk)?.volume ?? null;
-      const avg = avgVolume5D.get(tk) || 0;
-      return (cum != null && avg > 0) ? +(cum / avg).toFixed(2) : null;
-    },
-     
-    getPrevClose: (t) => prevCloseCache.get(String(t)) ?? null   // ← ADDED: v5.1 requires this
-  });
-  await loadOpenPositions(getIST().toISOString().split('T')[0]);
+  /* v9.3 — initAutoTrader(...) + loadOpenPositions(...) removed.
+     The Angel engine it started (per-user paper/live entries, +4% target, trailing
+     exits, the daily 09:00 swing-data reload) no longer runs, and it no longer
+     occupies DB pool connections or Angel API quota on every tick.
+     Everything below (WS closes / VWAP bootstrapping) is unchanged. */
   
   await loadTodayWSClosesFromDB();
 

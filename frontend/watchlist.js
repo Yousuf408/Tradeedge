@@ -300,7 +300,7 @@ function scheduleMarginCheck(delay = 450) {
   clearTimeout(marginDebounceTimer);
   clearTimeout(marginRetryTimer);     // a fresh input supersedes any pending auto-retry
   marginAttempts = 0;
-  marginDebounceTimer = setTimeout(checkMargin, delay);
+  marginDebounceTimer = setTimeout(() => checkMargin(), delay); // () => important: raw ref would pass timer-id as forceLive
 }
 
 const stripSuffix = s => String(s || '').toUpperCase().replace(/[-. ](EQ|BZ|BE|SM|ST)$/g, '').trim();
@@ -356,7 +356,7 @@ function renderMarginBox(json) {
   console.warn('Real margin unavailable:', json.error || json.source);
   if (json.retry && marginAttempts < 3) {
     marginAttempts += 1;
-    marginRetryTimer = setTimeout(checkMargin, 5000 * Math.pow(2, marginAttempts - 1));
+    marginRetryTimer = setTimeout(() => checkMargin(), 5000 * Math.pow(2, marginAttempts - 1));
   }
 }
 

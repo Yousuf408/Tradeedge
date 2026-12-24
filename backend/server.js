@@ -64,7 +64,6 @@ import {
 import { registerAdminRoutes } from './admin.js';
 import { registerBtstRoutes } from './btstRoutes.js'; 
 import { registerWatchlistRoutes } from './watchlistRoutes.js'; // <-- ADD THIS
-import { registerIntradayRoutes } from './intradayRoutes.js'; // ⚡ EMA10 Intraday Screener
 import { ensureTradeModeColumn, registerTradeModeRoutes, getTradeMode } from './tradeMode.js';
 import { generateAIPlan } from './aiAnalyzer.js';
 
@@ -905,7 +904,6 @@ function handleTick(token, ltp, tickMs, extra) {
   
   // Send tick to BTST Engine
   if (app.processBtstTick) app.processBtstTick(token, ltp); 
-  if (app.processIntradayTick) app.processIntradayTick(token, ltp); // ⚡ pullback trigger check
   
   // Send tick to Watchlist Engine
   if (app.processWatchlistTick) app.processWatchlistTick(token, ltp);
@@ -2610,7 +2608,6 @@ registerBtstRoutes(app, db, () => {
 });
 
 registerWatchlistRoutes(app, { db, auth });// <-- ADD THIS related to watclist
-registerIntradayRoutes(app, db, { auth }); // ⚡ EMA10 Intraday Screener (/api/intraday)
 
 // v9: ONE trade-mode system for the whole platform (LIVE toggle).
 ensureTradeModeColumn(db);

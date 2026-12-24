@@ -175,7 +175,12 @@ export function registerWatchlistRoutes(app, deps) {
       try {
         const m = await withKotakSession(username, () =>
           calculateOrderMargin(username, sym, qty, price, product, side || 'B'));
-        if (m.success && m.marginAvailable && Number(m.requiredMargin) > 0) {
+        // v6: SELL of holdings legitimately blocks ₹0 — that is a REAL answer,
+        // not a failure. Only BUY must have margin > 0 (old check flagged every
+        // sell row as "margin unavailable" → NULL rows, 2-min backfill loop).
+        const isSellSide = String(side || 'B').toUpperCase().startsWith('S');
+        if (m.success && m.marginAvailable && m.requiredMargin != null &&
+            (Number(m.requiredMargin) > 0 || isSellSide)) {
           const userMargin = Number(m.requiredMargin);
           // ✅ FETCH = STORE. Kotak se real margin milte hi kotak_margin_cache me
           //    chala jata hai (watchlist add / modify / /list auto-heal yahi se
@@ -395,6 +400,7 @@ export function registerWatchlistRoutes(app, deps) {
   // call ka result wapas table me save (ek baar fetch = next time DB se).
   const cacheRefreshInflight = new Set();     // sym|product -> call in-flight
   const cacheRefreshRetryAt = new Map();      // sym|product -> next allowed attempt
+  const marginLiveInflight = new Map();       // v6: sym|product|qty|price|side -> shared Promise (burst coalescing)
   const CACHE_RETRY_MS = 15 * 60 * 1000;      // fail hone pe 15 min chup (stCode 300015 loop)
 
   // ONE real Kotak RMS call for ONE stock + write-back to the cache.
@@ -416,8 +422,7 @@ export function registerWatchlistRoutes(app, deps) {
   }
 
   // Stale/unknown row -> background me ek call, UI ka wait nahi leta.
-  function refreshCacheInBackground(username, sym, price, product, token) {
-    const key = `${mcache.bareSym(sym)}|${String(product || 'MTF').toUpperCase()}`;
+  function refreshCacheInBackground(username, sym, price, product, token) {    const key = `${mcache.bareSym(sym)}|${String(product || 'MTF').toUpperCase()}`;
     if (!mcache.bareSym(sym) || !(price > 0) || cacheRefreshInflight.has(key)) return;
     if (Date.now() < (cacheRefreshRetryAt.get(key) || 0)) return;   // recent fail -> backoff
     cacheRefreshInflight.add(key);
@@ -447,6 +452,15 @@ export function registerWatchlistRoutes(app, deps) {
       const broker = await getBroker(username);
       const totalValue = Number(ltp) * Number(qty);
 
+      // v6: basic input guard — never send ₹0/nonsense prices to Kotak RMS
+      // (those calls always fail and produced ERR + pointless retry logs).
+      if (!(Number(qty) > 0) || !(Number(ltp) > 0)) {
+        return res.json({ success: false, source: 'input', retry: false,
+          error: 'Valid quantity and price required',
+          totalValue: (Number(ltp) * Number(qty) || 0).toFixed(2) });
+      }
+
+
       // ── CACHE-FIRST ── frontend `useCache:true` bhejta hai (BTST Qty column
       // aur Entry popup). Table se per-share mil gaya -> 0 Kotak call, instant.
       // Nahi mila / ineligible -> neeche wale real path pe ek call + write-back.
@@ -471,52 +485,107 @@ export function registerWatchlistRoutes(app, deps) {
         }
       }
 
-      if (broker === 'kotak') {
-        const t0 = Date.now();
-        await ensureKotakSession(username, db);
-        const t1 = Date.now();
-
-        // `token` optional — Kotak_Portfolio resolves from Kotak's own
-        // scrip master when missing (feed tokens may be AngelOne's).
-        const marginRes = await calculateOrderMargin(
-          username, sym, qty, ltp, product, side || 'B', token || null
-        );
-        console.log(`⏱️ [Margin] ${sym} ${product}: total=${Date.now() - t0}ms (session=${t1 - t0}ms, token+api=${Date.now() - t1}ms)`);
-
-        if (marginRes.success && marginRes.marginAvailable && Number(marginRes.requiredMargin) > 0) {
-          const userMargin = Number(marginRes.requiredMargin);   // real RMS ordMrgn
-          const lev = (totalValue / userMargin).toFixed(1);
-          const brokerMargin = Math.max(0, totalValue - userMargin);
-
-          // ✅ WRITE-BACK: real value table me chali gayi -> next scan/restart pe
-          //    Kotak dobara call nahi hoti, Qty seedha cache se aati hai.
-          mcache.upsert({ sym, product, price: ltp,
-            perShare: +(userMargin / Math.max(1, Number(qty) || 1)).toFixed(2), token });
-
+      // ── v6 SOFT CACHE-FIRST (watchlist panel) ─────────────────
+      // Earlier EVERY /margin from the panel hit the live Kotak RMS (15s
+      // timeout × 3 retries) — that is the "huge time to check" + 5-10
+      // identical log lines per stock, and the ERR flicker while RMS was
+      // slow. Now: a fresh cache row answers instantly (per-share rescaled
+      // to the current price, ±25% band), the live RMS keeps the row honest
+      // via the throttled background refresh, and `live:true` (badge click)
+      // forces the real call immediately.
+      if (broker === 'kotak' && req.body.live !== true) {
+        const cRow = await mcache.read(sym);
+        const c = mcache.perShare(cRow, ltp, product);
+        const refPx = Number(cRow?.ref_price) || 0;
+        const pxClose = !(refPx > 0) || Math.abs(Number(ltp) / refPx - 1) <= 0.25;
+        if (c && !c.blocked && Number(c.perShare) > 0 && c.fresh && pxClose) {
+          const userMargin = +(c.perShare * Math.max(1, Number(qty) || 1)).toFixed(2);
+          const pKey = String(product || 'MTF').toUpperCase();
+          const ts = cRow && (pKey === 'MTF' ? cRow.mtf_fetched_at : cRow.intraday_fetched_at);
+          if (!ts || Date.now() - new Date(ts).getTime() > 30 * 60 * 1000) {
+            refreshCacheInBackground(username, sym, ltp, product, token); // throttled, never blocks UI
+          }
+          const bc = balanceCache.get(username);
+          const bcAge = bc && bc.at ? Date.now() - new Date(bc.at).getTime() : Infinity;
+          console.log(`📦 [Margin] ${sym} ${product}: soft-cache ₹${c.perShare}/share (${c.how}, ${c.ageDays}d) — instant, no Kotak call`);
           return res.json({
-            success: true,
-            source: 'kotak',                 // ✅ REAL-TIME broker margin
-            requiredMargin: userMargin.toFixed(2),
-            availableBalance: Number(marginRes.availableBalance).toFixed(2),
-            leverage: lev + 'x',
+            success: true, source: 'cache', cached: true, stale: false,
+            cacheHow: c.how, cacheAgeDays: c.ageDays, leverage: c.lev,
+            perShare: c.perShare.toFixed(2),
             userMargin: userMargin.toFixed(2),
-            brokerMargin: brokerMargin.toFixed(2),
+            brokerMargin: Math.max(0, totalValue - userMargin).toFixed(2),
             totalValue: totalValue.toFixed(2),
-            rmsValidated: marginRes.rmsValidated,
-            insufficientFunds: Number(marginRes.insufficientFunds).toFixed(2),
-            token: marginRes.token
+            availableBalance: (bc && bcAge < 60000 && bc.value != null) ? Number(bc.value).toFixed(2) : null
           });
         }
+      }
 
-        // No real margin → honest error, frontend auto-retries. NEVER estimates.
-        console.error(`❌ [Watchlist] Real margin failed for ${sym}: ${marginRes.error || 'Kotak sent no usable margin'}`);
-        return res.json({
-          success: false,
-          source: 'kotak_error',
-          retry: true,
-          error: marginRes.error || 'Kotak returned no usable margin data',
-          totalValue: totalValue.toFixed(2)
-        });
+      if (broker === 'kotak') {
+        // v6 burst coalescing: concurrent identical asks share ONE Kotak RMS
+        // call (debounce fixes serial keystrokes; this fixes double 'change'
+        // events and retry races hitting the route at the same moment).
+        const liveKey = `${mcache.bareSym(sym)}|${String(product || 'MTF').toUpperCase()}|${qty}|${ltp}|`
+          + `${String(side || 'B').toUpperCase().startsWith('S') ? 'S' : 'B'}${req.body.live === true ? '!' : ''}`;
+        if (marginLiveInflight.has(liveKey)) return res.json(await marginLiveInflight.get(liveKey));
+
+        const work = (async () => {
+          const t0 = Date.now();
+          await ensureKotakSession(username, db);
+          const t1 = Date.now();
+
+          // `token` optional — Kotak_Portfolio resolves from Kotak's own
+          // scrip master when missing (feed tokens may be AngelOne's).
+          const marginRes = await calculateOrderMargin(
+            username, sym, qty, ltp, product, side || 'B', token || null
+          );
+          console.log(`⏱️ [Margin] ${sym} ${product}: total=${Date.now() - t0}ms (session=${t1 - t0}ms, token+api=${Date.now() - t1}ms)`);
+
+          // v6: side-aware — a SELL legitimately blocks ₹0 (that IS the real
+          // answer); only BUY requires margin > 0. Old check ERR'd all sells.
+          const isSell = String(side || 'B').toUpperCase().startsWith('S');
+          const okMargin = marginRes.success && marginRes.marginAvailable &&
+            marginRes.requiredMargin != null && Number(marginRes.requiredMargin) >= 0 &&
+            (isSell || Number(marginRes.requiredMargin) > 0);
+
+          if (okMargin) {
+            const userMargin = Number(marginRes.requiredMargin);   // real RMS ordMrgn
+            const lev = userMargin > 0 ? (totalValue / userMargin).toFixed(1) + 'x' : '—';
+            const brokerMargin = Math.max(0, totalValue - userMargin);
+
+            // ✅ WRITE-BACK: real value table me chali gayi -> next scan/restart pe
+            //    Kotak dobara call nahi hoti, Qty seedha cache se aati hai.
+            mcache.upsert({ sym, product, price: ltp,
+              perShare: +(userMargin / Math.max(1, Number(qty) || 1)).toFixed(2), token });
+
+            return {
+              success: true,
+              source: 'kotak',                 // ✅ REAL-TIME broker margin
+              requiredMargin: userMargin.toFixed(2),
+              availableBalance: Number(marginRes.availableBalance).toFixed(2),
+              leverage: lev,
+              userMargin: userMargin.toFixed(2),
+              brokerMargin: brokerMargin.toFixed(2),
+              totalValue: totalValue.toFixed(2),
+              rmsValidated: marginRes.rmsValidated,
+              insufficientFunds: Number(marginRes.insufficientFunds).toFixed(2),
+              token: marginRes.token
+            };
+          }
+
+          // No real margin → honest error, frontend auto-retries (CAPPED to 3).
+          // NEVER estimates.
+          console.error(`❌ [Watchlist] Real margin failed for ${sym}: ${marginRes.error || 'Kotak sent no usable margin'}`);
+          return {
+            success: false,
+            source: 'kotak_error',
+            retry: true,
+            error: marginRes.error || 'Kotak returned no usable margin data',
+            totalValue: totalValue.toFixed(2)
+          };
+        })().finally(() => marginLiveInflight.delete(liveKey));
+
+        marginLiveInflight.set(liveKey, work);
+        return res.json(await work);
       }
 
       // Paper / non-Kotak broker → no real margin feed exists

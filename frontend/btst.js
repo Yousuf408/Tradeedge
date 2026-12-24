@@ -402,6 +402,16 @@ function startSSE() {
         updateLiveUI(msg.ticks);
         if (modalToken && msg.ticks[modalToken] !== undefined) paintModalLive();
       }
+      // v9.4: a LIVE Kotak RMS margin just landed in the cache (the Qty column was
+      // painted from an older value) -> drop this stock's cached margin + qty and
+      // repaint it from the fresh server numbers. No reload needed.
+      if (msg.type === 'margin_updated') {
+        const bare = String(msg.sym || '').toUpperCase().replace(/-EQ$/, '').replace(/\.NS$/, '');
+        const prod = String(msg.product || 'MTF').toUpperCase();
+        const hits = scanData.filter(d => String(d.sym || '').toUpperCase() === bare);
+        hits.forEach(d => { delete cacheMargin[`${d.token}|${prod}`]; delete budgetQty[d.token]; });
+        if (hits.length) computeBudgetQtys(hits);
+      }
     } catch (err) {}
   };
 

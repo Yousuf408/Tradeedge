@@ -148,6 +148,9 @@ export function registerWatchlistRoutes(app, deps) {
       app.emit('sse:send', username, payload);
     } catch (e) { /* never let a broadcast break a trade */ }
   }
+  /* v9.2: the SWING/BTST engine also broadcasts its fills (same SSE channels),
+     so an auto entry lights up the BTST page chip without a refresh. */
+  app.pushToUser = pushToUser;
   app.registerWatchlistPush = (fn) => { app.__watchlistPush = fn; };
   app.invalidateBalance = (username) => balanceCache.delete(username);
 

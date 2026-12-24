@@ -45,12 +45,15 @@ import { getTradeMode } from './tradeMode.js';        // ONLY for the BTST page 
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
 
-// v7 (step 4) BOOT GATE: Kotak-dependent refreshes must not fire before the
-// first login finished — that storm is what produced the startup ETIMEDOUTs.
-// server.js calls markKotakLoginAttempt() right before loginKotak() at boot.
+// ── v7 (step 4) BOOT GATE ─────────────────────────────────────────────
+// Kotak-dependent refreshes must not fire before the first login has run —
+// that storm is what produced the startup ETIMEDOUTs on /quick/user/*.
 const BOOT_TS = Date.now();
 export const markKotakLoginAttempt = () => { if (!kotakLoginStartedAt) kotakLoginStartedAt = Date.now(); };
 let kotakLoginStartedAt = 0;
+// Internal (no-JWT) caller token for POST /margin/reload — used by the
+// server.js boot hook and the daily 09:15 schedule. Random per boot.
+export const RELOAD_INTERNAL_KEY = process.env.MARGIN_RELOAD_KEY || (Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
 const marginCheckCooldown = new Map(); // Map<rowId, lastKotakAttemptMs> — never hammer Kotak
 const balanceCache = new Map(); // Map<username, { at, value, used, source, stale }>
 
@@ -62,6 +65,7 @@ async function ensureKotakSession(userId, db, force = false) {
   if (force) logoutKotak(userId);
 
   try {
+    markKotakLoginAttempt();   // v7: a login attempt has genuinely started
     const { rows } = await db.query(
       `SELECT client_id, user_api_key, totp_secret, mpin FROM broker_credentials WHERE username = $1 AND broker = 'kotak'`,
       [userId]
@@ -89,12 +93,12 @@ export function registerWatchlistRoutes(app, deps) {
   const router = express.Router();
   const mcache = makeMarginCache(db);   // kotak_margin_cache (early: computeBudgets bhi use karta hai)
 
-  // v7 SESSION GATE: use a Kotak session only when one already exists (or the
-  // boot login has actually started). false -> caller renders a stale/retry
+  // v7 SESSION GATE: use a Kotak session only when one already exists (or a
+  // login attempt has actually started). false -> caller renders a stale/retry
   // state instead of firing doomed /quick/user/* calls.
   async function kotakSessionReady(username) {
     if (getKotakSession(username)) return true;
-    if (!kotakLoginStartedAt && Date.now() - BOOT_TS < 60000) return false;  // boot login pending
+    if (!kotakLoginStartedAt && Date.now() - BOOT_TS < 60000) return false;   // boot login pending
     return await ensureKotakSession(username, db);
   }
 
@@ -117,6 +121,9 @@ export function registerWatchlistRoutes(app, deps) {
       await db.query(`
         CREATE INDEX IF NOT EXISTS idx_mw_parent ON manual_watchlist (parent_id)
       `);
+      // v7: bulk margin write (mcache.bulkUpsert) needs a conflict target.
+      await db.query(`CREATE UNIQUE INDEX IF NOT EXISTS uq_kmc_sym ON kotak_margin_cache (sym)`)
+        .catch(e => console.warn('[margin-cache] uq_kmc_sym index not created:', e.message));
       // First-seen price of the day per symbol → DAY P&L reference ("vs open").
       // Written once per symbol per day by /portfolio/data; survives restarts.
       await db.query(`
@@ -461,13 +468,12 @@ export function registerWatchlistRoutes(app, deps) {
   }
 
   // ─── 1c. BULK MARGIN RELOAD (step 5) ─────────────────────────
-  // ⚠️ VERIFIED 2026-12-25 against official Kotak Neo docs
-  // (docs/portfolio-and-funds-apis/margins.md + limits.md): Kotak has NO
-  // scrip-wise / day-wise bulk margin-rate REST endpoint. /quick/user/check-margin
-  // is the only margin API and it is strictly per-stock. So "bulk" here = one
-  // throttled sweep over watchlist symbols still missing mtf_leverage, reusing
-  // liveMarginCheck (which already writes back via mcache.upsert + COALESCE, so
-  // manually entered leverage is never overwritten). Progress via GET /margin/reload/status.
+  // ⚠️ Verified 2026-12-25 against the official Kotak Neo docs
+  // (docs/portfolio-and-funds-apis/margins.md + limits.md): Kotak exposes NO
+  // scrip-wise / day-wise bulk margin-rate REST endpoint — /quick/user/check-margin
+  // is per-stock only. So "bulk" = one throttled sweep of liveMarginCheck over
+  // symbols still missing mtf_leverage (write-back via mcache.upsert, which uses
+  // COALESCE -> manually entered leverage is never overwritten).
   const marginReload = { running: false, done: 0, total: 0, updated: 0, skipped: 0, failed: 0, startedAt: 0, finishedAt: 0 };
   const RELOAD_CONCURRENCY = 3;                    // never hammer RMS
   const RELOAD_SPACING_MS = 200;                   // stagger between calls
@@ -475,27 +481,24 @@ export function registerWatchlistRoutes(app, deps) {
 
   router.post('/margin/reload', auth, async (req, res) => {
     try {
-      const username = getUser(req);
+      const internal = req.body?.internalKey && req.body.internalKey === RELOAD_INTERNAL_KEY;
+      const username = internal ? (req.body.username || 'admin') : getUser(req);
       if (!(await kotakSessionReady(username))) {
         return res.status(409).json({ success: false, error: 'kotak_session_not_ready' });
       }
-      if (marginReload.running) {
-        return res.json({ success: true, started: false, ...marginReload });
-      }
+      if (marginReload.running) return res.json({ success: true, started: false, ...marginReload });
+
       const onlyNull = req.body?.onlyNull !== false;
       const want = Math.max(1, Math.min(Number(req.body?.limit) || RELOAD_MAX_ROWS, 1000));
-
       const { rows } = await db.query(`
         SELECT UPPER(w.sym) AS sym, MAX(w.token) AS token,
-               (ARRAY_AGG(w.price ORDER BY w.id DESC))[1] AS price   -- latest row's price (v7: no dependency on updated_at)
+               (ARRAY_AGG(w.price ORDER BY w.id DESC))[1] AS price
           FROM manual_watchlist w
          WHERE w.user_id = $1
            AND w.status IN ('EXECUTED','OPEN','FILLED')
            AND w.price > 0
-           AND UPPER(w.sym) !~ '^(NIFTY\\s?50|BANKNIFTY|FINNIFTY|MIDCPNIFTY|SENSEX|INDIA\\s?VIX)$'
-           ${onlyNull ? "AND NOT EXISTS (SELECT 1 FROM kotak_margin_cache c
-                          WHERE UPPER(c.kotak_sym) = UPPER(w.sym) || '-EQ'
-                            AND c.mtf_leverage IS NOT NULL)" : ''}
+           AND UPPER(w.sym) !~ '^(NIFTY\s?50|BANKNIFTY|FINNIFTY|MIDCPNIFTY|SENSEX|INDIA\s?VIX)$'
+           ${onlyNull ? "AND NOT EXISTS (SELECT 1 FROM kotak_margin_cache c\n                          WHERE UPPER(c.kotak_sym) = UPPER(w.sym) || '-EQ'\n                            AND c.mtf_leverage IS NOT NULL)" : ''}
          GROUP BY 1
          ORDER BY 1
          LIMIT $2`, [username, want]);
@@ -530,6 +533,61 @@ export function registerWatchlistRoutes(app, deps) {
 
   router.get('/margin/reload/status', auth, (req, res) => {
     res.json({ success: true, ...marginReload, secs: marginReload.startedAt ? Math.round(((marginReload.finishedAt || Date.now()) - marginReload.startedAt) / 1000) : 0 });
+  });
+
+  // ─── 1d. MTF LIST UPLOAD (the real bulk path) ────────────────
+  // Kotak's website publishes a daily MTF-eligible scrip list. Paste/upload that
+  // CSV here and every row goes into kotak_margin_cache in a few chunks.
+  // Header is auto-detected: needs a symbol column; leverage / margin-per-share /
+  // price / eligible columns optional. bulkUpsert uses COALESCE(existing, new),
+  // so values you entered by hand are never replaced.
+  function parseMarginCsv(text) {
+    const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(l => l && !/^-+$/.test(l));
+    if (!lines.length) return [];
+    const delim = (lines[0].match(/\t/g) || []).length > (lines[0].match(/,/g) || []).length ? '\t' : ',';
+    const norm = (c) => c.trim().toLowerCase().replace(/^["']|["']$/g, '').replace(/[^a-z0-9]+/g, '_');
+    const head = lines[0].split(delim).map(norm);
+    const pick = (names) => head.findIndex(h => names.includes(h));
+    const iSym = pick(['sym', 'symbol', 'scrip_code', 'scripcode', 'scrip', 'security', 'company_symbol', 'symbol_nse', 'scrip_name']);
+    if (iSym < 0) return [];
+    const iLev = pick(['mtf_leverage', 'leverage', 'lev', 'mtf', 'mtf_leverage_x', 'penalty', 'term', 'days', 'margin_pct', 'mtf_percent']);
+    const iMps = pick(['mtf_margin_per_share', 'margin_per_share', 'mps', 'margin', 'margin_amount', 'mrgn_per_shr']);
+    const iPr  = pick(['ref_price', 'close_price', 'market_price', 'price', 'close', 'ltp', 'rate', 'prev_close']);
+    const iEl  = pick(['mtf_eligible', 'eligible', 'is_mtf', 'allowed']);
+    const num = (v) => { const n = parseFloat(String(v == null ? '' : v).replace(/[^0-9.\-]/g, '')); return isFinite(n) ? n : null; };
+    return lines.slice(1).map((ln) => {
+      const c = ln.split(delim);
+      // fallback: if the "symbol" column is a numeric scrip id but a name column
+      // exists, take the letter-based column instead (Kotak CSVs do this)
+      let raw = c[iSym];
+      if (/^[0-9.\s]+$/.test(String(raw || '').trim())) {
+        const alt = c.find((v, k) => k !== iSym && /^[A-Z][A-Z0-9&_.|+-]{1,21}$/.test(String(v || '').toUpperCase().trim()));
+        if (alt) raw = alt;
+      }
+      const sym = String(raw || '').toUpperCase().replace(/\.NS$/, '').replace(/[-|](EQ|BZ|BE|SM|ST)$/, '').trim();
+      if (!/^(?=.*[A-Z])[A-Z0-9&_.|+-]{2,22}$/.test(sym) || /^(NIFTY|BANKNIFTY|SENSEX|INDIA)/.test(sym)) return null;   // must contain a letter -> numeric scrip ids / index rows skipped
+      return { sym, lev: iLev >= 0 ? num(c[iLev]) : null, mps: iMps >= 0 ? num(c[iMps]) : null,
+               price: iPr >= 0 ? num(c[iPr]) : null,
+               el: iEl >= 0 ? /^(1|y|yes|true|mtf)$/i.test(String(c[iEl]).trim()) : true };
+    }).filter(r => r && (r.lev || r.mps));
+  }
+
+  router.post('/margin/upload', auth, async (req, res) => {
+    try {
+      const product = String(req.body?.product || 'MTF').toUpperCase();
+      const raw = typeof req.body?.csv === 'string' ? req.body.csv : null;
+      const rows = Array.isArray(req.body?.rows) ? req.body.rows : (raw ? parseMarginCsv(raw) : []);
+      if (!rows.length) return res.status(400).json({ success: false, error: 'no parseable rows (check header: symbol + leverage/margin)' });
+      const out = await mcache.bulkUpsert(
+        rows.map(r => ({ sym: r.sym || r.symbol, lev: r.lev ?? r.mtf_leverage ?? r.leverage, marginPerShare: r.mps ?? r.margin_per_share ?? r.marginPerShare, refPrice: r.price ?? r.ref_price ?? r.refPrice, eligible: r.el ?? r.mtf_eligible ?? true })),
+        product
+      );
+      console.log(`🧾 [margin-cache] UPLOAD ${product}: ${rows.length} rows parsed -> ${out.inserted} written`);
+      res.json({ success: true, parsed: rows.length, updated: out.inserted, skipped: out.skipped });
+    } catch (e) {
+      console.error('[margin-upload]', e.message);
+      res.status(500).json({ success: false, error: e.message });
+    }
   });
 
   // BTST/Swing engine ke liye: entry time pe SIRF us ek stock ka fresh margin.

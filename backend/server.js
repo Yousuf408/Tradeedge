@@ -1075,6 +1075,15 @@ function auth(req, res, next) {
   catch { res.status(401).json({ error: 'Invalid token' }); }
 }
 
+/* v9.2 — softAuth: same as auth(), but a missing/invalid token is NOT a 401.
+   It only fills req.user when the caller is logged in, so btstRoutes can use
+   the SAME identity as the LIVE toggle (req.user.username). */
+function softAuth(req, res, next) {
+  const token = req.headers.authorization?.replace('Bearer ', '');
+  if (token) { try { req.user = jwt.verify(token, SECRET); } catch (e) { /* stale/expired token: ignore */ } }
+  next();
+}
+
 function adminOnly(req, res, next) {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
   next();
@@ -2603,7 +2612,7 @@ registerBtstRoutes(app, db, () => {
   const rankMap = {};
   sectors.forEach((s, i) => { rankMap[s.sector] = i + 1; });
   return rankMap;
-});
+}, { softAuth });   // v9.2: BTST routes now know who is calling (LIVE toggle identity)
 
 registerWatchlistRoutes(app, { db, auth });// <-- ADD THIS related to watclist
 registerIntradayRoutes(app, db, { auth }); // ⚡ EMA10 Intraday Screener (/api/intraday)

@@ -22,7 +22,7 @@
 // kam nahi — warna Qty over-size ho jayegi. 1.0 = buffer off.
 const MARGIN_BUFFER = 1.05;
 // Isse zyada purani leverage row -> serve karo, background me refresh karo.
-const CACHE_MAX_AGE_DAYS = 7;
+const CACHE_MAX_AGE_DAYS = 30;
 
 const bareSym = (s) => String(s || '')
   .toUpperCase().replace(/(\.NS|\.BO)$/, '').replace(/-(EQ|BZ|BE|SM|ST)$/, '').trim();
@@ -113,7 +113,7 @@ export function makeMarginCache(db) {
     let per = null, how = '';
     if (mps > 0 && rp > 0) {                 // T1: best — margin@ref rescaled
       per = mps * (px / rp); how = 'margin@ref';
-    } else if (lev > 1) {                    // T2: leverage se
+    } else if (lev >= 1) {                    // T2: leverage se
       per = px / lev; how = 'leverage';
     }
     if (per == null || !(per > 0)) return null;
@@ -121,7 +121,7 @@ export function makeMarginCache(db) {
     const ageDays = when ? Math.floor((Date.now() - new Date(when).getTime()) / 86400000) : 999;
     return {
       perShare: +(per * MARGIN_BUFFER).toFixed(2),
-      lev: (lev > 1 ? lev.toFixed(2) + 'x' : '—'),
+      lev: (lev >= 1 ? lev.toFixed(2) + 'x' : '—'),
       how, ageDays, fresh: ageDays <= CACHE_MAX_AGE_DAYS
     };
   }

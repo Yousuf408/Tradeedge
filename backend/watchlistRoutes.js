@@ -44,6 +44,13 @@ import { makeMarginCache } from './marginCache.js';   // kotak_margin_cache read
 import { getTradeMode } from './tradeMode.js';        // ONLY for the BTST page gate — watchlist never uses it
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
+
+// v7 (step 4) BOOT GATE: Kotak-dependent refreshes must not fire before the
+// first login finished — that storm is what produced the startup ETIMEDOUTs.
+// server.js calls markKotakLoginAttempt() right before loginKotak() at boot.
+const BOOT_TS = Date.now();
+export const markKotakLoginAttempt = () => { if (!kotakLoginStartedAt) kotakLoginStartedAt = Date.now(); };
+let kotakLoginStartedAt = 0;
 const marginCheckCooldown = new Map(); // Map<rowId, lastKotakAttemptMs> — never hammer Kotak
 const balanceCache = new Map(); // Map<username, { at, value, used, source, stale }>
 
@@ -81,6 +88,15 @@ export function registerWatchlistRoutes(app, deps) {
   const { db, auth } = deps;
   const router = express.Router();
   const mcache = makeMarginCache(db);   // kotak_margin_cache (early: computeBudgets bhi use karta hai)
+
+  // v7 SESSION GATE: use a Kotak session only when one already exists (or the
+  // boot login has actually started). false -> caller renders a stale/retry
+  // state instead of firing doomed /quick/user/* calls.
+  async function kotakSessionReady(username) {
+    if (getKotakSession(username)) return true;
+    if (!kotakLoginStartedAt && Date.now() - BOOT_TS < 60000) return false;  // boot login pending
+    return await ensureKotakSession(username, db);
+  }
 
   // ─── 0. DB MIGRATION (safe, runs once at boot) ───────────
   (async () => {
@@ -404,8 +420,14 @@ export function registerWatchlistRoutes(app, deps) {
   const CACHE_RETRY_MS = 15 * 60 * 1000;      // fail hone pe 15 min chup (stCode 300015 loop)
 
   // ONE real Kotak RMS call for ONE stock + write-back to the cache.
+  // v7 INDEX GUARD (step 3): Nifty/BankNifty/FinNifty/India VIX are WS-only
+  // symbols — Kotak RMS always rejects them (stCode 1007 / ETIMEDOUT).
+  const INDEX_SYM_RE = /^(NIFTY\s?50|BANKNIFTY|FINNIFTY|MIDCPNIFTY|SENSEX|INDIA\s?VIX)(-EQ)?$/i;
+  const isIndexSym = (x) => INDEX_SYM_RE.test(String(x || '').toUpperCase().replace(/\.NS$/, '').trim());
+
   async function liveMarginCheck(username, sym, price, product, token, qty = 1) {
-    await ensureKotakSession(username, db);
+    if (isIndexSym(sym)) return null;
+    if (!(await kotakSessionReady(username))) return null;
     const m = await calculateOrderMargin(username, sym, qty, price, product, 'B', token || null);
     if (!(m && m.success && m.marginAvailable && Number(m.requiredMargin) > 0)) {
       mcache.markError(sym, product, m?.error || 'no usable margin');
@@ -437,6 +459,78 @@ export function registerWatchlistRoutes(app, deps) {
       } finally { cacheRefreshInflight.delete(key); }
     })();
   }
+
+  // ─── 1c. BULK MARGIN RELOAD (step 5) ─────────────────────────
+  // ⚠️ VERIFIED 2026-12-25 against official Kotak Neo docs
+  // (docs/portfolio-and-funds-apis/margins.md + limits.md): Kotak has NO
+  // scrip-wise / day-wise bulk margin-rate REST endpoint. /quick/user/check-margin
+  // is the only margin API and it is strictly per-stock. So "bulk" here = one
+  // throttled sweep over watchlist symbols still missing mtf_leverage, reusing
+  // liveMarginCheck (which already writes back via mcache.upsert + COALESCE, so
+  // manually entered leverage is never overwritten). Progress via GET /margin/reload/status.
+  const marginReload = { running: false, done: 0, total: 0, updated: 0, skipped: 0, failed: 0, startedAt: 0, finishedAt: 0 };
+  const RELOAD_CONCURRENCY = 3;                    // never hammer RMS
+  const RELOAD_SPACING_MS = 200;                   // stagger between calls
+  const RELOAD_MAX_ROWS = Number(process.env.MARGIN_RELOAD_MAX_ROWS || 300);
+
+  router.post('/margin/reload', auth, async (req, res) => {
+    try {
+      const username = getUser(req);
+      if (!(await kotakSessionReady(username))) {
+        return res.status(409).json({ success: false, error: 'kotak_session_not_ready' });
+      }
+      if (marginReload.running) {
+        return res.json({ success: true, started: false, ...marginReload });
+      }
+      const onlyNull = req.body?.onlyNull !== false;
+      const want = Math.max(1, Math.min(Number(req.body?.limit) || RELOAD_MAX_ROWS, 1000));
+
+      const { rows } = await db.query(`
+        SELECT UPPER(w.sym) AS sym, MAX(w.token) AS token,
+               (ARRAY_AGG(w.price ORDER BY w.id DESC))[1] AS price   -- latest row's price (v7: no dependency on updated_at)
+          FROM manual_watchlist w
+         WHERE w.user_id = $1
+           AND w.status IN ('EXECUTED','OPEN','FILLED')
+           AND w.price > 0
+           AND UPPER(w.sym) !~ '^(NIFTY\\s?50|BANKNIFTY|FINNIFTY|MIDCPNIFTY|SENSEX|INDIA\\s?VIX)$'
+           ${onlyNull ? "AND NOT EXISTS (SELECT 1 FROM kotak_margin_cache c
+                          WHERE UPPER(c.kotak_sym) = UPPER(w.sym) || '-EQ'
+                            AND c.mtf_leverage IS NOT NULL)" : ''}
+         GROUP BY 1
+         ORDER BY 1
+         LIMIT $2`, [username, want]);
+
+      Object.assign(marginReload, { running: true, done: 0, updated: 0, skipped: 0, failed: 0, total: rows.length, startedAt: Date.now(), finishedAt: 0 });
+      res.json({ success: true, started: true, total: rows.length, updated: 0 });
+
+      (async () => {
+        const queue = [...rows];
+        try {
+          await Promise.all(Array.from({ length: Math.min(RELOAD_CONCURRENCY, queue.length) }, async () => {
+            while (queue.length) {
+              const r = queue.shift();
+              try {
+                const m = await liveMarginCheck(username, r.sym, Number(r.price), 'MTF', r.token, 1);
+                if (m && m.perShare > 0) marginReload.updated++; else marginReload.skipped++;
+              } catch (e) { marginReload.failed++; }
+              marginReload.done++;
+              await new Promise(r2 => setTimeout(r2, RELOAD_SPACING_MS));
+            }
+          }));
+          console.log(`🧾 [margin-reload] ${marginReload.updated}/${marginReload.total} saved (skip ${marginReload.skipped}, fail ${marginReload.failed}, ${Math.round((Date.now() - marginReload.startedAt) / 1000)}s)`);
+        } finally {
+          marginReload.running = false; marginReload.finishedAt = Date.now();
+        }
+      })();
+    } catch (err) {
+      console.error('[margin-reload]', err.message);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  router.get('/margin/reload/status', auth, (req, res) => {
+    res.json({ success: true, ...marginReload, secs: marginReload.startedAt ? Math.round(((marginReload.finishedAt || Date.now()) - marginReload.startedAt) / 1000) : 0 });
+  });
 
   // BTST/Swing engine ke liye: entry time pe SIRF us ek stock ka fresh margin.
   app.checkMarginFresh = async (username, { sym, token, price, product, qty } = {}) => {
@@ -1391,7 +1485,10 @@ export function registerWatchlistRoutes(app, deps) {
         return res.json({ success: true, broker, positions: [], holdings: [], balance: 0, source: 'paper', errors: [] });
       }
 
-      await ensureKotakSession(username, db);
+      if (!(await kotakSessionReady(username))) {
+        // v7: no session yet -> say so instead of firing 3 doomed /quick/user/* calls
+        return res.json({ success: false, broker: 'kotak', retry: true, positions: [], holdings: [], balance: 0, errors: ['kotak_session_not_ready'] });
+      }
 
       const [marginData, posData, holdData] = await Promise.all([
         getMargins(username),
@@ -2058,7 +2155,9 @@ export function registerWatchlistRoutes(app, deps) {
         return res.json({ success: true, broker: 'KOTAK', balance: cached.value, marginUsed: cached.used, source: cached.source, cached: true, stale: cached.stale, asOf: cached.at });
       }
 
-      await ensureKotakSession(username, db);
+      if (!(await kotakSessionReady(username))) {
+        return res.json({ success: true, broker: 'KOTAK', balance: cached?.value ?? 0, source: 'none', stale: true, asOf: cached?.at ?? null });
+      }
 
       // ✅ PRIMARY: real account limits — POST /quick/user/limits (Net).
       // (Old code hammered check-margin with a hard-coded dummy 'BHEL-EQ' first

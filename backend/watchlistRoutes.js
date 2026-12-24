@@ -479,7 +479,10 @@ export function registerWatchlistRoutes(app, deps) {
   const RELOAD_SPACING_MS = 200;                   // stagger between calls
   const RELOAD_MAX_ROWS = Number(process.env.MARGIN_RELOAD_MAX_ROWS || 300);
 
-  router.post('/margin/reload', auth, async (req, res) => {
+  // v7 fix: boot/scheduler calls carry no JWT -> accept the internal key instead
+  const reloadAuth = (req, res, next) =>
+    (req.body?.internalKey && req.body.internalKey === RELOAD_INTERNAL_KEY) ? next() : auth(req, res, next);
+  router.post('/margin/reload', reloadAuth, async (req, res) => {
     try {
       const internal = req.body?.internalKey && req.body.internalKey === RELOAD_INTERNAL_KEY;
       const username = internal ? (req.body.username || 'admin') : getUser(req);
@@ -531,7 +534,7 @@ export function registerWatchlistRoutes(app, deps) {
     }
   });
 
-  router.get('/margin/reload/status', auth, (req, res) => {
+  router.get('/margin/reload/status', reloadAuth, (req, res) => {
     res.json({ success: true, ...marginReload, secs: marginReload.startedAt ? Math.round(((marginReload.finishedAt || Date.now()) - marginReload.startedAt) / 1000) : 0 });
   });
 

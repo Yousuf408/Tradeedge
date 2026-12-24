@@ -111,7 +111,8 @@ async function kotakRequest(userId, { method = 'GET', endpoint, form = null, lab
       'Auth': session.token,
       'Sid': session.sid,
       'neo-fin-key': 'neotradeapi',
-      'Content-Type': 'application/x-www-form-urlencoded'
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Connection': 'close' // v7: never reuse a possibly dead keep-alive socket (stale-socket "fetch failed")
     }
   };
   if (form) options.body = new URLSearchParams({ jData: JSON.stringify(form) });

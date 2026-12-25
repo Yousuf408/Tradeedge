@@ -101,6 +101,8 @@ let latestTicks = {};
 let motherHighMap = {};
 let liveBreakout = {};   // v7: token → ISO time of the FIRST tick above Mother High
 let refreshTimer = null;
+let lastArmSig = null;      // v10.1: setup-list fingerprint (skip no-op re-arms)
+const AUTO_REFRESH_MS = 5 * 60 * 1000;   // v10.1: light DB-only poll (was 60s)
 let budgetQty = {};      // token -> { qty, lev, perShare, est } computed from Budget
 let lastUiData = [];     // last rendered setup rows (for budget re-computation)
 let priceDir = {};       // token -> 'up' | 'down' : last tick direction (LTP colour, like the watchlist)
@@ -451,12 +453,26 @@ function updateSummaryCounters() {
   if (confirmedEl) confirmedEl.textContent = confirmedCount;
 }
 
+// v10.1: fingerprint = jo cheezein engine ki watchlist badalti hain.
+// token + mother_high (level) + is_breakout (status) + sizing inputs.
+function armFingerprint(rows) {
+  const core = (rows || []).filter(d => d && d.is_breakout !== 'Ignore')
+    .map(d => `${d.token}:${d.mother_high}:${d.is_breakout}`).sort().join('|');
+  const ovr = Object.keys(stockOverrides).sort().map(k => `${k}>${JSON.stringify(stockOverrides[k])}`).join('|');
+  return `${hash32(core)}·${$('productType') ? $('productType').value : 'MTF'}·${getBudget()}·${hash32(ovr)}`;
+}
+function hash32(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(36);
+}
+
 // ─── 3. RUN SCAN ──────────────────────────────────────────
 async function runScan(isAutoRefresh = false, force = false) {   // v10: force = manual Scan button
   const date = $('scanDate').value;
   
   if (!isAutoRefresh) {
-    $('tbody').innerHTML = `<tr><td colspan="15" style="text-align:center; padding: 20px; color: var(--text-muted);">Scanning ${date}... (this may take a few seconds)</td></tr>`;
+    $('tbody').innerHTML = `<tr><td colspan="15" style="text-align:center; padding: 20px; color: var(--text-muted);">${force ? 'Rebuilding ' + date + ' (full scan)...' : 'Loading ' + date + ' from database...'}</td></tr>`;
     engineArmed = false;   // v9: re-armed from the fresh scan below
   }
 
@@ -529,10 +545,26 @@ async function runScan(isAutoRefresh = false, force = false) {   // v10: force =
       scanMs: json.scanMs 
     });
 
+    // v10.1 DATA AGE: page ab sirf DB padhta hai — scannedAt batata hai rows kab bane.
+    if (json.scannedAt) console.log(`🗂️ [BTST] source=${json.source || 'db'} · rows built: ${json.scannedAt} IST`);
+
     if (scanData.length > 0 && isLiveScanDate()) {
       // v9: engine is ALWAYS armed — no buttons. (Also runs on auto-refresh so
       // newly printed breakouts get sized & armed without user action.)
-      setTimeout(() => armEngine(), 400);   // let the Qty column size first
+      //
+      // v10.1 SAME-LIST GUARD: setup list + budget + product same hai to re-arm
+      // bilkul mat karo. Arm ka poora chain (LTP -> margin/batch -> /btst/start)
+      // har refresh pe chalta tha bhale hi 101 rows identical the — wahi server
+      // pe extra bojh tha. Ek naya breakout / naya setup / budget badla = turant re-arm.
+      const sig = armFingerprint(scanData);
+      if (lastArmSig === sig && engineArmed) {
+        console.log('⏭️ [BTST] Setups unchanged — re-arm skipped (no margin/start calls).');
+      } else {
+        lastArmSig = sig;
+        setTimeout(() => armEngine(), 400);   // let the Qty column size first
+      }
+    } else {
+      lastArmSig = null;
     }
     
   } catch (e) {
@@ -1228,9 +1260,19 @@ window.addEventListener('load', () => {
   loadTradeMode();  // v9: server is the source of truth for LIVE/PAPER 
   runScan(false);  // Initial manual scan
 
-  // Start auto-refresh every 60 seconds
+  /* v10.1 LIGHT POLL — pehle har 60 sec tha. Ab DB-first hai, to data server
+     ko thaka nahi sakta, lekin 60 sec ki zaroorat bhi nahi:
+     - LTP + breakout colouring isi browser ke SSE ticks se live dikhti hai
+     - 5 min ka poll sirf isliye taaki DOOSRE device/server-side job ke stamped
+       breakouts yahan bhi aa jaayein
+     - chhupa hua tab (background) poll nahi karta; wapas aate hi 1 read hota hai */
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = setInterval(() => {
+    if (document.hidden) return;
     if (isLiveScanDate()) runScan(true);   // current week (or today / last working day) only
-  }, 60000); 
+  }, AUTO_REFRESH_MS);
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && isLiveScanDate()) runScan(true);
+  });
 });

@@ -25,7 +25,10 @@ const BASE = 'https://www.kotakneo.com/margin-requirement/';
 const UA = { headers: { 'User-Agent': 'Mozilla/5.0' } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const strip = (td) => td.replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
-const OK_SYM = /^[A-Z][A-Z0-9&._-]{1,21}$/;
+// NSE has many valid scrips that START with a digit (360ONE, 5PAISA, 20MICRONS,
+// 3MINDIA, 63MOONS…) — the old /^[A-Z]/ dropped them silently. Spaces stay
+// disallowed, so scrip NAME cells are still rejected.
+const OK_SYM = /^[A-Z0-9][A-Z0-9&._-]{1,21}$/;
 const cleanSym = (s) => String(s || '').toUpperCase().replace(/[-|](EQ|BZ|BE|SM|ST)$/, '').trim();
 
 async function fetchPage(slug, n) {

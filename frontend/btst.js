@@ -101,7 +101,36 @@ let latestTicks = {};
 let motherHighMap = {};
 let liveBreakout = {};   // v7: token → ISO time of the FIRST tick above Mother High
 let refreshTimer = null;
-let lastArmSig = null;      // v10.1: setup-list fingerprint (skip no-op re-arms)
+let lastArmSig = null;
+/* v11 UI FILTERS (table-only, engine ko koi asar nahi):
+   - emaOnly  : 10 EMA filter  -> DEFAULT ON
+   - boOnly   : sirf Breakout(YES) + Fake(FAKE/False Break) rows -> DEFAULT ON
+   Dono choice localStorage me save hoti hai taaki refresh pe user ka setup rahe.
+   scanData HAMESHA poora rehta hai -> armEngine() wahi 101 stocks ko monitor karta
+   hai, chahe table me 6 hi dikh rahe hon. */
+const FILTER_KEY = 'ta_btst_filters';
+let hiddenRows = {};        // token -> setup row (filter se chhupa, par live monitor me)
+let revealTimer = null;
+const loadFilterPrefs = () => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(FILTER_KEY) || '{}');
+    return { emaOnly: raw.emaOnly !== false, boOnly: raw.boOnly !== false };   // default: both ON
+  } catch (e) { return { emaOnly: true, boOnly: true }; }
+};
+const saveFilterPrefs = () => {
+  try {
+    localStorage.setItem(FILTER_KEY, JSON.stringify({
+      emaOnly: !!($('emaOnly') && $('emaOnly').checked),
+      boOnly: !!($('boOnly') && $('boOnly').checked)
+    }));
+  } catch (e) {}
+};
+function applyFilterPrefs() {
+  const p = loadFilterPrefs();
+  if ($('emaOnly')) $('emaOnly').checked = p.emaOnly;
+  if ($('boOnly')) $('boOnly').checked = p.boOnly;
+}
+let lastUiArgs = null;       // render() ke inputs yaad rakho (reveal re-render ke liye)      // v10.1: setup-list fingerprint (skip no-op re-arms)
 const AUTO_REFRESH_MS = 5 * 60 * 1000;   // v10.1: light DB-only poll (was 60s)
 let budgetQty = {};      // token -> { qty, lev, perShare, est } computed from Budget
 let lastUiData = [];     // last rendered setup rows (for budget re-computation)
@@ -387,6 +416,27 @@ function startSSE() {
 function updateLiveUI(ticks) {
   if (!isLiveScanDate()) return;  // Lock historical dates outside the current week
 
+  /* v11 REVEAL: "Sirf Breakout+Fake" filter me 'No' rows chhupe hain, par unka
+     breakout abhi bhi ho sakta hai. Tick level cross kare -> us stock ko wapas
+     table me le aao (1 render, 400ms me se zyada baar nahi). Poora scan/double
+     API call nahi — sirf cached scanData se dobara render. */
+  let reveal = false;
+  for (const [token, price] of Object.entries(ticks)) {
+    const d = hiddenRows[String(token)];
+    if (!d || !d.mother_high) continue;
+    if (Number(price) >= Number(d.mother_high)) {
+      liveBreakout[String(token)] = liveBreakout[String(token)] || new Date().toISOString();
+      reveal = true;
+    }
+  }
+  if (reveal && !revealTimer && lastUiArgs) {
+    revealTimer = setTimeout(() => {
+      revealTimer = null;
+      console.log('🔓 [BTST] Chhupa stock level cross kar gaya — table me wapas laaya.');
+      render(lastUiArgs);
+    }, 400);
+  }
+
   for (const [token, price] of Object.entries(ticks)) {
     const data = motherHighMap[token];
     if (!data || !data.trEl) continue;
@@ -439,18 +489,27 @@ function updateLiveUI(ticks) {
   updateSummaryCounters();
 }
 
-// Helper to update summary counts without re-rendering entire table
+// Helper to update summary counts without re-rendering entire table.
+// v11: pehle ye TABLE ke rows ginta tha — ab "Sirf Breakout+Fake" filter se rows
+// chhup sakte hain, to count gir jaata. Ab POORE scanData (engine wali list) se
+// ginta hai, isliye cards filter se independent sahi rehte hain.
 function updateSummaryCounters() {
-  const rows = document.querySelectorAll('#tbody tr[data-token]');
-  let confirmedCount = 0;
+  const all = (scanData || []).filter(d => d && d.is_breakout !== 'Ignore');
+  let confirmedCount = 0, brokeCount = 0;
 
-  rows.forEach(tr => {
-    const badge = tr.querySelector('.action-cell');
-    if (badge && badge.textContent.includes('YES')) confirmedCount++;
+  all.forEach(d => {
+    const tk = String(d.token);
+    const ltp = latestTicks[tk] != null ? Number(latestTicks[tk]) : null;
+    const mh = d.mother_high != null ? Number(d.mother_high) : null;
+    const above = ltp !== null && mh ? ltp >= mh : d.is_breakout === 'Yes';
+    if (above) confirmedCount++;
+    if (d.breakout_ts != null || liveBreakout[tk]) brokeCount++;
   });
 
   const confirmedEl = document.querySelector('.card:nth-child(3) .card-val');
   if (confirmedEl) confirmedEl.textContent = confirmedCount;
+  const brokeEl = document.querySelector('.card:nth-child(2) .card-val');
+  if (brokeEl) brokeEl.textContent = brokeCount;
 }
 
 // v10.1: fingerprint = jo cheezein engine ki watchlist badalti hain.
@@ -594,6 +653,22 @@ function isFreshWeekBreakout(d) {
 //           no EMA data (ema_state null)      -> hide (status unknown)
 // ema_dist_pct is an ABSOLUTE value from the API (direction lives in
 // ema_state), so we compare dist and never assume a sign.
+// Live breakout? (tick ne level cross kiya = ab wo breakout stock hai, row dikhna chahiye)
+function isBoRow(d) {
+  if (d.is_breakout === 'Yes' || d.is_breakout === 'False Break') return true;
+  if (liveBreakout[String(d.token)]) return true;
+  const ltp = latestTicks[d.token] != null ? Number(latestTicks[d.token]) : null;
+  return ltp !== null && d.mother_high && ltp >= Number(d.mother_high);
+}
+
+// v11: "Sirf Breakout + Fake" — UI-only filter. scanData filter nahi hota,
+// isliye armEngine()/entry engine baaki stocks ko same monitor karta rahega.
+function boPass(d) {
+  const cb = $('boOnly');
+  if (!cb || !cb.checked) return true;
+  return isBoRow(d);
+}
+
 function emaPass(d) {
   const cb = $('emaOnly');
   if (!cb || !cb.checked) return true;
@@ -632,11 +707,35 @@ function entryCell(d) {
           ${dead ? `title="Previous attempt failed: ${e.rej_reason || 'order rejected'} — click to retry"` : ''}>${dead ? '🔁 Retry' : '🎯 Entry'}</button>`;
 }
 
-function render({ data, totalScanned, isLive, scanMs }) {
-  const beforeEma = (data || []).length;
-  data = (data || []).filter(emaPass);
+function render(args) {
+  let { data, totalScanned, isLive, scanMs } = args;
+  lastUiArgs = args;
+  const all = (data || []).filter(d => d && d.is_breakout !== 'Ignore');
+  const beforeEma = all.length;
+
+  /* v11: counters hamesha POORE list se (jitna bhi filter ho) — warna "Confirmed"
+     card filter ke saath chhota-mota dikhne lagta. */
+  const brokeAll = all.filter(d => d.breakout_ts != null).length;
+  const confirmedAll = all.filter(d => {
+    const livePrice = latestTicks[d.token] != null ? Number(latestTicks[d.token]) : null;
+    return livePrice !== null ? livePrice >= Number(d.mother_high) : d.is_breakout === 'Yes';
+  }).length;
+  let sumAll = 0, validAll = 0;
+  all.forEach(d => {
+    const livePrice = latestTicks[d.token] != null ? Number(latestTicks[d.token]) : null;
+    if (livePrice !== null && d.mother_high) { sumAll += ((livePrice - Number(d.mother_high)) / Number(d.mother_high)) * 100; validAll++; }
+    else if (d.change_pct !== null) { sumAll += Number(d.change_pct); validAll++; }
+  });
+  const avgAll = validAll ? sumAll / validAll : 0;
+
+  // ---- table rows: EMA filter -> Breakout/Fake filter ----
+  const afterEma = all.filter(emaPass);
+  data = afterEma.filter(boPass);
   data = sortSetups(data);                     // nearest -> far change% on EVERY render path
-  const emaHidden = beforeEma - data.length;   // rows hidden ONLY by the EMA checkbox
+  const emaHidden = beforeEma - afterEma.length;
+  const boHidden = afterEma.length - data.length;
+  hiddenRows = {};                             // chhup gaye rows (live reveal ke liye)
+  all.forEach(d => { if (!data.some(x => String(x.token) === String(d.token))) hiddenRows[String(d.token)] = d; });
   lastUiData = data;
   const broke = data.filter(d => d.breakout_ts != null).length;
   
@@ -663,15 +762,22 @@ function render({ data, totalScanned, isLive, scanMs }) {
   const avgChg = validChg ? (sumChg / validChg) : 0;
 
   $('summary').innerHTML = `
-    <div class="card"><div class="card-label">Total Setups${emaHidden ? ' <span style="font-size:10px;color:var(--text-muted);font-weight:600;">(EMA filter: ' + emaHidden + ' hidden)</span>' : ''}</div><div class="card-val">${totalScanned || data.length}</div></div>
-    <div class="card"><div class="card-label">Intraday Breakouts</div><div class="card-val" style="color: var(--warning)">${broke}</div></div>
-    <div class="card"><div class="card-label">Confirmed (Close)</div><div class="card-val" style="color: var(--success)">${confirmed}</div></div>
-    <div class="card"><div class="card-label">Avg Change %</div><div class="card-val ${pctClass(avgChg)}">${validChg ? avgChg.toFixed(2) : '0.00'}%</div></div>
+    <div class="card"><div class="card-label">Total Setups${emaHidden || boHidden ? ' <span style="font-size:10px;color:var(--text-muted);font-weight:600;">(hidden: ' + emaHidden + ' EMA' + (boHidden ? ' · ' + boHidden + ' pending' : '') + ')</span>' : ''}</div><div class="card-val">${totalScanned || data.length}</div></div>
+    <div class="card"><div class="card-label">Intraday Breakouts</div><div class="card-val" style="color: var(--warning)">${brokeAll}</div></div>
+    <div class="card"><div class="card-label">Confirmed (Close)</div><div class="card-val" style="color: var(--success)">${confirmedAll}</div></div>
+    <div class="card"><div class="card-label">Avg Change %</div><div class="card-val ${pctClass(avgAll)}">${validAll ? avgAll.toFixed(2) : '0.00'}%</div></div>
     <div class="card"><div class="card-label">Scan Time</div><div class="card-val" style="font-size: 14px; margin-top: 6px;">${scanMs}ms</div></div>
   `;
 
   if (!data.length) {
-    $('tbody').innerHTML = `<tr><td colspan="15" style="text-align:center; padding: 40px; color: var(--text-muted);">No setups found for this date.</td></tr>`;
+    // v11: ab khali table ka matlab "koi setup nahi" NAHI ho sakta — filter ne sab
+    // chhupa diya ho to ye batao, warna user sochega data galat hai.
+    const why = [];
+    if (emaHidden) why.push(emaHidden + ' EMA filter');
+    if (boHidden) why.push(boHidden + ' pending (Breakout/Fake filter)');
+    $('tbody').innerHTML = why.length
+      ? `<tr><td colspan="15" style="text-align:center; padding: 40px; color: var(--text-muted);">Koi breakout/fake setup nahi jo filter me fit ho — <b>${why.join(' + ')}</b> ne sab chhupa diya.<br><span style="font-size:12px;">Engine ye ${Object.keys(hiddenRows).length} stocks ko bhi live monitor kar raha hai — breakout hote hi row khud dikhne lagega. Checkbox OFF karke poora list dekh sakte ho.</span></td></tr>`
+      : `<tr><td colspan="15" style="text-align:center; padding: 40px; color: var(--text-muted);">No setups found for this date.</td></tr>`;
     return;
   }
 
@@ -1244,8 +1350,9 @@ $('scanDate').addEventListener('change', () => {
   runScan(false);
 });
 
-// 10 EMA filter is UI-only: re-render from cached scan data, no API call.
-$('emaOnly').addEventListener('change', () => {
+// Dono filter UI-only: re-render from cached scan data — 0 API call, 0 scan.
+// scanData chhota nahi hota, isliye entry engine wahi 101 stocks monitor karta hai.
+function rerenderFromCache() {
   if (!scanData || !scanData.length) return;
   render({
     data: scanData.filter(d => d.is_breakout !== 'Ignore'),
@@ -1253,7 +1360,13 @@ $('emaOnly').addEventListener('change', () => {
     isLive: true,
     scanMs: '—'
   });
-});
+}
+$('emaOnly').addEventListener('change', () => { saveFilterPrefs(); rerenderFromCache(); });
+$('boOnly').addEventListener('change', () => { saveFilterPrefs(); rerenderFromCache(); });
+
+// v11: EMA filter DEFAULT ON (pehle unchecked tha) + saved choice restore
+applyFilterPrefs();
+rerenderFromCache();
 
 window.addEventListener('load', () => {
   startSSE();

@@ -119,7 +119,7 @@ function ddPaint() {
   ddBox.innerHTML = ddMatches.map((st, i) => `
     <div class="stock-dd-row${i === ddActive ? ' active' : ''}" data-i="${i}">
       <span class="sym">${st.sym}</span>
-      <span class="meta${st.dyn ? ' dyn' : ''}">${st.dyn ? '• live price only' : (st.sector || 'CORE')}</span>
+      <span class="meta${st.dyn ? ' dyn' : ''}" ${st.dyn ? 'title="Catalog scrip — live price only"' : ''}>${st.dyn ? '*' : (st.sector || 'CORE')}</span>
     </div>`).join('');
   ddBox.style.display = 'block';
 }
@@ -317,6 +317,32 @@ function resolveStock(symRaw) {
       || null;
 }
 
+// ─── v8: BUDGET ⇄ QTY (two-way) ──────────────────────────────────────────
+// Qty type karo → Budget box me "your margin" khud aa jayega (margin response se).
+// Budget type karo → qty = floor(budget / per-unit user margin) ho jayegi.
+// Loop-guard: budgetTyping flag; agar margin data abhi nahi hai to pendingBudget
+// rakho aur agla margin response aate hi qty set kar do.
+let budgetTyping = false, pendingBudget = 0, lastAsk = null;   // { qty, userMargin }
+const unitUserMargin = () =>
+  (lastAsk && lastAsk.qty > 0 && Number(lastAsk.userMargin) > 0)
+    ? Number(lastAsk.userMargin) / lastAsk.qty : 0;
+
+function applyBudget(b) {
+  const u = unitUserMargin();
+  if (!(u > 0)) { pendingBudget = b; scheduleMarginCheck(); return; }
+  budgetTyping = true;
+  $('wQty').value = Math.max(1, Math.floor(b / u));
+  scheduleMarginCheck();
+  setTimeout(() => { budgetTyping = false; }, 1500);
+}
+
+let budgetTimer = null;
+document.getElementById('wBudget')?.addEventListener('input', () => {
+  clearTimeout(budgetTimer);
+  const b = Number(document.getElementById('wBudget').value);
+  budgetTimer = setTimeout(() => { if (b > 0) applyBudget(b); }, 500);
+});
+
 function renderMarginBox(json) {
   clearTimeout(marginRetryTimer);
   const src = $('mSrc');
@@ -325,6 +351,10 @@ function renderMarginBox(json) {
     $('marginInfo').style.display = 'flex';
     $('mLev').innerText = json.leverage || '—';
     $('mUser').innerText = json.userMargin != null ? inr2(json.userMargin) : '—';
+    // v8: remember per-unit cost so the Budget box can size qty
+    lastAsk = { qty: Number($('wQty').value) || 1, userMargin: json.userMargin };
+    if (pendingBudget > 0) { const pb = pendingBudget; pendingBudget = 0; applyBudget(pb); }
+    else if (!budgetTyping) $('wBudget').value = Math.round(Number(json.userMargin) || 0) || '';
     $('mBroker').innerText = json.brokerMargin != null ? inr2(json.brokerMargin) : '—';
     $('mTotal').innerText = json.totalValue != null ? inr2(json.totalValue) : '—';
     $('mAvail').innerText = json.availableBalance != null ? inr2(json.availableBalance) : '—';
@@ -478,6 +508,8 @@ async function addOrder() {
       $('wSym').value = '';
       $('wPrice').value = '';
       $('wQty').value = '1';
+      if ($('wBudget')) $('wBudget').value = '';   // v8: budget box bhi saaf
+      lastAsk = null; pendingBudget = 0; budgetTyping = false;
       if ($('wNote')) $('wNote').value = ''; // ✅ Clear Note
       $('marginInfo').style.display = 'none'; 
       loadWatchlist();

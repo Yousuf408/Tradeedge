@@ -1,4 +1,5 @@
 
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -320,8 +321,12 @@
     <input type="number" id="tradeBudget" min="0" step="500" placeholder="Budget ₹ / stock *" style="width: 165px;" title="Capital per stock — the ONLY sizing input. Qty = Budget / real Kotak margin per share for the selected product (MTF/MIS/CNC), shown in the Qty column and used by Auto-Trade. Fine-tune a single stock inside its Entry popup.">
 
     <div style="width: 1px; height: 24px; background: var(--border); margin: 0 8px;"></div>
-    <label class="chk" title="Checked = setups jo 10 EMA ke ABOVE hain + BELOW setups jo −3% tak. −3% se zyada neeche aur bina EMA data wale hide. Unchecked = sab stocks.">
-      <input type="checkbox" id="emaOnly"> 10 EMA filter
+    <label class="chk" title="Checked (DEFAULT ON) = setups jo 10 EMA ke ABOVE hain + BELOW setups jo −3% tak. −3% se zyada neeche aur bina EMA data wale hide. Unchecked = sab stocks.">
+      <input type="checkbox" id="emaOnly" checked> 10 EMA filter
+    </label>
+
+    <label class="chk" title="Checked (DEFAULT ON) = table me sirf BREAKOUT (YES) + FAKE (False Break) stocks. Pending (❌ NO) rows chhup jaate hain — PAR entry engine un sab ko bhi live monitor karta rehta hai, breakout hote hi row khud table me aa jayega. Unchecked = poora list.">
+      <input type="checkbox" id="boOnly" checked> Sirf Breakout + Fake
     </label>
 
     <span id="liveStatus" style="color:var(--success); font-size:12px; margin-left: auto; font-weight: 600;">🟢 Live Feed Connected</span>

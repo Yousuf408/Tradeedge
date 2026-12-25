@@ -357,18 +357,14 @@
     </div>
   </div>
 
-  <!-- v7: MTF margin cache tools (step 5). Bulk = Kotak MTF-eligible CSV upload;
-       sweep = throttled per-stock reload for watchlist symbols missing mtf_leverage. -->
+  <!-- v7: Kotak margin cache tools (step 5). One button pulls BOTH the MTF and
+       the MIS/Cash lists from Kotak's public pages into kotak_margin_cache. -->
   <div id="mtfTools" style="position: fixed; right: 16px; bottom: 16px; z-index: 9999;
        background: var(--card-bg, #fff); border: 1px solid var(--border, #d9dde3);
        border-radius: 10px; padding: 10px 12px; box-shadow: 0 6px 18px rgba(0,0,0,.12); font-size: 12px;">
-    <div style="font-weight: 600; margin-bottom: 6px;">MTF margin cache</div>
+    <div style="font-weight: 600; margin-bottom: 6px;">Kotak margin cache</div>
     <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-      <button id="mtfSyncWebBtn" class="btn btn-primary" style="margin: 0; font-size: 12px; padding: 6px 10px;">🌐 Sync from Kotak website</button>
-      <button id="mtfReloadBtn" class="btn btn-ghost" style="margin: 0; font-size: 12px; padding: 6px 10px;">🔄 Reload selected</button>
-      <label class="btn btn-ghost" style="margin: 0; font-size: 12px; padding: 6px 10px; cursor: pointer;">📄 Upload MTF CSV
-        <input id="mtfCsvFile" type="file" accept=".csv,.txt" style="display: none;">
-      </label>
+      <button id="mtfSyncWebBtn" class="btn btn-primary" style="margin: 0; font-size: 12px; padding: 6px 10px;">🌐 Sync MTF + Intraday from Kotak website</button>
     </div>
     <div id="mtfToolsStatus" style="margin-top: 6px; color: var(--text-dim, #666); max-width: 260px;">idle</div>
   </div>
@@ -384,63 +380,30 @@
     };
     const H = () => ({ 'Content-Type': 'application/json', Authorization: 'Bearer ' + tok() });
     const say = (t) => { if (st) st.textContent = t; };
-    let poll = null;
-
-    async function status() {
-      try {
-        const r = await fetch('/api/watchlist/margin/reload/status', { headers: H() });
-        const j = await r.json();
-        say(`sweep ${j.done}/${j.total} · saved ${j.updated} · skip ${j.skipped} · fail ${j.failed} · ${j.secs}s${j.running ? ' · running…' : ''}`);
-        if (!j.running && poll) { clearInterval(poll); poll = null; }
-      } catch (e) { say('status failed: ' + e.message); }
-    }
+    let webPoll = null;
 
     async function syncStatus() {
       try {
         const r = await fetch('/api/watchlist/margin/sync-web/status', { headers: H() });
         const j = await r.json();
-        say(`website sync: ${j.pages} pages · ${j.parsed} scrips · ${j.updated} saved · ${j.secs}s${j.running ? ' · running…' : ''}${j.error ? ' · ' + j.error : ''}`);
+        say(`sync: ${j.pages} pages · MTF ${j.mtfWritten}/${j.mtfParsed} · Intraday ${j.misWritten}/${j.misMatched} of ${j.misParsed} · ${j.secs}s${j.running ? ' · running…' : ''}${j.error ? ' · ' + j.error : ''}`);
         if (!j.running && webPoll) { clearInterval(webPoll); webPoll = null; }
       } catch (e) { say('status failed: ' + e.message); }
     }
-    let webPoll = null;
+
     document.getElementById('mtfSyncWebBtn')?.addEventListener('click', async () => {
-      say('fetching Kotak MTF list (118 pages)…');
+      say('fetching Kotak MTF + Intraday lists (~2 min, 200+ pages)…');
       try {
-        const r = await fetch('/api/watchlist/margin/sync-web', { method: 'POST', headers: H(), body: JSON.stringify({ mode: 'MTF' }) });
+        const r = await fetch('/api/watchlist/margin/sync-web', { method: 'POST', headers: H(), body: JSON.stringify({}) });
         const j = await r.json();
         if (!j.success) return say('failed: ' + (j.error || r.status));
-        say(j.started ? 'syncing from kotakneo.com — ~1 min, do not close the page' : `already running: ${j.pages || 0} pages done`);
+        say(j.started ? 'syncing from kotakneo.com (MTF + Intraday) — ~2 min, do not close the page' : `already running: ${j.pages || 0} pages done`);
         if (!webPoll) webPoll = setInterval(syncStatus, 4000);
       } catch (e) { say('request failed: ' + e.message); }
     });
-
-    document.getElementById('mtfReloadBtn')?.addEventListener('click', async () => {
-      say('starting sweep…');
-      try {
-        const r = await fetch('/api/watchlist/margin/reload', { method: 'POST', headers: H(), body: JSON.stringify({ limit: 300 }) });
-        const j = await r.json();
-        if (r.status === 409) return say('Kotak session not ready — open the app once (login) then retry');
-        if (!j.success) return say('failed: ' + (j.error || r.status));
-        say(j.started ? `sweeping ${j.total} symbols (3 concurrent)…` : `already running: ${j.done}/${j.total}`);
-        if (!poll) poll = setInterval(status, 3000);
-      } catch (e) { say('request failed: ' + e.message); }
-    });
-
-    document.getElementById('mtfCsvFile')?.addEventListener('change', async (ev) => {
-      const f = ev.target.files && ev.target.files[0];
-      if (!f) return;
-      say('parsing ' + f.name + '…');
-      try {
-        const csv = await f.text();
-        const r = await fetch('/api/watchlist/margin/upload', { method: 'POST', headers: H(), body: JSON.stringify({ csv, product: 'MTF' }) });
-        const j = await r.json();
-        say(j.success ? `✅ parsed ${j.parsed} rows · ${j.updated} written · ${j.skipped} skipped (manual values kept)` : 'failed: ' + (j.error || r.status));
-      } catch (e) { say('upload failed: ' + e.message); }
-      ev.target.value = '';
-    });
   })();
   </script>
+  
   <script src="watchlist.js?v=20261224"></script>
 </body>
 </html>

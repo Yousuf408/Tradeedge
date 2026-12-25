@@ -6,14 +6,17 @@
    with stCode 300015). But the SAME numbers are published on Kotak's public
    margin pages, 15 rows per page:
      MTF : https://www.kotakneo.com/margin-requirement/margin-trading/<n>/
-           payload: \"scrip_name\":\" Ashiana Housing Limited\",\"nse_symbol\":\"ASHIANA\",\"leverage_multiple\":1
+           payload: \"nse_symbol\":\"ASHIANA\",\"leverage_multiple\":1
+           table  : ["AH Ashiana Housing Limited","ASHIANA","1","0.1"]  (chip + name, symbol)
      MIS : https://www.kotakneo.com/margin-requirement/mis-cash/<n>/
-           payload: \"scrip_name\":\"\tKsh International Limited\",\"exchange\":\"NSE\",...,\"multiple\":5
-           (this page has the scrip NAME but NO NSE symbol column)
+           table  : ["KI Ksh International Limited","NSE","100%","5","20%","5"]  (NO symbol)
 
-   Because the MTF page exposes BOTH scrip_name and nse_symbol, we build a
-   name→symbol map from it and use that to resolve the MIS page's rows, so the
-   intraday leverage lands in the correct intraday_leverage column.
+   The MIS page has no NSE symbol, so we resolve it by COMPANY NAME: the MTF
+   page gives name→symbol, and the MIS page gives name→leverage. Both names are
+   read from the rendered TABLE (the MIS JSON payload prefixes the name with a
+   literal \t, which corrupted the first letter — e.g. "Ksh"→"TKsh"). The join
+   uses a loose key (upper, alnum-only, trailing LTD/LIMITED/… stripped) so
+   "A-ONE STEELS INDIA LTD" matches "A-ONE STEELS INDIA LIMITED".
 
    Two ways in, one code path:
      • the watchlist page button → POST /api/watchlist/margin/sync-web (server.js)
@@ -34,14 +37,14 @@ const strip = (td) => td.replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace
 // disallowed, so scrip NAME cells are still rejected.
 const OK_SYM = /^[A-Z0-9][A-Z0-9&._-]{1,21}$/;
 const cleanSym = (s) => String(s || '').toUpperCase().replace(/[-|](EQ|BZ|BE|SM|ST)$/, '').trim();
-// Normalise a Kotak company name so the MTF and MIS spellings join reliably:
-// drop JSON escapes (\t, \", \\, \uXXXX), collapse whitespace, upper-case.
-const normName = (s) => String(s || '')
-  .replace(/\\u[0-9a-fA-F]{4}/g, ' ')
-  .replace(/\\./g, ' ')
-  .replace(/\s+/g, ' ').trim().toUpperCase();
-// a table cell is "CODE Full Name" — drop the leading code token to get the name
-const nameFromCell = (cell) => normName(String(cell || '').replace(/^\S+\s+/, ''));
+// a table cell is "CHIP Full Name" (chip = 2 initials, NOT a unique code) — drop it.
+const nameOf = (cell) => String(cell || '').trim().replace(/^\S+\s+/, '').trim();
+// loose company-name key so MTF ("… LTD") and MIS ("… LIMITED") spellings join:
+// upper, keep only A–Z0–9, then strip one trailing legal/geo suffix.
+const nameKey = (s) => String(s || '')
+  .replace(/\\u[0-9a-fA-F]{4}/g, ' ').replace(/\\./g, ' ')
+  .toUpperCase().replace(/[^A-Z0-9]/g, '')
+  .replace(/(PRIVATELIMITED|LIMITED|LTD|LTDA|CORPORATION|CORPN|CORP|COMPANY|COOP|INTERNATIONAL|INDIA)$/, '');
 
 async function fetchPage(slug, n) {
   const res = await fetch(`${BASE}${slug}/${n}/`, UA);
@@ -56,39 +59,38 @@ async function fetchPage(slug, n) {
   return { html, rows };
 }
 
-// MTF: payload carries scrip_name + nse_symbol + leverage_multiple together
-// (never shifts columns); fall back to the table if a page build drops the payload.
+// MTF: leverage from the structured payload (never shifts columns); the clean
+// company NAME (for the MIS join) is taken from the table, keyed by symbol.
 function parseMtf({ html, rows }) {
+  const nameBySym = new Map();
+  for (const c of rows) {
+    const sym = cleanSym(c[1]);
+    if (OK_SYM.test(sym)) nameBySym.set(sym, nameOf(c[0]));
+  }
   const out = [];
-  for (const m of html.matchAll(/\\"scrip_name\\":\\"((?:\\.|[^\\])*?)\\",\\"nse_symbol\\":\\"([A-Z0-9&._|+-]+)\\",\\"leverage_multiple\\":([0-9.]+)/g)) {
-    const sym = cleanSym(m[2]);
-    const lev = Number(m[3]);
-    if (OK_SYM.test(sym) && lev >= 1) out.push({ sym, lev, eligible: true, name: normName(m[1]) });
+  for (const m of html.matchAll(/\\"nse_symbol\\":\\"([A-Z0-9&._|+-]+)\\",\\"leverage_multiple\\":([0-9.]+)/g)) {
+    const sym = cleanSym(m[1]);
+    const lev = Number(m[2]);
+    if (OK_SYM.test(sym) && lev >= 1) out.push({ sym, lev, eligible: true, name: nameBySym.get(sym) || '' });
   }
   if (out.length) return out;
-  for (const c of rows) {                                  // table: ["AH Ashiana Housing Limited","ASHIANA","1","0.1"]
+  for (const c of rows) {                                  // table fallback: ["AH Ashiana Housing Limited","ASHIANA","1","0.1"]
     const sym = cleanSym(c[1]);
     const lev = Number(String(c[2] || '').replace(/[^\d.]/g, ''));
-    const name = nameFromCell(c[0]);
-    if (OK_SYM.test(sym) && lev >= 1) out.push({ sym, lev, eligible: true, name });
+    if (OK_SYM.test(sym) && lev >= 1) out.push({ sym, lev, eligible: true, name: nameOf(c[0]) });
   }
   return out;
 }
 
-// MIS: payload carries scrip_name + multiple (MIS leverage) but NO nse_symbol.
-// We return { name, lev } here; the caller joins name→symbol via the MTF map.
+// MIS: the page prints scrip NAME + exchange + NRML/MIS % + multiples, but NO
+// NSE symbol. We return { name, lev } from the TABLE (payload name has a leading
+// \t that corrupts the first letter); the caller joins name→symbol via the MTF map.
 function parseMis({ html, rows }) {
   const out = [];
-  for (const m of html.matchAll(/\\"scrip_name\\":\\"((?:\\.|[^\\])*?)\\",[^\{]*?\\"multiple\\":([0-9.]+)/g)) {
-    const lev = Number(m[2]);
-    const name = normName(m[1]);
-    if (name && name.length >= 3 && lev >= 1) out.push({ name, lev, eligible: true });
-  }
-  if (out.length) return out;
-  for (const c of rows) {                                  // table: ["KI Ksh International Limited","NSE","100%","5","20%","5"]
+  for (const c of rows) {                                  // ["KI Ksh International Limited","NSE","100%","5","20%","5"]
     if (String(c[1] || '').toUpperCase() !== 'NSE') continue;
-    const name = nameFromCell(c[0]);
-    const lev = Number(String(c[c.length - 1] || '').replace(/[^\d.]/g, ''));
+    const name = nameOf(c[0]);
+    const lev = Number(String(c[c.length - 1] || '').replace(/[^\d.]/g, ''));   // last cell = MIS Multiple
     if (name && name.length >= 3 && lev >= 1) out.push({ name, lev, eligible: true });
   }
   return out;                                              // empty = honest "not available"
@@ -137,18 +139,18 @@ export async function syncWebBoth({ mcache = null, maxPages = 200, log = console
   const mtfRes = (mtf.rows.length && mcache) ? await mcache.bulkUpsert(mtf.rows, 'MTF') : { inserted: 0, skipped: 0 };
   log(`🧾 MTF: ${mtfRes.inserted} rows touched, ${mtfRes.skipped} skipped (manual leverage preserved)`);
 
-  // 2) name→symbol map from the MTF list (same Kotak scrip master → names match).
+  // 2) loose name→symbol map from the MTF list (same Kotak scrip master → names match).
   const nameToSym = new Map();
-  for (const r of mtf.rows) if (r.name && !nameToSym.has(r.name)) nameToSym.set(r.name, r.sym);
+  for (const r of mtf.rows) { const k = nameKey(r.name); if (k && !nameToSym.has(k)) nameToSym.set(k, r.sym); }
 
-  // 3) MIS — page has scrip_name + multiple but NO symbol; resolve via the map.
+  // 3) MIS — table gives scrip_name + multiple but NO symbol; resolve via the map.
   const mis = await collectPages('mis-cash', parseMis, maxPages, log);
   const misRows = [];
   for (const r of mis.rows) {
-    const sym = nameToSym.get(r.name);
+    const sym = nameToSym.get(nameKey(r.name));
     if (sym) misRows.push({ sym, lev: r.lev, eligible: true });
   }
-  log(`📦 MIS: ${mis.rows.length} scrips from ${mis.pages} pages → ${misRows.length} matched to an NSE symbol (${mis.rows.length - misRows.length} unmatched)`);
+  log(`📦 MIS: ${mis.rows.length} scrips from ${mis.pages} pages → ${misRows.length} matched to an NSE symbol (${mis.rows.length - misRows.length} unmatched = not in the MTF list)`);
   const misRes = (misRows.length && mcache) ? await mcache.bulkUpsert(misRows, 'MIS') : { inserted: 0, skipped: 0 };
   log(`🧾 MIS: ${misRes.inserted} rows touched, ${misRes.skipped} skipped (manual leverage preserved)`);
 

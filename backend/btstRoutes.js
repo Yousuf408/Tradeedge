@@ -135,6 +135,13 @@ async function savePos(db, p) {
 export function registerSwingRoutes(app, db, getSectorRanks) {
   const router = express.Router();
 
+  // v10 SPEED: live-week scan = weekly SQL aggregation + per-stock EMA math —
+  // frontend polls it every 60s AND every extra tab polls it too. Within the
+  // TTL the SAME payload is served from memory; `force=true` (manual Scan)
+  // bypasses. Past weeks already come from the btst_setups DB cache.
+  let weekMem = null;                 // { week, at, payload }
+  const WEEK_MEM_TTL = 90 * 1000;
+
   // One-time safe migration for the 10-EMA column (runs at boot).
   db.query(`ALTER TABLE btst_setups
               ADD COLUMN IF NOT EXISTS ema_state    TEXT,
@@ -177,6 +184,13 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
           }
           console.log(`[SWING Cache] ${week} rows lack EMA — re-scanning to backfill.`);
         }
+      }
+
+      // v10: 90s memory cache for the CURRENT week (auto-refresh + extra tabs)
+      if (week >= thisWeek && !forceRefresh && weekMem && weekMem.week === week &&
+          Date.now() - weekMem.at < WEEK_MEM_TTL) {
+        console.log(`[SWING Mem Cache] ${week} served from memory (${Math.round((Date.now() - weekMem.at) / 1000)}s old)`);
+        return res.json(weekMem.payload);
       }
 
       // ---- Fresh weekly scan ----
@@ -327,8 +341,10 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
         `, values);
       }
 
-      res.json({ success: true, date, week, isLive: week >= thisWeek, scanMs: Date.now() - t0,
-                 count: data.length, data });
+      const payload = { success: true, date, week, isLive: week >= thisWeek, scanMs: Date.now() - t0,
+                        count: data.length, data };
+      if (week >= thisWeek) weekMem = { week, at: Date.now(), payload };   // v10
+      res.json(payload);
     } catch (err) {
       console.error('SWING Scan Error:', err);
       res.status(500).json({ success: false, error: err.message });

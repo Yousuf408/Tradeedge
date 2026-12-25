@@ -63,6 +63,14 @@ async function ensureBulkSchema(db) {
   } catch (e) {
     console.warn('[margin-cache] angel_token DROP NOT NULL skipped:', e.message);
   }
+  // v7.1: overwrite-fix ka guard — default FALSE, yaani normal row bulk sync se
+  // update hoti rahegi. Jis row ka leverage aapne haath se diya hai, uspe
+  // UPDATE kotak_margin_cache SET manual_override = TRUE WHERE sym = 'XYZ';
+  try {
+    await db.query(`ALTER TABLE kotak_margin_cache ADD COLUMN IF NOT EXISTS manual_override BOOLEAN NOT NULL DEFAULT FALSE`);
+  } catch (e) {
+    console.warn('[margin-cache] manual_override column skipped:', e.message);
+  }
 }
 
 export function makeMarginCache(db) {
@@ -146,11 +154,13 @@ export function makeMarginCache(db) {
   }
 
   // ── WRITE-BACK: ek real Kotak margin result ko table me daal do ───
-  // UPDATE-then-INSERT (unique index ki dependency nahi). Manual leverage
-  // value ko dabata nahi — COALESCE se NULL hi rehne deta hai.
+  // UPDATE-then-INSERT (unique index ki dependency nahi). v7.1: ye Kotak RMS ka
+  // live jawab hai, isliye leverage/margin-per-share overwrite hote hain —
+  // sirf manual_override = TRUE wali row chhedi nahi jaati.
   async function upsert({ sym, product, price, perShare: ps, token = null }) {
     const p = productOf(product);
     const c = COLS[p];
+    await ensureBulkSchema(db);            // manual_override column guarantee
     const key = bareSym(sym);
     const px = Number(price), m = Number(ps);
     if (!c || !key || !(px > 0) || !(m > 0)) return false;
@@ -161,12 +171,15 @@ export function makeMarginCache(db) {
             SET ${c.mps} = $2,
                 ref_price = $3,
                 ref_date = CURRENT_DATE,
-                ${c.lev} = COALESCE(${c.lev}, $4),
                 ${c.el} = TRUE,
                 ${c.ts} = NOW(),
                 updated_at = NOW(),
                 last_error = NULL,
-                kotak_token = COALESCE(kotak_token, $5)
+                kotak_token = COALESCE(kotak_token, $5),
+                -- v7.1: Kotak RMS ka LIVE jawab hi sabse authentic hai, isliye
+                -- leverage ab overwrite hoti hai; sirf manual_override rows bachegi.
+                ${c.lev} = CASE WHEN manual_override IS DISTINCT FROM TRUE
+                                THEN $4 ELSE ${c.lev} END
           WHERE UPPER(kotak_sym) = $6 OR UPPER(sym) = $1`,
         [key, m.toFixed(4), px.toFixed(2), derivedLev, token ? String(token) : null, kotakSym(key)]
       );
@@ -191,11 +204,15 @@ export function makeMarginCache(db) {
 
   // ── BULK WRITE (step 5) ─────────────────────────────────────────────
   // One multi-row INSERT ... ON CONFLICT for rows coming from an external
-  // source (e.g. the Kotak MTF-eligible CSV you download from the website).
-  // MANUAL SAFETY: every leverage/eligibility column uses COALESCE(existing, new)
-  // -> an already-entered value is NEVER overwritten by the bulk file.
-  // margin_per_share / ref_price stay optional (per-share is derived as
-  // (price / leverage) * MARGIN_BUFFER in perShare()).
+  // source (the Kotak public margin pages). margin_per_share / ref_price stay
+  // optional (per-share is derived as (price / leverage) * MARGIN_BUFFER).
+  // v7.1 OVERWRITE FIX: pichhle code me har column COALESCE(existing, new) tha,
+  // yaani ek baar row ban gayi to leverage KABHI update nahi hoti thi (Kotak
+  // 4x -> 5x kare to bhi 4x hi rehti) -> galat margin pe Qty.
+  // Ab: last-write-wins (COALESCE sirf isliye ki naya cell NULL ho to purani
+  // value mit na jaaye), sirf `manual_override = TRUE` wali rows protected
+  // (wo column idempotent ALTER se ensure hota hai; hand-entered rows ko flag
+  // set karke bachaya ja sakta hai).
   async function bulkUpsert(rows, product = 'MTF') {
     const p = productOf(product);
     const c = COLS[p];
@@ -230,13 +247,23 @@ export function makeMarginCache(db) {
           INSERT INTO kotak_margin_cache (sym, kotak_sym, ${c.lev}, ${c.mps}, ${c.el}, scrip_name)
           VALUES ${vals.join(', ')}
           ON CONFLICT (sym) DO UPDATE SET
-            ${c.lev} = COALESCE(kotak_margin_cache.${c.lev}, EXCLUDED.${c.lev}),
-            ${c.mps} = COALESCE(kotak_margin_cache.${c.mps}, EXCLUDED.${c.mps}),
-            ${c.el}  = COALESCE(kotak_margin_cache.${c.el},  EXCLUDED.${c.el}),
+            ${c.lev} = COALESCE(EXCLUDED.${c.lev}, kotak_margin_cache.${c.lev}),
+            -- v7.1b: website sync ke paas margin_per_share NAHI hota (sirf leverage
+            -- multiple milta hai). perShare() ka T1 path (margin@ref rescaled) T2
+            -- (price/leverage) se pehle aata hai — isliye leverage badalte hi purana
+            -- margin_per_share mitana zaroori hai, warna naya leverage DB me to
+            -- chalega par Qty purane margin se hi banta rahega.
+            ${c.mps} = CASE
+              WHEN EXCLUDED.${c.lev} IS NOT NULL
+                   AND EXCLUDED.${c.lev} IS DISTINCT FROM kotak_margin_cache.${c.lev}
+              THEN NULL
+              ELSE COALESCE(EXCLUDED.${c.mps}, kotak_margin_cache.${c.mps}) END,
+            ${c.el}  = COALESCE(EXCLUDED.${c.el},  kotak_margin_cache.${c.el}),
             scrip_name = COALESCE(kotak_margin_cache.scrip_name, EXCLUDED.scrip_name),
             ${c.ts}  = CASE WHEN EXCLUDED.${c.lev} IS NOT NULL OR EXCLUDED.${c.mps} IS NOT NULL
                             THEN NOW() ELSE kotak_margin_cache.${c.ts} END,
-            updated_at = NOW()`,
+            updated_at = NOW()
+          WHERE kotak_margin_cache.manual_override IS DISTINCT FROM TRUE`,
           params);
         inserted += res.rowCount || part.length;
       } catch (e) {
@@ -244,7 +271,7 @@ export function makeMarginCache(db) {
         console.error(`[margin-cache] bulkUpsert chunk ${i}:`, e.message);
       }
     }
-    console.log(`🧾 [margin-cache] BULK ${p}: ${inserted} rows written, ${skipped} skipped (manual values preserved)`);
+    console.log(`🧾 [margin-cache] BULK ${p}: ${inserted} rows written, ${skipped} skipped (manual_override rows left untouched)`);
     return { inserted, skipped };
   }
 

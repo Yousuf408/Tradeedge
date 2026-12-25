@@ -452,7 +452,7 @@ function updateSummaryCounters() {
 }
 
 // ─── 3. RUN SCAN ──────────────────────────────────────────
-async function runScan(isAutoRefresh = false) {
+async function runScan(isAutoRefresh = false, force = false) {   // v10: force = manual Scan button
   const date = $('scanDate').value;
   
   if (!isAutoRefresh) {
@@ -461,7 +461,7 @@ async function runScan(isAutoRefresh = false) {
   }
 
   try {
-    const res = await fetch(`${API}/api/btst/scan?date=${date}`, {
+    const res = await fetch(`${API}/api/btst/scan?date=${date}${force ? '&force=true' : ''}`, {
       headers: { Authorization: 'Bearer ' + getToken() }
     });
     const json = await res.json();
@@ -1202,6 +1202,9 @@ $('tradeBudget').addEventListener('change', () => {
   render({ data: scanData.filter(x => x.is_breakout !== 'Ignore'), totalScanned: scanData.length, isLive: true, scanMs: '—' });
   queueArm();       // v9: re-arm with new budget sizing
 });
+
+// v10: manual Scan button = FORCE fresh scan (auto-refresh stays cached)
+$('scanBtn')?.addEventListener('click', () => runScan(false, true));
 
 $('scanDate').addEventListener('change', () => {
   loadOverrides();          // per-stock entry tweaks are stored per scan date

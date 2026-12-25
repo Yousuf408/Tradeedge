@@ -38,9 +38,20 @@ const RETEST_TOL_PCT = 0.1;
 const getIST = () => new Date(Date.now() + 5.5 * 60 * 60 * 1000);
 const todayIST = () => getIST().toISOString().split('T')[0];
 const pkey = (userId, token) => `${userId}|${token}`;
-const weekStart = (d) => {                      // Monday of that date (IST)
-  const x = new Date(d + 'T00:00:00+05:30');
-  x.setDate(x.getDate() - ((x.getDay() + 6) % 7));
+/* v10.1 TZ-FIX (behaviour SAME rakha hai, sirf pin kar diya):
+   Purana weekStart() server ki local timezone par nirbhar tha — UTC server par ye
+   'YYYY-MM-DD' ke liye "date se 1 din pehle wala Monday" deta hai, aur IST server par
+   Monday input ko 'Sunday' bana deta (rows = 0, table khaali).
+   Live data se verify: saare scan_date MONDAY hain, aur chalti week ki entries
+   PICHHLE Monday wali rows par stamp ho rahi hain (2026-12-21 ke hafte me 2026-12-14
+   ki rows) — yaani aapka actual flow = "last completed week".
+   Ab ye rule TZ se independent likh diya hai, TAAKI server/PM2 ka TZ badalne par bhi
+   wahi rows,wahi levels,wahi entries milte rahen. */
+const weekStart = (d) => {                      // Monday of (date - 1 day) = last completed week
+  const s = (d instanceof Date ? d.toISOString() : String(d)).slice(0, 10);
+  const x = new Date(s + 'T00:00:00Z');
+  x.setUTCDate(x.getUTCDate() - 1);             // aapke live flow ke mutabiq 1 din peeche
+  x.setUTCDate(x.getUTCDate() - ((x.getUTCDay() + 6) % 7));   // us din ka Monday
   return x.toISOString().slice(0, 10);
 };
 
@@ -135,20 +146,36 @@ async function savePos(db, p) {
 export function registerSwingRoutes(app, db, getSectorRanks) {
   const router = express.Router();
 
-  // v10 SPEED: live-week scan = weekly SQL aggregation + per-stock EMA math —
-  // frontend polls it every 60s AND every extra tab polls it too. Within the
-  // TTL the SAME payload is served from memory; `force=true` (manual Scan)
-  // bypasses. Past weeks already come from the btst_setups DB cache.
-  let weekMem = null;                 // { week, at, payload }
-  const WEEK_MEM_TTL = 90 * 1000;
-
-  // One-time safe migration for the 10-EMA column (runs at boot).
+  /* v10.1 boot migration: 10-EMA columns + last_scan_at (page ko batata hai
+     rows kab taaza hue — scan ke bina freshness dikhane ke liye). */
   db.query(`ALTER TABLE btst_setups
               ADD COLUMN IF NOT EXISTS ema_state    TEXT,
-              ADD COLUMN IF NOT EXISTS ema_dist_pct NUMERIC`)
-    .catch(e => console.error('SWING EMA columns migration:', e.message));
+              ADD COLUMN IF NOT EXISTS ema_dist_pct NUMERIC,
+              ADD COLUMN IF NOT EXISTS last_scan_at TIMESTAMPTZ`)
+    .then(() => db.query(`ALTER TABLE btst_setups ALTER COLUMN last_scan_at SET DEFAULT NOW()`))
+    .then(() => db.query(`CREATE INDEX IF NOT EXISTS btst_setups_scan_tf_idx
+                            ON btst_setups (scan_date, timeframe)`))
+    .catch(e => console.error('SWING migration:', e.message));
 
   // ---------------------------------------------------------------- SCAN
+  /* v10.1 — DB-FIRST. Ab browser se weekly scan KABHI trigger nahi hota.
+     ------------------------------------------------------------
+     - Har page load / refresh = ek indexed SELECT (btst_setups) — instant, 0 SQL agg, 0 Yahoo
+     - Live-week rows is module ke andar wala post-close job banata hai (1x/day, 15:45 IST)
+     - Jis week ki rows bilkul nahi (naya Monday / naya strategy / table wipe) -> ek baar scan,
+       aur wo bhi single-flight (2 tab ek saath aayein to 1 hi scan chalega)
+     - 🔍 Scan button (force=true) = manual rebuild, sirf jab aap khud maange
+     Kyu post-close: chalta hua haftaadhhar me hi banta hai. Isi hafte me Monday ko
+     scan ne 234 setups print kiye the, Friday tak sirf 101 sachche bache (133 ghost). */
+  const AUTO_SCAN_HOUR_IST = 15, AUTO_SCAN_MIN_IST = 45;   // Mon-Fri, market close ke baad
+  const PRUNE_GHOSTS = true;      // galat setup rows DB se hatao (tick-stamped rows ko chhedta nahi)
+  let scanInflight = null;        // { week, strategyId, p } — single-flight guard
+  let lastAutoScanDay = null;     // 'YYYY-MM-DD' (IST) — restart ke baad dobara scan na ho
+
+  // IST wall-clock (server ki local TZ par nirbhar nahi)
+  const istWall = () => new Date(Date.now() + 5.5 * 3600 * 1000);
+  const istStamp = (d = istWall()) => d.toISOString().slice(0, 16).replace('T', ' ');
+
   router.get('/scan', async (req, res) => {
     try {
       const date = req.query.date;
@@ -160,40 +187,60 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
       }
 
       const week = weekStart(date);                       // <- any date maps to its week
-      const istNow = new Date(Date.now() + 5.5 * 3600 * 1000);
-      const thisWeek = weekStart(istNow.toISOString().slice(0, 10));
+      const thisWeek = weekStart(istWall().toISOString().slice(0, 10));
 
-      // ---- DB cache: weeks fully in the past ----
-      if (week < thisWeek && !forceRefresh) {
-        const cached = await db.query(
-          `SELECT *, sector_name AS sector FROM btst_setups
-           WHERE scan_date = $1 AND COALESCE(timeframe,'DAILY') = 'WEEKLY'
-           ORDER BY CASE WHEN is_breakout='Yes' THEN 0 WHEN is_breakout='False Break' THEN 1
-                         WHEN is_breakout='No' THEN 2 ELSE 3 END ASC,
-                    change_pct DESC NULLS LAST`,
-          [week]
-        );
-        if (cached.rows.length > 0) {
-          // Purane cache me EMA columns null hain (feature aane se pehle save hua tha)
-          // -> ek baar fresh scan karwa ke backfill karo.
-          const needEmaBackfill = cached.rows.every(r => r.ema_state == null);
-          if (!needEmaBackfill) {
-            console.log(`[SWING Cache Hit] ${week} (week) served from btst_setups.`);
-            return res.json({ success: true, source: 'database', date, week, isLive: false, scanMs: 0,
-                             count: cached.rows.length, data: cached.rows });
-          }
-          console.log(`[SWING Cache] ${week} rows lack EMA — re-scanning to backfill.`);
-        }
+      // ---- 1) manual 🔍 Scan = asli rebuild (ek click = ek scan) ----
+      if (forceRefresh) return res.json(await getWeekScan(week, strategyId, date, true));
+
+      // ---- 2) normal page path: sirf DB padho (live week HOYA ya purana week) ----
+      const db0 = await readWeekRows(week);
+      if (db0.rows.length > 0) {
+        return res.json({ success: true, source: 'database', date, week,
+                          isLive: week >= thisWeek, scanMs: 0, scannedAt: db0.scannedAt,
+                          count: db0.rows.length, data: db0.rows });
       }
 
-      // v10: 90s memory cache for the CURRENT week (auto-refresh + extra tabs)
-      if (week >= thisWeek && !forceRefresh && weekMem && weekMem.week === week &&
-          Date.now() - weekMem.at < WEEK_MEM_TTL) {
-        console.log(`[SWING Mem Cache] ${week} served from memory (${Math.round((Date.now() - weekMem.at) / 1000)}s old)`);
-        return res.json(weekMem.payload);
-      }
+      // ---- 3) is week ki rows pehle kabhi bani hi nahi -> ek baar scan (shared) ----
+      console.log(`[SWING DB] ${week}: no rows yet — one-time scan (single-flight).`);
+      return res.json(await getWeekScan(week, strategyId, date, false));
+    } catch (err) {
+      console.error('SWING Scan Error:', err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
 
-      // ---- Fresh weekly scan ----
+  // Pure indexed read — EK SELECT, same ordering jo frontend expect karta hai.
+  async function readWeekRows(week) {
+    const r = await db.query(
+      `SELECT *, sector_name AS sector,
+              to_char(MAX(last_scan_at) OVER () AT TIME ZONE 'Asia/Kolkata','YYYY-MM-DD HH24:MI') AS scanned_at
+       FROM btst_setups
+       WHERE scan_date = $1::date AND COALESCE(timeframe,'DAILY') = 'WEEKLY'
+       ORDER BY CASE WHEN is_breakout='Yes' THEN 0 WHEN is_breakout='False Break' THEN 1
+                     WHEN is_breakout='No' THEN 2 ELSE 3 END ASC,
+                change_pct DESC NULLS LAST`,
+      [week]
+    );
+    return { rows: r.rows, scannedAt: r.rows[0]?.scanned_at || null };
+  }
+
+  // Single-flight: ek hi week ke liye ek hi scan chalega, baaki wait karke wahi payload paayenge.
+  async function getWeekScan(week, strategyId, date, manual) {
+    if (scanInflight && scanInflight.week === week && scanInflight.strategyId === strategyId) {
+      console.log(`[SWING Single-Flight] ${week} scan pehle se chal raha hai — share kar rahe hain${manual ? ' (manual click)' : ''}.`);
+      return scanInflight.p;
+    }
+    const p = runWeekScan(week, strategyId, date)
+      .finally(() => { if (scanInflight && scanInflight.p === p) scanInflight = null; });
+    scanInflight = { week, strategyId, p };
+    return p;
+  }
+
+  // ---------------------------------------------------------------- FULL SCAN (ab sirf server-side se call hoti hai)
+  async function runWeekScan(week, strategyId, date) {
+    try {
+      const thisWeek = weekStart(istWall().toISOString().slice(0, 10));
+      console.log(`🌊 [SWING Scan] ${week} — weekly SQL + per-stock EMA/52w (source: ${date === week ? 'job/page' : 'page'}).`);
       const sql = `
         WITH weekly_data AS (
           SELECT sym,
@@ -337,19 +384,91 @@ export function registerSwingRoutes(app, db, getSectorRanks) {
             breakout_ts = COALESCE(btst_setups.breakout_ts, EXCLUDED.breakout_ts),
             breakout_time_ist = COALESCE(btst_setups.breakout_time_ist, EXCLUDED.breakout_time_ist),
             "52_week_high" = COALESCE(btst_setups."52_week_high", EXCLUDED."52_week_high"),
-            "52_week_low" = COALESCE(btst_setups."52_week_low", EXCLUDED."52_week_low")
+            "52_week_low" = COALESCE(btst_setups."52_week_low", EXCLUDED."52_week_low"),
+            last_scan_at = NOW()
         `, values);
       }
 
-      const payload = { success: true, date, week, isLive: week >= thisWeek, scanMs: Date.now() - t0,
-                        count: data.length, data };
-      if (week >= thisWeek) weekMem = { week, at: Date.now(), payload };   // v10
-      res.json(payload);
+      // v10.1: jo rows ab setup list me nahi rahi (mother engulfing toot gaya) unhe
+      // DB se hatao — warna pure hafte ghost setups armed dikhenge. Jo tick-stamped
+      // hain (breakout ho chuka) ya 'Yes'/'Ignore' hain, unhe CHHEDA NAHI jaata.
+      if (PRUNE_GHOSTS && data.length > 0) {
+        try {
+          const del = await db.query(
+            `DELETE FROM btst_setups
+              WHERE scan_date = $1::date AND COALESCE(timeframe,'DAILY') = 'WEEKLY'
+                AND breakout_ts IS NULL AND COALESCE(is_breakout,'No') = 'No'
+                AND token::text <> ALL($2::text[])`,
+            [week, data.map(d => String(d.token))]
+          );
+          if (del.rowCount) console.log(`🧹 [SWING Scan] ${del.rowCount} ghost rows removed from ${week}`);
+        } catch (e) { console.warn('SWING ghost prune failed:', e.message); }
+      }
+
+      // EMA jo Yahoo fail me chhoot gaye the — scan ke turant baad ek chhota backfill
+      await backfillMissingEma(week);
+
+      return { success: true, source: 'scan', date, week, isLive: week >= thisWeek,
+               scanMs: Date.now() - t0, scannedAt: istStamp(), count: data.length, data };
     } catch (err) {
       console.error('SWING Scan Error:', err);
-      res.status(500).json({ success: false, error: err.message });
+      throw err;
     }
-  });
+  }
+
+  // Sirf un rows ka EMA nikalo jisme column NULL hai (Yahoo calls kam, poora scan nahi).
+  async function backfillMissingEma(week) {
+    try {
+      const { rows } = await db.query(
+        `SELECT sym, mother_date FROM btst_setups
+          WHERE scan_date = $1::date AND COALESCE(timeframe,'DAILY') = 'WEEKLY' AND ema_state IS NULL`,
+        [week]
+      );
+      if (!rows.length) return;
+      let fixed = 0;
+      for (const r of rows) {
+        const e = await ema10VsMother(r.sym, r.mother_date);
+        if (!e) continue;
+        await db.query(
+          `UPDATE btst_setups SET ema_state = $1, ema_dist_pct = $2
+            WHERE scan_date = $3::date AND sym = $4 AND mother_date::date = $5::date AND ema_state IS NULL`,
+          [e.state, e.dist, week, r.sym, String(r.mother_date).slice(0, 10)]
+        );
+        fixed++;
+      }
+      console.log(`🧵 [SWING EMA backfill] ${week}: ${rows.length} missing me se ${fixed} bhar diye.`);
+    } catch (e) { console.warn('SWING EMA backfill failed:', e.message); }
+  }
+
+  /* ── v10.1 — the ONLY weekly scan: har trading din market band hone ke baad
+     ek baar (15:45 IST). Browser se scan aana band ho gaya hai, isliye live-week
+     rows taaza rakhna isi job ka kaam hai. Din me 1 scan, pehle 900+ hote the. ── */
+  setInterval(async () => {
+    try {
+      const t = istWall();
+      const dow = t.getUTCDay();                              // 0 = Sunday
+      if (dow === 0 || dow === 6) return;                      // weekends skip
+      if (t.getUTCHours() < AUTO_SCAN_HOUR_IST) return;
+      if (t.getUTCHours() === AUTO_SCAN_HOUR_IST && t.getUTCMinutes() < AUTO_SCAN_MIN_IST) return;
+
+      const today = t.toISOString().slice(0, 10);
+      if (lastAutoScanDay === today) return;
+
+      const week = weekStart(today);
+      const done = await db.query(
+        `SELECT 1 FROM btst_setups
+          WHERE scan_date = $1::date AND COALESCE(timeframe,'DAILY') = 'WEEKLY'
+            AND (last_scan_at AT TIME ZONE 'Asia/Kolkata')::date = $2::date LIMIT 1`,
+        [week, today]
+      );
+      lastAutoScanDay = today;                                 // din me ek hi chance
+      if (done.rows.length) { console.log(`🌊 [SWING Cron] ${week} aaj already scan ho chuka hai.`); return; }
+
+      console.log(`🌊 [SWING Cron] post-close scan: ${week}`);
+      const out = await getWeekScan(week, 'momentum', today, false);
+      console.log(`🌊 [SWING Cron] ${week} done — ${out.count} rows saved · ${out.scanMs}ms`);
+    } catch (e) { console.warn('SWING Cron:', e.message); }
+  }, 60 * 1000);
 
   // ---------------------------------------------------------------- ARM / DISARM
   // v9: no more Start/Stop buttons in the UI — the frontend calls this SILENTLY

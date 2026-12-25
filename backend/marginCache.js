@@ -46,6 +46,25 @@ const SELECT_COLS = `sym, kotak_sym, mtf_leverage, intraday_leverage,
                      mtf_eligible, intraday_eligible, ref_price, ref_date,
                      mtf_fetched_at, intraday_fetched_at, kotak_token`;
 
+// ── schema self-heal (step 5) ──────────────────────────────────────────
+// `angel_token` is NOT NULL on this table, but kotak_margin_cache is a KOTAK-ONLY
+// table — a Kotak website-sync row carries no Angel token, so until the column is
+// nullable the whole multi-row bulkUpsert chunk gets rejected ("null value in
+// column angel_token violates not-null constraint"). Relax it once per process,
+// guarded + idempotent (re-running DROP NOT NULL is a no-op). UNIQUE index
+// uq_kotak_margin_token still allows multiple NULLs (PG treats NULLs as distinct),
+// and existing manual/Angel rows keep their token untouched.
+let _angelTokenNullableChecked = false;
+async function ensureBulkSchema(db) {
+  if (_angelTokenNullableChecked) return;
+  _angelTokenNullableChecked = true;
+  try {
+    await db.query(`ALTER TABLE kotak_margin_cache ALTER COLUMN angel_token DROP NOT NULL`);
+  } catch (e) {
+    console.warn('[margin-cache] angel_token DROP NOT NULL skipped:', e.message);
+  }
+}
+
 export function makeMarginCache(db) {
   // ── READ one row by symbol ────────────────────────────────────────
   async function read(sym) {
@@ -128,7 +147,7 @@ export function makeMarginCache(db) {
 
   // ── WRITE-BACK: ek real Kotak margin result ko table me daal do ───
   // UPDATE-then-INSERT (unique index ki dependency nahi). Manual leverage
-  // value ko dabata nahi — COALESCE seNULL hi rehne deta hai.
+  // value ko dabata nahi — COALESCE se NULL hi rehne deta hai.
   async function upsert({ sym, product, price, perShare: ps, token = null }) {
     const p = productOf(product);
     const c = COLS[p];
@@ -194,6 +213,7 @@ export function makeMarginCache(db) {
       clean.push({ key, lev: lev ?? null, mps: mps !== null && mps > 0 ? mps.toFixed(4) : null, rp: rp !== null && rp > 0 ? rp.toFixed(2) : null, el });
     }
     if (!clean.length) return { inserted: 0, skipped: (rows || []).length };
+    await ensureBulkSchema(db);   // angel_token nullable hona chahiye warna naya Kotak row INSERT fail
     let inserted = 0, skipped = 0;
     const CHUNK = 500;
     for (let i = 0; i < clean.length; i += CHUNK) {

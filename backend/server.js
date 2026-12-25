@@ -63,7 +63,7 @@ import {
 
 import { registerAdminRoutes } from './admin.js';
 import { registerBtstRoutes } from './btstRoutes.js'; 
-import { registerWatchlistRoutes, markKotakLoginAttempt, RELOAD_INTERNAL_KEY } from './watchlistRoutes.js'; // <-- ADD THIS
+import { registerWatchlistRoutes, markKotakLoginAttempt } from './watchlistRoutes.js'; // <-- ADD THIS
 import { ensureTradeModeColumn, registerTradeModeRoutes, getTradeMode } from './tradeMode.js';
 import { generateAIPlan } from './aiAnalyzer.js';
 
@@ -2558,33 +2558,6 @@ function scheduleMorningPreload() {
 }
 
 // ─── v7: Kotak MTF margin cache reload (step 5) ──────────────────────
-// Kotak has NO bulk margin-rate API (official docs, verified 2026-12-25), so
-// this triggers the throttled per-stock sweep in watchlistRoutes.js —
-// POST /api/watchlist/margin/reload with the internal key. No new setInterval:
-// one boot attempt + one daily 09:15 entry (same setTimeout pattern as the
-// rest of the scheduler block).
-async function reloadKotakMargins(reason = 'boot') {
-  try {
-    const r = await fetch('http://127.0.0.1:' + PORT + '/api/watchlist/margin/reload', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ internalKey: RELOAD_INTERNAL_KEY, username: 'admin', limit: 300 })
-    });
-    const j = await r.json().catch(() => ({}));
-    console.log(`🧾 [margin-reload:${reason}]`, JSON.stringify(j).slice(0, 200));
-  } catch (e) {
-    console.warn(`[margin-reload:${reason}] failed:`, e.message);
-  }
-}
-function scheduleMarginReloadDaily() {
-  const ms = msUntil(9, 15);
-  console.log(`⏰ Next Kotak margin reload at 09:15 (in ${Math.round(ms / 60000)} min)`);
-  setTimeout(async () => {
-    await reloadKotakMargins('09:15');
-    scheduleMarginReloadDaily();
-  }, ms);
-}
-
 function startMarginRefreshLoop() {
   setInterval(() => {
     const ist = getIST();
@@ -2774,14 +2747,11 @@ app.listen(PORT, async () => {
   scheduleAIPostMarket();
   scheduleAIPreMarketCheck();
   startMarginRefreshLoop();
-  scheduleMarginReloadDaily();
-  // v7 step 5: one sweep ~20s after boot (route itself checks the Kotak session).
-  setTimeout(() => reloadKotakMargins('boot'), 20000);
 
   maybeRefreshMargins('angelone', { force: true }).catch(() => {});
 
   setInterval(updateMarketBreadth, 5000);
 
-  console.log('ℹ️  Schedule: WS@9:14:55 | BS@9:15 (every min) | HLC@15:31 | AI@16:30 | Preload@9:00 | Margins@5min | MTF-reload@09:15');
+  console.log('ℹ️  Schedule: WS@9:14:55 | BS@9:15 (every min) | HLC@15:31 | AI@16:30 | Preload@9:00 | Margins@5min');
   console.log('⚠️  MANUAL-ONLY (button driven): 📥 Fetch Historical (5-min) | 📈 Fetch Volume History (ONE_DAY)');
 });

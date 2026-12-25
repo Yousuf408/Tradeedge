@@ -41,7 +41,7 @@ import { placeOrder as placeKotakOrder, modifyOrder as modifyKotakOrder, getOrde
 import { calculateOrderMargin, getMargins, getHoldings, getPositions, KotakSessionExpiredError } from './brokers/kotak/Kotak_Portfolio.js';
 import { loginKotak, getKotakSession, logoutKotak } from './brokers/kotak/Kotak_Auth.js';
 import { makeMarginCache } from './marginCache.js';   // kotak_margin_cache read/write
-import { syncWebMargins } from './brokers/kotak/Kotak_MarginList.js';   // v7 step 5: Kotak public margin list
+import { syncWebBoth } from './brokers/kotak/Kotak_MarginList.js';   // v7 step 5: Kotak public margin list
 import { getTradeMode } from './tradeMode.js';        // ONLY for the BTST page gate — watchlist never uses it
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
@@ -52,9 +52,6 @@ const activeWatchlist = new Map(); // Map<userId, Array<order>>
 const BOOT_TS = Date.now();
 export const markKotakLoginAttempt = () => { if (!kotakLoginStartedAt) kotakLoginStartedAt = Date.now(); };
 let kotakLoginStartedAt = 0;
-// Internal (no-JWT) caller token for POST /margin/reload — used by the
-// server.js boot hook and the daily 09:15 schedule. Random per boot.
-export const RELOAD_INTERNAL_KEY = process.env.MARGIN_RELOAD_KEY || (Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
 const marginCheckCooldown = new Map(); // Map<rowId, lastKotakAttemptMs> — never hammer Kotak
 const balanceCache = new Map(); // Map<username, { at, value, used, source, stale }>
 
@@ -125,6 +122,9 @@ export function registerWatchlistRoutes(app, deps) {
       // v7: bulk margin write (mcache.bulkUpsert) needs a conflict target.
       await db.query(`CREATE UNIQUE INDEX IF NOT EXISTS uq_kmc_sym ON kotak_margin_cache (sym)`)
         .catch(e => console.warn('[margin-cache] uq_kmc_sym index not created:', e.message));
+      // v7: Kotak website-sync seeds scrip_name (from the MTF list) so MIS rows can be matched by name.
+      await db.query(`ALTER TABLE kotak_margin_cache ADD COLUMN IF NOT EXISTS scrip_name TEXT`)
+        .catch(e => console.warn('[margin-cache] scrip_name column:', e.message));
       // First-seen price of the day per symbol → DAY P&L reference ("vs open").
       // Written once per symbol per day by /portfolio/data; survives restarts.
       await db.query(`
@@ -468,161 +468,34 @@ export function registerWatchlistRoutes(app, deps) {
     })();
   }
 
-  // ─── 1c. BULK MARGIN RELOAD (step 5) ─────────────────────────
-  // ⚠️ Verified 2026-12-25 against the official Kotak Neo docs
-  // (docs/portfolio-and-funds-apis/margins.md + limits.md): Kotak exposes NO
-  // scrip-wise / day-wise bulk margin-rate REST endpoint — /quick/user/check-margin
-  // is per-stock only. So "bulk" = one throttled sweep of liveMarginCheck over
-  // symbols still missing mtf_leverage (write-back via mcache.upsert, which uses
-  // COALESCE -> manually entered leverage is never overwritten).
-  const marginReload = { running: false, done: 0, total: 0, updated: 0, skipped: 0, failed: 0, startedAt: 0, finishedAt: 0 };
-  const RELOAD_CONCURRENCY = 3;                    // never hammer RMS
-  const RELOAD_SPACING_MS = 200;                   // stagger between calls
-  const RELOAD_MAX_ROWS = Number(process.env.MARGIN_RELOAD_MAX_ROWS || 300);
-
-  // v7 fix: boot/scheduler calls carry no JWT -> accept the internal key instead
-  const reloadAuth = (req, res, next) =>
-    (req.body?.internalKey && req.body.internalKey === RELOAD_INTERNAL_KEY) ? next() : auth(req, res, next);
-  router.post('/margin/reload', reloadAuth, async (req, res) => {
+  // ─── 1c. SYNC FROM KOTAK WEBSITE (MTF + Intraday, the real bulk path) ──
+  // Kotak publishes MTF (scrip_name + nse_symbol + leverage) and MIS/Cash
+  // (scrip_name + multiple, NO symbol) on its public margin pages. We fetch
+  // BOTH in one press: the MTF pass also seeds the scrip_name column, and the
+  // MIS pass joins scrip_name → NSE symbol (same Kotak scrip master) so the
+  // intraday leverage lands in the right row's intraday_leverage column.
+  // Admin-only. bulkUpsert uses COALESCE(existing,new) → manual values survive.
+  const webSync = { running: false, pages: 0, mtfParsed: 0, mtfWritten: 0, misParsed: 0, misMatched: 0, misWritten: 0, startedAt: 0, finishedAt: 0, error: '' };
+  router.post('/margin/sync-web', auth, async (req, res) => {
     try {
-      const internal = req.body?.internalKey && req.body.internalKey === RELOAD_INTERNAL_KEY;
-      const username = internal ? (req.body.username || 'admin') : getUser(req);
-      if (!(await kotakSessionReady(username))) {
-        return res.status(409).json({ success: false, error: 'kotak_session_not_ready' });
-      }
-      if (marginReload.running) return res.json({ success: true, started: false, ...marginReload });
-
-      const onlyNull = req.body?.onlyNull !== false;
-      const want = Math.max(1, Math.min(Number(req.body?.limit) || RELOAD_MAX_ROWS, 1000));
-      const { rows } = await db.query(`
-        SELECT UPPER(w.sym) AS sym, MAX(w.token) AS token,
-               COALESCE((ARRAY_AGG(w.fill_price  ORDER BY w.id DESC))[1],
-                        (ARRAY_AGG(w.target_price ORDER BY w.id DESC))[1]) AS price   -- v7 fix: manual_watchlist has NO price column
-          FROM manual_watchlist w
-         WHERE w.user_id = $1
-           AND w.status IN ('EXECUTED','OPEN','FILLED')
-           AND COALESCE(w.fill_price, w.target_price) > 0
-           AND UPPER(w.sym) !~ '^(NIFTY\s?50|BANKNIFTY|FINNIFTY|MIDCPNIFTY|SENSEX|INDIA\s?VIX)$'
-           ${onlyNull ? "AND NOT EXISTS (SELECT 1 FROM kotak_margin_cache c\n                          WHERE UPPER(c.kotak_sym) = UPPER(w.sym) || '-EQ'\n                            AND c.mtf_leverage IS NOT NULL)" : ''}
-         GROUP BY 1
-         ORDER BY 1
-         LIMIT $2`, [username, want]);
-
-      Object.assign(marginReload, { running: true, done: 0, updated: 0, skipped: 0, failed: 0, total: rows.length, startedAt: Date.now(), finishedAt: 0 });
-      res.json({ success: true, started: true, total: rows.length, updated: 0 });
-
-      (async () => {
-        const queue = [...rows];
-        try {
-          await Promise.all(Array.from({ length: Math.min(RELOAD_CONCURRENCY, queue.length) }, async () => {
-            while (queue.length) {
-              const r = queue.shift();
-              try {
-                const m = await liveMarginCheck(username, r.sym, Number(r.price), 'MTF', r.token, 1);
-                if (m && m.perShare > 0) marginReload.updated++; else marginReload.skipped++;
-              } catch (e) { marginReload.failed++; }
-              marginReload.done++;
-              await new Promise(r2 => setTimeout(r2, RELOAD_SPACING_MS));
-            }
-          }));
-          console.log(`🧾 [margin-reload] ${marginReload.updated}/${marginReload.total} saved (skip ${marginReload.skipped}, fail ${marginReload.failed}, ${Math.round((Date.now() - marginReload.startedAt) / 1000)}s)`);
-        } finally {
-          marginReload.running = false; marginReload.finishedAt = Date.now();
-        }
-      })();
-    } catch (err) {
-      console.error('[margin-reload]', err.message);
-      res.status(500).json({ success: false, error: err.message });
-    }
-  });
-
-  router.get('/margin/reload/status', reloadAuth, (req, res) => {
-    res.json({ success: true, ...marginReload, secs: marginReload.startedAt ? Math.round(((marginReload.finishedAt || Date.now()) - marginReload.startedAt) / 1000) : 0 });
-  });
-
-  // ─── 1c-2. SYNC FROM KOTAK WEBSITE (the real bulk path) ──────
-  // Kotak publishes its MTF list (scrip + leverage_multiple) on the public
-  // margin pages — no broker session, no API key. Watchlist page button:
-  // "🌐 Sync from Kotak website" → POST /api/watchlist/margin/sync-web
-  const webSync = { running: false, mode: '', pages: 0, parsed: 0, updated: 0, skipped: 0, startedAt: 0, finishedAt: 0, error: '' };
-  router.post('/margin/sync-web', reloadAuth, async (req, res) => {
-    try {
-      const internal = req.body?.internalKey && req.body.internalKey === RELOAD_INTERNAL_KEY;
-      if (!internal && getUser(req) !== 'admin') return res.status(403).json({ success: false, error: 'admin only' });
+      if (getUser(req) !== 'admin') return res.status(403).json({ success: false, error: 'admin only' });
       if (webSync.running) return res.json({ success: true, started: false, ...webSync });
-      const mode = String(req.body?.mode || 'MTF').toUpperCase();
       const maxPages = Math.max(1, Math.min(Number(req.body?.maxPages) || 200, 400));
-      Object.assign(webSync, { running: true, mode, pages: 0, parsed: 0, updated: 0, skipped: 0, startedAt: Date.now(), finishedAt: 0, error: '' });
-      res.json({ success: true, started: true, mode });
+      Object.assign(webSync, { running: true, pages: 0, mtfParsed: 0, mtfWritten: 0, misParsed: 0, misMatched: 0, misWritten: 0, startedAt: Date.now(), finishedAt: 0, error: '' });
+      res.json({ success: true, started: true });
       (async () => {
         try {
-          const r = await syncWebMargins({ mcache, product: mode, maxPages, log: (m) => console.log(String(m)) });
-          webSync.pages = r.pages; webSync.parsed = r.parsed; webSync.updated = r.inserted; webSync.skipped = r.skipped;
-          if (!r.inserted) webSync.error = 'nothing written — Kotak page exposes no NSE symbol for this list';
-          console.log(`🌐 [margin-sync-web] ${mode}: ${r.inserted}/${r.parsed} rows (${r.pages} pages)`);
-        } catch (e) {
-          webSync.error = e.message; console.error('[margin-sync-web]', e.message);
-        } finally { webSync.running = false; webSync.finishedAt = Date.now(); }
+          const r = await syncWebBoth({ mcache, maxPages, log: (m) => console.log(String(m)) });
+          Object.assign(webSync, { pages: r.pages, mtfParsed: r.mtfParsed, mtfWritten: r.mtfWritten, misParsed: r.misParsed, misMatched: r.misMatched, misWritten: r.misWritten });
+          if (!r.mtfWritten) webSync.error = 'MTF list wrote 0 rows';
+          console.log(`🌐 [margin-sync-web] MTF ${r.mtfWritten}/${r.mtfParsed} · MIS ${r.misWritten}/${r.misMatched} matched of ${r.misParsed} (${r.pages} pages)`);
+        } catch (e) { webSync.error = e.message; console.error('[margin-sync-web]', e.message); }
+        finally { webSync.running = false; webSync.finishedAt = Date.now(); }
       })();
     } catch (e) { res.status(500).json({ success: false, error: e.message }); }
   });
-  router.get('/margin/sync-web/status', reloadAuth, (req, res) => {
+  router.get('/margin/sync-web/status', auth, (req, res) => {
     res.json({ success: true, ...webSync, secs: webSync.startedAt ? Math.round(((webSync.finishedAt || Date.now()) - webSync.startedAt) / 1000) : 0 });
-  });
-
-  // ─── 1d. MTF LIST UPLOAD (the real bulk path) ────────────────
-  // Kotak's website publishes a daily MTF-eligible scrip list. Paste/upload that
-  // CSV here and every row goes into kotak_margin_cache in a few chunks.
-  // Header is auto-detected: needs a symbol column; leverage / margin-per-share /
-  // price / eligible columns optional. bulkUpsert uses COALESCE(existing, new),
-  // so values you entered by hand are never replaced.
-  function parseMarginCsv(text) {
-    const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(l => l && !/^-+$/.test(l));
-    if (!lines.length) return [];
-    const delim = (lines[0].match(/\t/g) || []).length > (lines[0].match(/,/g) || []).length ? '\t' : ',';
-    const norm = (c) => c.trim().toLowerCase().replace(/^["']|["']$/g, '').replace(/[^a-z0-9]+/g, '_');
-    const head = lines[0].split(delim).map(norm);
-    const pick = (names) => head.findIndex(h => names.includes(h));
-    const iSym = pick(['sym', 'symbol', 'scrip_code', 'scripcode', 'scrip', 'security', 'company_symbol', 'symbol_nse', 'scrip_name']);
-    if (iSym < 0) return [];
-    const iLev = pick(['mtf_leverage', 'leverage', 'lev', 'mtf', 'mtf_leverage_x', 'penalty', 'term', 'days', 'margin_pct', 'mtf_percent']);
-    const iMps = pick(['mtf_margin_per_share', 'margin_per_share', 'mps', 'margin', 'margin_amount', 'mrgn_per_shr']);
-    const iPr  = pick(['ref_price', 'close_price', 'market_price', 'price', 'close', 'ltp', 'rate', 'prev_close']);
-    const iEl  = pick(['mtf_eligible', 'eligible', 'is_mtf', 'allowed']);
-    const num = (v) => { const n = parseFloat(String(v == null ? '' : v).replace(/[^0-9.\-]/g, '')); return isFinite(n) ? n : null; };
-    return lines.slice(1).map((ln) => {
-      const c = ln.split(delim);
-      // fallback: if the "symbol" column is a numeric scrip id but a name column
-      // exists, take the letter-based column instead (Kotak CSVs do this)
-      let raw = c[iSym];
-      if (/^[0-9.\s]+$/.test(String(raw || '').trim())) {
-        const alt = c.find((v, k) => k !== iSym && /^[A-Z][A-Z0-9&_.|+-]{1,21}$/.test(String(v || '').toUpperCase().trim()));
-        if (alt) raw = alt;
-      }
-      const sym = String(raw || '').toUpperCase().replace(/\.NS$/, '').replace(/[-|](EQ|BZ|BE|SM|ST)$/, '').trim();
-      if (!/^(?=.*[A-Z])[A-Z0-9&_.|+-]{2,22}$/.test(sym) || /^(NIFTY|BANKNIFTY|SENSEX|INDIA)/.test(sym)) return null;   // must contain a letter -> numeric scrip ids / index rows skipped
-      return { sym, lev: iLev >= 0 ? num(c[iLev]) : null, mps: iMps >= 0 ? num(c[iMps]) : null,
-               price: iPr >= 0 ? num(c[iPr]) : null,
-               el: iEl >= 0 ? /^(1|y|yes|true|mtf)$/i.test(String(c[iEl]).trim()) : true };
-    }).filter(r => r && (r.lev || r.mps));
-  }
-
-  router.post('/margin/upload', auth, async (req, res) => {
-    try {
-      const product = String(req.body?.product || 'MTF').toUpperCase();
-      const raw = typeof req.body?.csv === 'string' ? req.body.csv : null;
-      const rows = Array.isArray(req.body?.rows) ? req.body.rows : (raw ? parseMarginCsv(raw) : []);
-      if (!rows.length) return res.status(400).json({ success: false, error: 'no parseable rows (check header: symbol + leverage/margin)' });
-      const out = await mcache.bulkUpsert(
-        rows.map(r => ({ sym: r.sym || r.symbol, lev: r.lev ?? r.mtf_leverage ?? r.leverage, marginPerShare: r.mps ?? r.margin_per_share ?? r.marginPerShare, refPrice: r.price ?? r.ref_price ?? r.refPrice, eligible: r.el ?? r.mtf_eligible ?? true })),
-        product
-      );
-      console.log(`🧾 [margin-cache] UPLOAD ${product}: ${rows.length} rows parsed -> ${out.inserted} written`);
-      res.json({ success: true, parsed: rows.length, updated: out.inserted, skipped: out.skipped });
-    } catch (e) {
-      console.error('[margin-upload]', e.message);
-      res.status(500).json({ success: false, error: e.message });
-    }
   });
 
   // BTST/Swing engine ke liye: entry time pe SIRF us ek stock ka fresh margin.
@@ -702,7 +575,7 @@ export function registerWatchlistRoutes(app, deps) {
             userMargin: userMargin.toFixed(2),
             brokerMargin: Math.max(0, totalValue - userMargin).toFixed(2),
             totalValue: totalValue.toFixed(2),
-            availableBalance: (bc && bcAge < 60000 && bc.value != null) ? Number(bc.value).toFixed(2) : null
+            availableBalance: (bc && bc.value != null) ? Number(bc.value).toFixed(2) : null
           });
         }
       }

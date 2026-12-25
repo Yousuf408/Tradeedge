@@ -208,9 +208,10 @@ export function makeMarginCache(db) {
       const mps = r.marginPerShare == null || r.marginPerShare === '' ? null : Number(r.marginPerShare);
       const rp  = r.refPrice == null || r.refPrice === '' ? null : Number(r.refPrice);
       const el  = r.eligible === undefined ? true : !!r.eligible;
+      const nm  = r.name == null || r.name === '' ? null : String(r.name).replace(/\s+/g, ' ').trim().slice(0, 120);
       if (!(lev === null || lev > 0) || !(mps === null || mps > 0)) continue;
       if (lev === null && mps === null) continue;              // nothing usable
-      clean.push({ key, lev: lev ?? null, mps: mps !== null && mps > 0 ? mps.toFixed(4) : null, rp: rp !== null && rp > 0 ? rp.toFixed(2) : null, el });
+      clean.push({ key, lev: lev ?? null, mps: mps !== null && mps > 0 ? mps.toFixed(4) : null, rp: rp !== null && rp > 0 ? rp.toFixed(2) : null, el, name: nm });
     }
     if (!clean.length) return { inserted: 0, skipped: (rows || []).length };
     await ensureBulkSchema(db);   // angel_token nullable hona chahiye warna naya Kotak row INSERT fail
@@ -220,18 +221,19 @@ export function makeMarginCache(db) {
       const part = clean.slice(i, i + CHUNK);
       const vals = [], params = [];
       part.forEach((r, j) => {
-        const a = j * 5;
-        vals.push(`($${a + 1}, $${a + 2}, $${a + 3}, $${a + 4}, $${a + 5})`);
-        params.push(r.key, `${r.key}-EQ`, r.lev, r.mps, r.el);
+        const a = j * 6;
+        vals.push(`($${a + 1}, $${a + 2}, $${a + 3}, $${a + 4}, $${a + 5}, $${a + 6})`);
+        params.push(r.key, `${r.key}-EQ`, r.lev, r.mps, r.el, r.name);
       });
       try {
         const res = await db.query(`
-          INSERT INTO kotak_margin_cache (sym, kotak_sym, ${c.lev}, ${c.mps}, ${c.el})
+          INSERT INTO kotak_margin_cache (sym, kotak_sym, ${c.lev}, ${c.mps}, ${c.el}, scrip_name)
           VALUES ${vals.join(', ')}
           ON CONFLICT (sym) DO UPDATE SET
             ${c.lev} = COALESCE(kotak_margin_cache.${c.lev}, EXCLUDED.${c.lev}),
             ${c.mps} = COALESCE(kotak_margin_cache.${c.mps}, EXCLUDED.${c.mps}),
             ${c.el}  = COALESCE(kotak_margin_cache.${c.el},  EXCLUDED.${c.el}),
+            scrip_name = COALESCE(kotak_margin_cache.scrip_name, EXCLUDED.scrip_name),
             ${c.ts}  = CASE WHEN EXCLUDED.${c.lev} IS NOT NULL OR EXCLUDED.${c.mps} IS NOT NULL
                             THEN NOW() ELSE kotak_margin_cache.${c.ts} END,
             updated_at = NOW()`,

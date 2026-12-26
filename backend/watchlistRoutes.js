@@ -39,7 +39,7 @@
 import express from 'express';
 import { placeOrder as placeKotakOrder, modifyOrder as modifyKotakOrder, getOrderBook as getKotakOrderBook } from './brokers/kotak/Kotak_Orders.js';
 import { calculateOrderMargin, getMargins, getHoldings, getPositions, KotakSessionExpiredError } from './brokers/kotak/Kotak_Portfolio.js';
-import { loginKotak, getKotakSession, logoutKotak } from './brokers/kotak/Kotak_Auth.js';
+import { loginKotak, getKotakSession, logoutKotak, getKotakLoginBlock, resetKotakLoginBackoff } from './brokers/kotak/Kotak_Auth.js';   // v12: + login backoff gate
 import { makeMarginCache } from './marginCache.js';   // kotak_margin_cache read/write
 import { syncWebBoth } from './brokers/kotak/Kotak_MarginList.js';   // v7 step 5: Kotak public margin list
 import { getTradeMode } from './tradeMode.js';        // ONLY for the BTST page gate — watchlist never uses it
@@ -60,6 +60,24 @@ const balanceCache = new Map(); // Map<username, { at, value, used, source, stal
 // reports a dead session, e.g. stCode 1003 / 401).
 async function ensureKotakSession(userId, db, force = false) {
   if (!force && getKotakSession(userId)) return true; // Session is alive
+
+  /* v12 (2026-12-26) — THE STORM KILLER.
+     Before this line, EVERY failed margin/LTP call dropped into loginKotak
+     below. Kotak's WAF answers 503/303 + HTML while your UCC/IP is blocked →
+     the failed login itself refreshed the block → next failed call hit login
+     again → hundreds of logins a day, forever.
+     Now a failed login mutes this user (default 5 → 10 → 20 → 40 → 60 min,
+     env KOTAK_BACKOFF_MINUTES) and we return false. Everything downstream
+     already knows how to answer from the DB cache, so the page keeps working.
+     `force` (a genuine "Kotak says session is dead" re-login) still goes
+     through — once, because Kotak_Auth keeps it single-flight. */
+  if (!force) {
+    const blocked = getKotakLoginBlock(userId);
+    if (blocked) {
+      console.warn(`⏸️  [Kotak] session request for ${userId} refused — login backoff ${Math.ceil(blocked.retryInMs / 60000)}min left (last: HTTP ${blocked.lastStatus ?? '?'})`);
+      return false;
+    }
+  }
   if (force) logoutKotak(userId);
 
   try {
@@ -192,17 +210,83 @@ export function registerWatchlistRoutes(app, deps) {
   // Budget bifurcation: User = own funds (REAL Kotak RMS ordMrgn), Broker = extra funding.
   // NO estimates anywhere: when real margin is unavailable we store NULL and
   // the /list backfill auto-heals the row as soon as Kotak responds again.
-  async function computeBudgets(username, broker, sym, qty, price, product, side) {
+  /* v12 helper — pure DB read, ZERO network. Returns the same shape the
+     engine/BTST page already uses (marginCache.perShare), or null. */
+  async function cachedBudget(username, sym, qty, price, product, side) {
+    try {
+      const totalValue = Number(price) * Number(qty);
+      if (!(Number(qty) > 0) || !(Number(price) > 0)) return null;
+      const c = mcache.perShare(await mcache.read(sym), price, product);
+      if (!c || c.blocked || !(Number(c.perShare) > 0)) return null;
+      const userMargin = +(c.perShare * Math.max(1, Number(qty))).toFixed(2);
+      return {
+        userMargin,
+        brokerMargin: Math.max(0, totalValue - userMargin),
+        totalValue,
+        marginSource: 'cache',
+        cacheHow: c.how, cacheAgeDays: c.ageDays, cacheFresh: c.fresh, leverage: c.lev
+      };
+    } catch (e) {
+      console.error('[budget-cache] read:', e.message);
+      return null;
+    }
+  }
+
+  /* v12 helper — is a live Kotak RMS call allowed right now?
+     false when the login is in backoff, when the per-sym throttle says the
+     last call failed (cacheRefreshRetryAt, 15 min), and — for the routine
+     paths (throttle=true) — when this sym|product already produced a number
+     inside LIVE_REFRESH_MS (12h). The engine's pre-fire check passes
+     throttle=false so a REAL order still gets an exact, fresh RMS answer. */
+  const LIVE_REFRESH_MS = Number(process.env.KOTAK_MARGIN_LIVE_REFRESH_MIN || 720) * 60000; // 12h
+  const liveRefreshAt = new Map();       // sym|product -> last SUCCESSFUL live RMS
+  function kotakLiveAllowed(username, sym, product, throttle = false) {
+    const blocked = getKotakLoginBlock(username);
+    if (blocked) return { ok: false, reason: `login backoff ${Math.ceil(blocked.retryInMs / 60000)}min`, retryInMs: blocked.retryInMs };
+    const key = `${mcache.bareSym(sym)}|${String(product || 'MTF').toUpperCase()}`;
+    const failAt = cacheRefreshRetryAt.get(key) || 0;
+    if (Date.now() < failAt) return { ok: false, reason: `sym backoff ${Math.ceil((failAt - Date.now()) / 60000)}min`, retryInMs: failAt - Date.now() };
+    if (throttle) {
+      const last = liveRefreshAt.get(key) || 0;
+      if (Date.now() - last < LIVE_REFRESH_MS) return { ok: false, reason: `fresh RMS ${Math.round((Date.now() - last) / 60000)}min ago` };
+    }
+    return { ok: true };
+  }
+
+  async function computeBudgets(username, broker, sym, qty, price, product, side, { refreshLive = false } = {}) {
     const totalValue = Number(price) * Number(qty);
 
+    /* v12 (2026-12-26) — PRIORITY FLIPPED.
+       Margin/qty is arithmetic on leverage, and leverage already lives in
+       kotak_margin_cache (your manual values + every real RMS write-back).
+       So a DB row answers FIRST: instant, free, works while Kotak is down.
+       The live RMS call is now only a REFRESH (exact ordMrgn + cash), and it
+       is gated by the login backoff. Old behaviour — "NULL unless Kotak
+       answered" — was the reason the watchlist table showed "—" and the
+       reason every page load re-launched a login. */
+    const isSellSide = String(side || 'B').toUpperCase().startsWith('S');
+
     if (broker === 'kotak') {
+      /* v12 GUARD: an exit/SELL of holdings legitimately blocks ₹0 — that is a
+         REAL Kotak answer, never a leverage-division number. So SELL rows keep
+         the ORIGINAL path (live RMS → ₹0, NULL when Kotak is down) and only BUY
+         rows may take the cache shortcut. Portfolio/budget sums unchanged. */
+      const fromCache = isSellSide ? null : await cachedBudget(username, sym, qty, price, product, side);
+      if (fromCache) {
+        const gate = kotakLiveAllowed(username, sym, product, !refreshLive);
+        if (!gate.ok) {
+          console.log(`📦 [Budget] ${sym} ${product}: cache(${fromCache.cacheHow}) ₹${fromCache.userMargin} — no Kotak call (${gate.reason})`);
+          return fromCache;                            // blocked / throttled: still a full table
+        }
+        fromCache.needsLiveRefresh = true;             // exact RMS refresh allowed → upgrade below
+      }
+      const cachedResult = fromCache;
       try {
         const m = await withKotakSession(username, () =>
           calculateOrderMargin(username, sym, qty, price, product, side || 'B'));
         // v6: SELL of holdings legitimately blocks ₹0 — that is a REAL answer,
         // not a failure. Only BUY must have margin > 0 (old check flagged every
         // sell row as "margin unavailable" → NULL rows, 2-min backfill loop).
-        const isSellSide = String(side || 'B').toUpperCase().startsWith('S');
         if (m.success && m.marginAvailable && m.requiredMargin != null &&
             (Number(m.requiredMargin) > 0 || isSellSide)) {
           const userMargin = Number(m.requiredMargin);
@@ -211,11 +295,21 @@ export function registerWatchlistRoutes(app, deps) {
           //    hoke aata hai) — agli baar Kotak call nahi, BTST Qty DB se.
           mcache.upsert({ sym, product, price,
             perShare: +(userMargin / Math.max(1, Number(qty) || 1)).toFixed(2) });
+          liveRefreshAt.set(`${mcache.bareSym(sym)}|${String(product || 'MTF').toUpperCase()}`, Date.now());  // v12: 12h window restarts
           return { userMargin, brokerMargin: Math.max(0, totalValue - userMargin), totalValue, marginSource: 'kotak' };
         }
         mcache.markError(sym, product, m.error || 'no usable margin');
+        // v12: never throw away a cached BUY number because Kotak is unhappy.
+        if (cachedResult) {
+          console.warn(`⚠️  [Watchlist] ${sym}: live RMS unavailable (${m.error || 'no usable margin'}) — serving cache ₹${cachedResult.userMargin} (${cachedResult.cacheHow})`);
+          return { ...cachedResult, liveError: m.error || 'no usable margin' };
+        }
         console.error(`❌ [Watchlist] Real margin unavailable for ${sym}: ${m.error || 'Kotak sent no usable margin'} — storing NULL, auto-heals on next load`);
       } catch (e) {
+        if (cachedResult) {
+          console.warn(`⚠️  [Watchlist] ${sym}: live RMS threw (${e.message}) — serving cache ₹${cachedResult.userMargin}`);
+          return { ...cachedResult, liveError: e.message };
+        }
         console.error(`❌ [Watchlist] Real margin call failed for ${sym}: ${e.message}`);
       }
       return { userMargin: null, brokerMargin: null, totalValue, marginSource: 'unavailable' };
@@ -399,12 +493,15 @@ export function registerWatchlistRoutes(app, deps) {
             marginCheckCooldown.set(r.id, Date.now());
             try {
               const b = await computeBudgets(username, broker, r.sym, r.qty, r.target_price, r.product, r.side);
-              if (b.marginSource !== 'kotak') return; // leave NULL — retried on a later load
+              /* v12: 'cache' is an acceptable answer. Before, only Kotak-RMS rows
+                 were written, so every Kotak-blocked reload left the table at "—"
+                 and re-queued the row for another login (the storm). */
+              if (b.marginSource !== 'kotak' && b.marginSource !== 'cache') return; // leave NULL — retried on a later load
               await db.query(
                 `UPDATE manual_watchlist SET user_margin = $1, broker_margin = $2, total_value = $3 WHERE id = $4`,
                 [b.userMargin.toFixed(2), b.brokerMargin.toFixed(2), b.totalValue.toFixed(2), r.id]
               );
-              console.log(`🧾 [Watchlist] Margin cached in DB for #${r.id} ${r.sym}: User ₹${b.userMargin.toFixed(0)} | Broker ₹${b.brokerMargin.toFixed(0)}`);
+              console.log(`🧾 [Watchlist] Margin ${b.marginSource === 'kotak' ? 'cached in DB' : 'filled from leverage cache'} for #${r.id} ${r.sym}: User ₹${b.userMargin.toFixed(0)} | Broker ₹${b.brokerMargin.toFixed(0)}${b.marginSource === 'cache' ? ` (${b.cacheHow}, ${b.cacheAgeDays}d — exact RMS auto-heals later)` : ''}`);
             } catch (e) { /* stays NULL, retried later */ }
           };
           const queue = [...missingRows];
@@ -435,6 +532,13 @@ export function registerWatchlistRoutes(app, deps) {
 
   async function liveMarginCheck(username, sym, price, product, token, qty = 1) {
     if (isIndexSym(sym)) return null;
+    // v12: engine path. A login in backoff must NOT be re-launched by the
+    // entry engine — return null and let btstRoutes fall back to the
+    // leverage cache (which is exactly what it already does today).
+    if (getKotakLoginBlock(username)) {
+      console.warn(`⏸️  [Margin] ${sym}: live RMS skipped — Kotak login in backoff, using cache`);
+      return null;
+    }
     if (!(await kotakSessionReady(username))) return null;
     const m = await calculateOrderMargin(username, sym, qty, price, product, 'B', token || null);
     if (!(m && m.success && m.marginAvailable && Number(m.requiredMargin) > 0)) {
@@ -455,6 +559,7 @@ export function registerWatchlistRoutes(app, deps) {
   function refreshCacheInBackground(username, sym, price, product, token) {    const key = `${mcache.bareSym(sym)}|${String(product || 'MTF').toUpperCase()}`;
     if (!mcache.bareSym(sym) || !(price > 0) || cacheRefreshInflight.has(key)) return;
     if (Date.now() < (cacheRefreshRetryAt.get(key) || 0)) return;   // recent fail -> backoff
+    if (getKotakLoginBlock(username)) return;                       // v12: login muted → no doomed call
     cacheRefreshInflight.add(key);
     (async () => {
       try {
@@ -496,6 +601,49 @@ export function registerWatchlistRoutes(app, deps) {
   });
   router.get('/margin/sync-web/status', auth, (req, res) => {
     res.json({ success: true, ...webSync, secs: webSync.startedAt ? Math.round(((webSync.finishedAt || Date.now()) - webSync.startedAt) / 1000) : 0 });
+  });
+
+  /* ── v12: ONE place to answer "kya Kotak gate khula hai?" ───────────
+     GET /api/watchlist/margin/kotak-gate  (admin)
+     Shows the real reason per user: HTTP status of the last failed login,
+     how many minutes are left, plus how many RMS calls are throttled —
+     i.e. exactly the "503 = Kotak ki galti / 200 = hamari" answer. */
+  router.get('/margin/kotak-gate', auth, async (req, res) => {
+    try {
+      if (getUser(req) !== 'admin') return res.status(403).json({ success: false, error: 'admin only' });
+      const users = Array.from(new Set([getUser(req), ...balanceCache.keys()]));
+      const gates = {};
+      for (const u of users) {
+        const b = getKotakLoginBlock(u);
+        gates[u] = {
+          loginAllowed: !b,
+          sessionAlive: !!getKotakSession(u),
+          backoffLeftMin: b ? +(b.retryInMs / 60000).toFixed(1) : 0,
+          fails: b?.fails || 0,
+          lastLoginHttpStatus: b?.lastStatus ?? null,
+          lastLoginError: b?.lastError ?? null
+        };
+      }
+      res.json({
+        success: true,
+        users: gates,
+        symThrottled: cacheRefreshRetryAt.size,
+        symRefreshedIn12h: liveRefreshAt.size,
+        liveRefreshMinutes: Math.round(LIVE_REFRESH_MS / 60000),
+        backoffStepsMin: (process.env.KOTAK_BACKOFF_MINUTES || '5,10,20,40,60')
+      });
+    } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+  });
+
+  // Admin: user ne creds theek kar diye / Kotak ne unblock kar diya → mute hata do.
+  router.post('/margin/kotak-gate/reset', auth, async (req, res) => {
+    try {
+      if (getUser(req) !== 'admin') return res.status(403).json({ success: false, error: 'admin only' });
+      const target = String(req.body?.username || getUser(req));
+      resetKotakLoginBackoff(target);
+      cacheRefreshRetryAt.clear();
+      res.json({ success: true, reset: target });
+    } catch (e) { res.status(500).json({ success: false, error: e.message }); }
   });
 
   // BTST/Swing engine ke liye: entry time pe SIRF us ek stock ka fresh margin.
@@ -580,6 +728,37 @@ export function registerWatchlistRoutes(app, deps) {
         }
       }
 
+      /* ── v7.2/v12 COOL-OFF FALLBACK (watchlist panel) ──────────────
+         Login muted, or this sym's last RMS call failed → serve the leverage
+         cache instantly instead of ERR + auto-retry. This is what keeps the
+         margin/budget/qty table full while Kotak is blocking us. */
+      const askIsSell = String(side || 'B').toUpperCase().startsWith('S');
+      if (broker === 'kotak' && req.body.live !== true && !askIsSell) {
+        const gate = kotakLiveAllowed(username, sym, product, true);
+        if (!gate.ok) {
+          const c = await cachedBudget(username, sym, qty, ltp, product, side);
+          if (c) {
+            const bc = balanceCache.get(username);
+            console.log(`📦 [Margin] ${sym} ${product}: cooloff-cache ₹${c.userMargin} (${c.cacheHow}, ${c.cacheAgeDays}d) — RMS skipped: ${gate.reason}`);
+            return res.json({
+              success: true, source: 'cache', cached: true, stale: !c.cacheFresh,
+              cacheHow: c.cacheHow, cacheAgeDays: c.cacheAgeDays, leverage: c.leverage,
+              userMargin: c.userMargin.toFixed(2),
+              brokerMargin: c.brokerMargin.toFixed(2),
+              totalValue: c.totalValue.toFixed(2),
+              availableBalance: (bc && bc.value != null) ? Number(bc.value).toFixed(2) : null,
+              rmsSkipped: gate.reason, retryInMs: gate.retryInMs || null
+            });
+          }
+          // nothing cached at all → honest WAIT (no retry storm)
+          return res.json({
+            success: false, source: 'cooloff', retry: false,
+            error: `Kotak RMS paused (${gate.reason}) and ${sym} has no row in kotak_margin_cache — add its leverage once and the table fills instantly`,
+            retryInMs: gate.retryInMs || null, totalValue: totalValue.toFixed(2)
+          });
+        }
+      }
+
       if (broker === 'kotak') {
         // v6 burst coalescing: concurrent identical asks share ONE Kotak RMS
         // call (debounce fixes serial keystrokes; this fixes double 'change'
@@ -632,13 +811,30 @@ export function registerWatchlistRoutes(app, deps) {
             };
           }
 
-          // No real margin → honest error, frontend auto-retries (CAPPED to 3).
-          // NEVER estimates.
+          // v12: an RMS failure now mutes the sym (15 min) so the next panel
+          // draw goes to cache instead of re-login, and the frontend stops
+          // hammering (retry:false during a mute, otherwise the old 3-retry).
+          const key = `${mcache.bareSym(sym)}|${String(product || 'MTF').toUpperCase()}`;
+          cacheRefreshRetryAt.set(key, Date.now() + CACHE_RETRY_MS);
+          const fromCache = askIsSell ? null : await cachedBudget(username, sym, qty, ltp, product, side);
+          if (fromCache) {
+            console.warn(`⚠️  [Watchlist] ${sym}: RMS failed (${marginRes.error}) — serving cache ₹${fromCache.userMargin}`);
+            return {
+              success: true, source: 'cache', cached: true, stale: !fromCache.cacheFresh,
+              cacheHow: fromCache.cacheHow, cacheAgeDays: fromCache.cacheAgeDays, leverage: fromCache.leverage,
+              userMargin: fromCache.userMargin.toFixed(2),
+              brokerMargin: fromCache.brokerMargin.toFixed(2),
+              totalValue: fromCache.totalValue.toFixed(2),
+              rmsError: marginRes.error || 'Kotak returned no usable margin data'
+            };
+          }
+          const blockedNow = getKotakLoginBlock(username);
           console.error(`❌ [Watchlist] Real margin failed for ${sym}: ${marginRes.error || 'Kotak sent no usable margin'}`);
           return {
             success: false,
             source: 'kotak_error',
-            retry: true,
+            retry: !blockedNow,           // never retry into a login mute
+            retryInMs: blockedNow ? blockedNow.retryInMs : CACHE_RETRY_MS,
             error: marginRes.error || 'Kotak returned no usable margin data',
             totalValue: totalValue.toFixed(2)
           };
@@ -1035,8 +1231,15 @@ export function registerWatchlistRoutes(app, deps) {
               // proportional scaling of the stored snapshot only if Kotak is down.
               let userMargin = null;
               try {
-                const b = await computeBudgets(userId, broker, order.sym, fireQty, firePx, order.product, order.side);
+                /* v12: engine = real money path → refreshLive:true bypasses the
+                   12h throttle but STILL respects the login mute (no doomed call,
+                   no block refresh). Cache is the fallback, never a NULL qty. */
+                const b = await computeBudgets(userId, broker, order.sym, fireQty, firePx, order.product, order.side, { refreshLive: true });
                 if (b.marginSource === 'kotak') userMargin = b.userMargin;
+                else if (b.marginSource === 'cache') {
+                  userMargin = b.userMargin;   // exact RMS unavailable — leverage math, same source BTST Qty uses
+                  console.warn(`⚠️  [Watchlist] pre-fire ${order.sym}: exact RMS skipped (${b.liveError || 'throttled/muted'}) — sizing from cache ₹${userMargin}`);
+                }
               } catch (e) { /* keep fallback below */ }
               if (userMargin == null) {
                 userMargin = Number(order.user_margin || 0) * (fireQty / Math.max(1, Number(order.qty)));

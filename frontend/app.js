@@ -179,8 +179,14 @@ async function updateBrokerStatus() {
       btn.style.borderColor = 'var(--success)';
       btn.style.background = 'rgba(0, 184, 148, 0.1)';
       
-      const balStr = '₹' + Number(data.balance || 0).toLocaleString('en-IN');
+      // v13: balance null = kabhi live value mili hi nahi (Kotak paused) → fake ₹0 nahi, '—' dikhao;
+      // stale (cache/backup-file value) pe tooltip me IST fetch-time.
+      const balStr = data.balance != null ? '₹' + Number(data.balance).toLocaleString('en-IN') : '—';
+      const istTime = (ms) => new Date(ms).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false });
       text.textContent = `${data.broker} | ${balStr}`;
+      text.title = data.stale
+        ? `Last known balance${data.asOf ? ' — fetched ' + istTime(data.asOf) + ' IST' : ''} (Kotak paused/off-hours — zero live calls)`
+        : `Live Kotak balance — as of ${data.asOf ? istTime(data.asOf) + ' IST' : 'now'} · refreshes on every fill + max 1/hr`;
       if (sidebarBal) sidebarBal.textContent = balStr;
     } else {
       dot.textContent = '🔴';
@@ -244,5 +250,11 @@ async function quickConnectBroker() {
 // Run status check on load, then refresh every 2 minutes
 window.addEventListener('load', () => {
     setTimeout(updateBrokerStatus, 1000);
-    setInterval(updateBrokerStatus, 300000); // ✅ Auto-refresh balance every 5 mins
+    setInterval(updateBrokerStatus, 300000); // v13: ye poll Sasta hai — server 99% cache se answer karta hai (live call max 1/hr + fills pe)
+    // v13: fill ke SECOND pe server {type:'balance'} SSE push karta hai → badge instantly refresh
+    // (stream wahi /api/screener/stream hai jo watchlist/screener already use karte hain)
+    try {
+      const balES = new EventSource(API + '/api/screener/stream?token=' + encodeURIComponent(getToken()));
+      balES.onmessage = (e) => { try { const m = JSON.parse(e.data); if (m && m.type === 'balance') updateBrokerStatus(); } catch {} };
+    } catch {}
 });

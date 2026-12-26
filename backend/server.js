@@ -1335,13 +1335,17 @@ app.post('/api/broker/test-connection', auth, async (req, res) => {
       // Make sure to add mobile to the save route later if needed.
       const mobile = req.body.mobile || '+919241112146'; // Fallback to your number
 
+      /* v12 (2026-12-26): this is a HUMAN clicking "Test Connection", so it
+         bypasses the login backoff (force:true) and tells you the truth when
+         Kotak is refusing us. It also resets the mute window on success, so a
+         manual login doubles as "Kotak unblocked, you may resume". */
       const loginRes = await loginKotak(username, {
         apiKey: creds.user_api_key,
         mobile: mobile,
         ucc: creds.client_id,
         totpSecret: creds.totp_secret,
         mpin: creds.mpin
-      });
+      }, { force: true });
 
            if (loginRes.success) {
         // NEW: Save the active broker to the database
@@ -1350,7 +1354,15 @@ app.post('/api/broker/test-connection', auth, async (req, res) => {
         return res.json({ success: true, message: 'Kotak Connected Successfully' });
       } else {
         // Return the exact error from Kotak (e.g., "MPIN Validation Failed")
-        return res.json({ success: false, error: loginRes.error });
+        // v12: now includes the REAL HTTP status, so "blocked" is unmistakable
+        // from "wrong TOTP/MPIN" — no log grep needed.
+        return res.json({
+          success: false,
+          error: loginRes.error,
+          httpStatus: loginRes.httpStatus ?? null,
+          blockedByWaf: !!loginRes.blockedByWaf,
+          retryInMin: loginRes.retryInMs ? Math.ceil(loginRes.retryInMs / 60000) : null
+        });
       }
     } 
     else {

@@ -455,6 +455,10 @@ export function registerWatchlistRoutes(app, deps) {
     if (updated) {
       console.log(`🔄 [Watchlist] Status sync: ${updated} order(s) updated from Kotak`);
       pushToUser(username, { type: 'portfolio_updated', reason: 'status_sync', updated, filled: filledRows.length, ts: Date.now() });
+      // v13: status change (fill/exit/reject-cancel) = balance surely badla
+      // → 1 live fetch + SSE 'balance' push. Browser band ho to koi baat nahi —
+      // disk value already fresh hai, next load pe wahi dikhega.
+      refreshBalanceNow(username, `status-sync:${filledRows.length}fill/${updated}upd`).catch(() => {});
     }
     return { success: true, updated, filled: filledRows.length };
   }
@@ -2316,7 +2320,37 @@ export function registerWatchlistRoutes(app, deps) {
   });
 
   // ─── 7. UNIVERSAL BROKER BALANCE (For Header & Sidebar) ───
-  const BALANCE_TTL_MS = 4000; // protect Kotak from header polls; a fill busts it
+  // v13 (Option D): balance EVENT-DRIVEN hai. Live Kotak call sirf —
+  //   (1) fill/exit detect hone pe (syncOrderStatuses → refreshBalanceNow)
+  //   (2) max 1 baar / 60 min, IST Mon–Fri 09:00–16:00 window me
+  //   (3) manual ?force=1 (admin/testing)
+  // Baaki sab requests balanceCache se answer hoti hain — restart-safe, kyun ki
+  // value + fetch-time .balance-cache.json (v12.1) me DISK pe store hain.
+  // IST window epoch-math se nikalta hai → server/dev ki local timezone se无关.
+  const BALANCE_FRESH_MS = 60 * 60 * 1000;
+  const inIstMarketWindow = () => {
+    const ist = new Date(Date.now() + 5.5 * 3600 * 1000);           // IST = UTC+5:30, explicit
+    const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+    return ist.getUTCDay() >= 1 && ist.getUTCDay() <= 5 && mins >= 9 * 60 && mins <= 16 * 60;
+  };
+  let balInFlight = null;                                           // single-flight: 2 tabs = still 1 Kotak call
+  async function refreshBalanceNow(username, reason) {
+    if (balInFlight) return balInFlight;
+    balInFlight = (async () => {
+      const lim = await withKotakSession(username, () => getMargins(username)); // POST /quick/user/limits (Net)
+      if (!lim.success) return null;
+      const payload = {
+        success: true, broker: 'KOTAK', balance: lim.availableCash,
+        marginUsed: lim.marginUsed, collateral: lim.collateral,
+        totalCash: lim.totalCash, source: 'kotak_limits', stale: false, asOf: Date.now()
+      };
+      rememberBalance(username, { at: payload.asOf, value: payload.balance, used: payload.marginUsed, source: payload.source, stale: false });
+      console.log(`💰 [Balance] ${username}: ₹${payload.balance} — 1 live call (${reason}); next auto ≤60min, IST 9-4 window me hi`);
+      pushToUser(username, { type: 'balance', value: payload.balance, reason, ts: payload.asOf }); // header SSE ko instant update
+      return payload;
+    })().finally(() => { balInFlight = null; });
+    return balInFlight;
+  }
    
   router.get('/balance', auth, async (req, res) => {
     try {
@@ -2328,43 +2362,30 @@ export function registerWatchlistRoutes(app, deps) {
       }
 
       const cached = balanceCache.get(username);
-      if (cached && Date.now() - cached.at < BALANCE_TTL_MS) {
+      const force = req.query.force === '1';
+      if (cached && Date.now() - cached.at < BALANCE_FRESH_MS && !force) {
         return res.json({ success: true, broker: 'KOTAK', balance: cached.value, marginUsed: cached.used, source: cached.source, cached: true, stale: cached.stale, asOf: cached.at });
+      }
+      // v13: weekend/raat/before-market + bina force → Kotak ko ZERO call, last known value do
+      if (!force && !inIstMarketWindow()) {
+        return res.json({ success: true, broker: 'KOTAK', balance: cached?.value ?? null, source: 'file_cache', stale: true, asOf: cached?.at ?? null });
       }
 
       if (!(await kotakSessionReady(username))) {
         return res.json({ success: true, broker: 'KOTAK', balance: cached?.value ?? null, source: 'none', stale: true, asOf: cached?.at ?? null });
       }
 
-      // ✅ PRIMARY: real account limits — POST /quick/user/limits (Net).
-      // (Old code hammered check-margin with a hard-coded dummy 'BHEL-EQ' first
-      //  and fell back to a GET /quick/user/limits that 404s → balance frozen.)
-      const lim = await withKotakSession(username, () => getMargins(username));
-      if (lim.success) {
-        const payload = {
-          success: true, broker: 'KOTAK', balance: lim.availableCash,
-          marginUsed: lim.marginUsed, collateral: lim.collateral,
-          totalCash: lim.totalCash, source: 'kotak_limits', stale: false, asOf: Date.now()
-        };
-        rememberBalance(username, { at: payload.asOf, value: payload.balance, used: payload.marginUsed, source: payload.source, stale: false });
-        return res.json(payload);
-      }
-
-      // Fallback: order-context margin check (avlCash from check-margin)
-      const m = await withKotakSession(username, () => calculateOrderMargin(username, 'BHEL-EQ', 1, 200, 'MIS', 'B'));
-      if (m.success && Number(m.availableBalance) > 0) {
-        const payload = { success: true, broker: 'KOTAK', balance: m.availableBalance, source: 'kotak_check_margin', stale: false, asOf: Date.now() };
-        rememberBalance(username, { at: payload.asOf, value: payload.balance, used: 0, source: payload.source, stale: false });
-        return res.json(payload);
-      }
+      // v13: ek helper live karta hai + disk-cache + SSE push (fill-pe bhi yahi use hota hai)
+      const payload = await refreshBalanceNow(username, force ? 'manual' : 'hourly');
+      if (payload) return res.json(payload);
 
       // Nothing fresh: keep the last known number, flagged stale (UI shows "stale").
       return res.json({
         success: !!cached, broker: 'KOTAK',
-        balance: cached ? cached.value : null,
+        balance: cached?.value ?? null,
         source: 'unavailable', stale: true,
-        error: lim.error || m.error || 'Kotak limits unavailable',
-        asOf: cached ? cached.at : null
+        error: 'Kotak limits unavailable',
+        asOf: cached?.at ?? null
       });
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });

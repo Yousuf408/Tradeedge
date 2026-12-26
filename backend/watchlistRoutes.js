@@ -43,6 +43,9 @@ import { loginKotak, getKotakSession, logoutKotak, getKotakLoginBlock, resetKota
 import { makeMarginCache } from './marginCache.js';   // kotak_margin_cache read/write
 import { syncWebBoth } from './brokers/kotak/Kotak_MarginList.js';   // v7 step 5: Kotak public margin list
 import { getTradeMode } from './tradeMode.js';        // ONLY for the BTST page gate — watchlist never uses it
+import fs from 'node:fs';                              // v12.1: last known cash survives pm2 restart + weekend
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const activeWatchlist = new Map(); // Map<userId, Array<order>>
 
@@ -54,6 +57,11 @@ export const markKotakLoginAttempt = () => { if (!kotakLoginStartedAt) kotakLogi
 let kotakLoginStartedAt = 0;
 const marginCheckCooldown = new Map(); // Map<rowId, lastKotakAttemptMs> — never hammer Kotak
 const balanceCache = new Map(); // Map<username, { at, value, used, source, stale }>
+// v12.1: balanceCache was memory-only → har restart + weekend 503 pe Available Cash
+// blank/₹0. Ab last known value disk pe persist hoti hai (purana "frozen" behaviour).
+const BAL_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '.balance-cache.json');
+try { for (const [u, v] of Object.entries(JSON.parse(fs.readFileSync(BAL_FILE, 'utf8')))) balanceCache.set(u, v); } catch {}
+const rememberBalance = (u, v) => { balanceCache.set(u, v); try { const all = { ...(() => { try { return JSON.parse(fs.readFileSync(BAL_FILE, 'utf8')); } catch { return {}; } })(), [u]: v }; fs.writeFileSync(BAL_FILE, JSON.stringify(all)); } catch {} };
 
 // Helper to auto-login if server restarted.
 // `force` = ignore the live in-memory session and re-login (used after Kotak
@@ -2325,7 +2333,7 @@ export function registerWatchlistRoutes(app, deps) {
       }
 
       if (!(await kotakSessionReady(username))) {
-        return res.json({ success: true, broker: 'KOTAK', balance: cached?.value ?? 0, source: 'none', stale: true, asOf: cached?.at ?? null });
+        return res.json({ success: true, broker: 'KOTAK', balance: cached?.value ?? null, source: 'none', stale: true, asOf: cached?.at ?? null });
       }
 
       // ✅ PRIMARY: real account limits — POST /quick/user/limits (Net).
@@ -2338,7 +2346,7 @@ export function registerWatchlistRoutes(app, deps) {
           marginUsed: lim.marginUsed, collateral: lim.collateral,
           totalCash: lim.totalCash, source: 'kotak_limits', stale: false, asOf: Date.now()
         };
-        balanceCache.set(username, { at: payload.asOf, value: payload.balance, used: payload.marginUsed, source: payload.source, stale: false });
+        rememberBalance(username, { at: payload.asOf, value: payload.balance, used: payload.marginUsed, source: payload.source, stale: false });
         return res.json(payload);
       }
 
@@ -2346,7 +2354,7 @@ export function registerWatchlistRoutes(app, deps) {
       const m = await withKotakSession(username, () => calculateOrderMargin(username, 'BHEL-EQ', 1, 200, 'MIS', 'B'));
       if (m.success && Number(m.availableBalance) > 0) {
         const payload = { success: true, broker: 'KOTAK', balance: m.availableBalance, source: 'kotak_check_margin', stale: false, asOf: Date.now() };
-        balanceCache.set(username, { at: payload.asOf, value: payload.balance, used: 0, source: payload.source, stale: false });
+        rememberBalance(username, { at: payload.asOf, value: payload.balance, used: 0, source: payload.source, stale: false });
         return res.json(payload);
       }
 

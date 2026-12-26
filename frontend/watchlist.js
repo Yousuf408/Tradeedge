@@ -364,7 +364,14 @@ function renderMarginBox(json) {
       src.title = 'Live Kotak RMS margin';
     } else {
       src.innerText = 'CACHE'; src.className = 'badge b-open';
-      src.title = `kotak_margin_cache (${json.cacheHow || 'db'}, ${json.cacheAgeDays ?? '?'}d old) — instant answer, live check running in background`;
+      // v12: the panel answer can now come from leverage math while Kotak is in
+      // login backoff. Say so — with the real reason + minutes left — instead of
+      // pretending a live check is running.
+      let t = `kotak_margin_cache (${json.cacheHow || 'db'}, ${json.cacheAgeDays ?? '?'}d old) — instant, no Kotak call`;
+      if (json.rmsSkipped) t += `\nLive RMS skipped: ${json.rmsSkipped}`;
+      if (json.retryInMs) t += `\nKotak retry in ${Math.ceil(json.retryInMs / 60000)} min`;
+      if (json.availableBalance == null) t += `\nAvailable Cash needs a live Kotak session (margin/qty do not).`;
+      src.title = t;
     }
 
     const avail = Number(json.availableBalance);
@@ -373,10 +380,16 @@ function renderMarginBox(json) {
     return;
   }
 
-  // ❌ No real margin → honest error state + CAPPED auto retry (5s → 10s → 20s, stop)
+  // ❌ No usable margin at all → honest state.
+  // v12: COOL = Kotak is paused (login backoff / per-symbol throttle) and this
+  // symbol has no cache row yet → show WAITING, not ERR, and do NOT auto-retry
+  // (the server sends retry:false there). Retrying is what kept the block fresh.
+  const cooling = json.source === 'cooloff' || (json.retryInMs && json.retryInMs > 20000);
   $('marginInfo').style.display = 'flex';
-  src.innerText = 'ERR'; src.className = 'badge b-rejected';
-  src.title = json.error || 'margin unavailable';
+  src.innerText = cooling ? 'COOL' : 'ERR';
+  src.className = 'badge ' + (cooling ? 'b-pending' : 'b-rejected');
+  src.title = (json.error || 'margin unavailable') +
+    (json.retryInMs ? `\nNext Kotak attempt in ${Math.ceil(json.retryInMs / 60000)} min — fix: add this symbol's leverage in kotak_margin_cache (DB only, no login needed).` : '');
   $('mLev').innerText = '—';
   $('mUser').innerText = '—';
   $('mBroker').innerText = '—';
@@ -384,7 +397,7 @@ function renderMarginBox(json) {
   $('mAvail').innerText = '—';
   $('mAvail').style.color = 'var(--text-muted)';
   console.warn('Real margin unavailable:', json.error || json.source);
-  if (json.retry && marginAttempts < 3) {
+  if (json.retry && marginAttempts < 3) {   // v12: retry:false while Kotak is muted
     marginAttempts += 1;
     marginRetryTimer = setTimeout(() => checkMargin(), 5000 * Math.pow(2, marginAttempts - 1));
   }

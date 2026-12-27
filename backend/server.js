@@ -66,6 +66,7 @@ import { registerBtstRoutes } from './btstRoutes.js';
 import { registerWatchlistRoutes, markKotakLoginAttempt } from './watchlistRoutes.js'; // <-- ADD THIS
 import { ensureTradeModeColumn, registerTradeModeRoutes, getTradeMode } from './tradeMode.js';
 import { generateAIPlan } from './aiAnalyzer.js';
+import { registerRealSectors } from './realSectors.js';   // REAL sector data (TV scan + broker-WS LTP)
 
 import {
   initMarginService,
@@ -1131,52 +1132,12 @@ app.get('/api/screener/status', auth, (req, res) => {
   });
 });
 
-app.get('/api/sectors', auth, (req, res) => {
-  const by = {};
-  for (const s of STOCKS) {
-    const t = String(s.token);
-    const sec = s.sector || 'MISC';
-    const ltp = getCachedLTP(t) ?? bsCache.get(t)?.ltp ?? null;
-    const open = bsCache.get(t)?.dayOpen ?? null;
-    const pc = prevCloseCache.get(t) || null;
-    const e = by[sec] || (by[sec] = { sector: sec, up: 0, down: 0, flat: 0, noData: 0, sumOpen: 0, nOpen: 0, sumPrev: 0, nPrev: 0, stocks: [] });
-    if (!ltp || ltp <= 0) {
-      e.noData++;
-      e.stocks.push({ sym: s.sym, token: t, ltp: null, open, prev: pc, openPct: null, prevPct: null });
-      continue;
-    }
-    let openPct = null, prevPct = null;
-    if (open && open > 0) {
-      openPct = +(((ltp - open) / open) * 100).toFixed(2);
-      if (ltp > open) e.up++;
-      else if (ltp < open) e.down++;
-      else e.flat++;
-      e.sumOpen += openPct;
-      e.nOpen++;
-    } else {
-      e.noData++;
-    }
-         if (pc && pc > 0) {
-      prevPct = +(((ltp - pc) / pc) * 100).toFixed(2);
-      e.sumPrev += prevPct;
-      e.nPrev++;
-    }
-
-    const bs = bsCache.get(t) || null;
-    const wsVol = (wsTodayVols.get(t) || []).reduce((a, b) => a + (+b || 0), 0);
-    const eodVol = lastEodVolume.get(t) > 0 ? lastEodVolume.get(t) : null;
-    const vol = (bs?.volume > 0 ? +bs.volume : (wsVol > 0 ? wsVol : eodVol));
-    const rvol = vol && avgVolume5D.get(t) ? +(vol / avgVolume5D.get(t)).toFixed(1) : null;
-
-    e.stocks.push({ sym: s.sym, token: t, ltp, open, prev: pc, openPct, prevPct, volume: vol, rvol });
-  }
-  const sectors = Object.values(by).map(e => ({
-    ...e,
-    avgOpenPct: e.nOpen ? +(e.sumOpen / e.nOpen).toFixed(2) : null,
-    avgPrevPct: e.nPrev ? +(e.sumPrev / e.nPrev).toFixed(2) : null
-  })).sort((a, b) => (b.avgOpenPct ?? -999) - (a.avgOpenPct ?? -999));
-  for (const e of sectors) e.stocks.sort((a, b) => (b.openPct ?? -999) - (a.openPct ?? -999));
-  res.json({ ok: true, time: new Date().toISOString(), sectors });
+/* REAL sector data — realSectors.js
+   membership/open/prev/volume/RVOL = TradingView scan (poori market, ~1600 stocks)
+   LTP = aapke broker WebSocket (Angel) ka realtime tick overlay (TV 15-min delayed hai)
+   Response shape purane jaisa hi -> frontend/sectors.html me koi change nahi. */
+registerRealSectors(app, auth, {
+  ltp: (t) => getCachedLTP(String(t)) ?? bsCache.get(String(t))?.ltp ?? null,
 });
 
 app.get('/api/screener/chips', auth, (req, res) => {

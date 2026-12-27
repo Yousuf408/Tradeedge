@@ -1,0 +1,366 @@
+/* ============================================================================
+   realSectors.js — REAL sector data for /api/sectors  (TradeEdge)
+   ----------------------------------------------------------------------------
+   Problem it solves:
+     Old /api/sectors was built from YOUR curated Angel_nifty500.json subset
+     (15-26 stocks per sector, disabled ones dropped) + broker WS cache, so
+     sector membership & values were not the real market picture.
+
+   New source of truth:
+     PRIMARY   : TradingView India scanner (same realtime feed tradingview.com
+                 shows). One scan returns EVERY liquid NSE stock with
+                 LTP, open, change% (vs prev close), change-from-open%,
+                 volume and RVOL(10d). Stocks are bucketed into YOUR 16
+                 sector names via their industry classification (table below,
+                 editable).
+     FALLBACK  : last good snapshot on disk (.realSectors_snapshot.json) if
+                 network/TV is down — page never shows stale/wrong mix.
+     ENRICH    : "CANDLE SIZE <=9:30" (first 15-min candle) from Yahoo Finance
+                 15m chart, background-cached for top movers of each sector.
+
+   Zero npm dependencies (Node >= 18, uses global fetch).
+
+   Integration (backend/server.js):
+     import { registerRealSectors } from './realSectors.js';
+     ...
+     // DELETE the old  app.get('/api/sectors', auth, (req,res)=>{ ... })  block
+     registerRealSectors(app, auth);
+
+   Standalone test:
+     node realSectors.js            -> http://localhost:8790/api/sectors
+   ========================================================================== */
+
+import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import http from 'node:http';
+
+const __dir = dirname(fileURLToPath(import.meta.url));
+
+/* ------------------------------------------------------------------ config */
+const PORT = Number(process.env.REAL_SECTORS_PORT || 8790);
+const TV_URL = 'https://scanner.tradingview.com/india/scan';
+const CACHE_TTL_LIVE = 7_000;      // market hours: refetch every 7s
+const CACHE_TTL_OFF  = 60_000;    // closed market: 1 min is plenty
+const SNAP_FILE = join(__dir, '.realSectors_snapshot.json');
+const UA = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', 'Content-Type': 'application/json' };
+
+/* TV industry -> YOUR sector names (keys of Angel_nifty500.json). Edit freely. */
+const INDUSTRY_TO_SECTOR = {
+  'Major Banks': 'BANK', 'Regional Banks': 'BANK', 'Savings Banks': 'BANK',
+  'Finance/Rental/Leasing': 'FINANCIAL', 'Financial Conglomerates': 'FINANCIAL',
+  'Investment Banks/Brokers': 'FINANCIAL', 'Investment Managers': 'FINANCIAL',
+  'Life/Health Insurance': 'FINANCIAL', 'Multi-Line Insurance': 'FINANCIAL',
+  'Specialty Insurance': 'FINANCIAL', 'Insurance Brokers/Services': 'FINANCIAL',
+  'Financial Publishing/Services': 'FINANCIAL',
+  'Packaged Software': 'IT', 'Information Technology Services': 'IT',
+  'Internet Software/Services': 'IT', 'Data Processing Services': 'IT',
+  'Computer Communications': 'IT', 'Computer Peripherals': 'IT',
+  'Semiconductors': 'IT',
+  'Pharmaceuticals: Major': 'PHARMA', 'Pharmaceuticals: Other': 'PHARMA',
+  'Pharmaceuticals: Generic': 'PHARMA', 'Biotechnology': 'PHARMA',
+  'Medical Specialties': 'PHARMA', 'Medical Distributors': 'PHARMA',
+  'Hospital/Nursing Management': 'PHARMA', 'Medical/Nursing Services': 'PHARMA',
+  'Motor Vehicles': 'AUTO', 'Auto Parts: OEM': 'AUTO', 'Automotive Aftermarket': 'AUTO',
+  'Trucks/Construction/Farm Machinery': 'AUTO',
+  'Food: Major Diversified': 'FMCG', 'Food: Specialty/Candy': 'FMCG',
+  'Food: Meat/Fish/Dairy': 'FMCG', 'Food Distributors': 'FMCG', 'Food Retail': 'FMCG',
+  'Beverages: Alcoholic': 'FMCG', 'Beverages: Non-Alcoholic': 'FMCG',
+  'Household/Personal Care': 'FMCG', 'Tobacco': 'FMCG', 'Consumer Sundries': 'FMCG',
+  'Agricultural Commodities/Milling': 'FMCG', 'Apparel/Footwear': 'FMCG',
+  'Textiles': 'FMCG', 'Home Furnishings': 'FMCG',
+  'Steel': 'METAL', 'Aluminum': 'METAL', 'Other Metals/Minerals': 'METAL',
+  'Precious Metals': 'METAL', 'Metal Fabrication': 'METAL', 'Coal': 'METAL',
+  'Integrated Oil': 'ENERGY', 'Oil & Gas Production': 'ENERGY',
+  'Oil Refining/Marketing': 'ENERGY', 'Oil & Gas Pipelines': 'ENERGY',
+  'Oilfield Services/Equipment': 'ENERGY', 'Gas Distributors': 'ENERGY',
+  'Contract Drilling': 'ENERGY',
+  'Electric Utilities': 'POWER', 'Alternative Power Generation': 'POWER',
+  'Real Estate Development': 'REALTY', 'Real Estate Investment Trusts': 'REALTY',
+  'Homebuilding': 'REALTY',
+  'Engineering & Construction': 'INFRA', 'Construction Materials': 'INFRA',
+  'Marine Shipping': 'INFRA', 'Environmental Services': 'INFRA',
+  'Building Products': 'INFRA',
+  'Industrial Machinery': 'CAPITAL_GOODS', 'Electrical Products': 'CAPITAL_GOODS',
+  'Aerospace & Defense': 'CAPITAL_GOODS', 'Electronic Production Equipment': 'CAPITAL_GOODS',
+  'Electronic Components': 'CAPITAL_GOODS', 'Electronic Equipment/Instruments': 'CAPITAL_GOODS',
+  'Tools & Hardware': 'CAPITAL_GOODS', 'Industrial Specialties': 'CAPITAL_GOODS',
+  'Miscellaneous Manufacturing': 'CAPITAL_GOODS', 'Containers/Packaging': 'CAPITAL_GOODS',
+  'Industrial Conglomerates': 'CAPITAL_GOODS', 'Office Equipment/Supplies': 'CAPITAL_GOODS',
+  'Telecommunications Equipment': 'CAPITAL_GOODS', 'Electronics/Appliances': 'CAPITAL_GOODS',
+  'Chemicals: Specialty': 'CHEMICAL', 'Chemicals: Major Diversified': 'CHEMICAL',
+  'Chemicals: Agricultural': 'CHEMICAL', 'Pulp & Paper': 'CHEMICAL',
+  'Forest Products': 'CHEMICAL',
+  'Broadcasting': 'MEDIA', 'Cable/Satellite TV': 'MEDIA', 'Movies/Entertainment': 'MEDIA',
+  'Publishing: Newspapers': 'MEDIA', 'Publishing: Books/Magazines': 'MEDIA',
+  'Advertising/Marketing Services': 'MEDIA', 'Commercial Printing/Forms': 'MEDIA',
+  'Airlines': 'SERVICES', 'Hotels/Resorts/Cruise lines': 'SERVICES', 'Restaurants': 'SERVICES',
+  'Air Freight/Couriers': 'SERVICES', 'Trucking': 'SERVICES', 'Railroads': 'SERVICES',
+  'Other Transportation': 'SERVICES', 'Miscellaneous Commercial Services': 'SERVICES',
+  'Other Consumer Services': 'SERVICES', 'Personnel Services': 'SERVICES',
+  'Wholesale Distributors': 'SERVICES', 'Specialty Stores': 'SERVICES',
+  'Apparel/Footwear Retail': 'SERVICES', 'Electronics/Appliance Stores': 'SERVICES',
+  'Internet Retail': 'SERVICES', 'Discount Stores': 'SERVICES',
+  'Major Telecommunications': 'SERVICES', 'Wireless Telecommunications': 'SERVICES',
+  'Specialty Telecommunications': 'SERVICES',
+};
+const SKIP_INDUSTRIES = new Set(['Investment Trusts/Mutual Funds']); // MF schemes, not stocks
+
+/* ----------------------------------------- angel token map (SSE/VC ticks) */
+let TOKEN_BY_SYM = {};
+try {
+  const raw = JSON.parse(readFileSync(join(__dir, 'brokers/angelone/Angel_nifty500.json'), 'utf8'));
+  const flat = Array.isArray(raw) ? raw : Object.values(raw).flat();
+  for (const s of flat) if (s && s.sym && s.token) TOKEN_BY_SYM[String(s.sym).toUpperCase()] = String(s.token);
+  console.log(`[realSectors] angel token map: ${Object.keys(TOKEN_BY_SYM).length} symbols`);
+} catch { console.log('[realSectors] Angel_nifty500.json not found — tokens fallback to NSE:<SYM>'); }
+const tokenOf = sym => TOKEN_BY_SYM[sym] || ('NSE:' + sym);
+
+/* ------------------------------------------------------------ market clock */
+const getIST = () => new Date(Date.now() + 5.5 * 3600 * 1000);
+function marketOpen() {
+  const t = getIST(), d = t.getUTCDay();
+  if (d === 0 || d === 6) return false;
+  const mins = t.getUTCHours() * 60 + t.getUTCMinutes();
+  return mins >= 9 * 60 + 15 && mins <= 15 * 60 + 30;
+}
+
+/* ------------------------------------------------------- TradingView scan */
+async function tvPage(start) {
+  const body = {
+    columns: ['name', 'close', 'open', 'change', 'change_from_open', 'volume', 'relative_volume_10d_calc', 'industry'],
+    filter: [
+      { left: 'close', operation: 'greater', right: 5 },          // penny junk out
+      { left: 'volume', operation: 'greater', right: 50000 },     // liquid only
+    ],
+    sort: { sortBy: 'name', sortOrder: 'asc' },   // stable across pages (volume sort shifts mid-scan -> dupes)
+    range: [start, start + 1000],
+    markets: ['india'],
+  };
+  const r = await fetch(TV_URL, { method: 'POST', headers: UA, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
+  if (!r.ok) throw new Error('TV http ' + r.status);
+  return (await r.json()).data || [];
+}
+
+async function scanTV() {
+  const rows = [];
+  for (let start = 0; start < 8000; start += 1000) {
+    const page = await tvPage(start);
+    rows.push(...page);
+    if (page.length < 1000) break;
+  }
+  if (!rows.length) throw new Error('TV empty scan');
+  const seen = new Map();                     // safety dedupe: keep highest-volume row per symbol
+  for (const r of rows) {
+    const sym = r.d && r.d[0];
+    if (!sym) continue;
+    const key = sym.replace(/_/g, '&');       // BSE listing names use _ for & (J_KBANK = J&KBANK)
+    const prev = seen.get(key);
+    if (!prev || (r.d[5] || 0) > (prev.d[5] || 0)) seen.set(key, r);
+  }
+  return [...seen.values()];
+}
+
+function buildSectors(rows) {
+  const by = {};
+  for (const r of rows) {
+    const [sym, ltp, open, chg, chgOpen, vol, rvol, industry] = r.d;
+    if (!sym || ltp == null || !industry || SKIP_INDUSTRIES.has(industry)) continue;
+    const sector = INDUSTRY_TO_SECTOR[industry] || 'MISC';
+    const prevPct = +(+chg).toFixed(2);
+    const openPct = chgOpen == null ? null : +(+chgOpen).toFixed(2);
+    const prev = chg != null && +chg !== -100 ? +(ltp / (1 + (+chg) / 100)).toFixed(2) : null;
+    (by[sector] ||= { sector, up: 0, down: 0, flat: 0, noData: 0, so: 0, no: 0, sp: 0, np: 0, stocks: [] });
+    const e = by[sector];
+    if (openPct != null) {
+      if (ltp > open) e.up++; else if (ltp < open) e.down++; else e.flat++;
+      e.so += openPct; e.no++;
+    } else e.noData++;
+    if (prevPct != null) { e.sp += prevPct; e.np++; }
+    e.stocks.push({
+      sym, token: tokenOf(sym), ltp, open: open ?? null, prev,
+      openPct, prevPct,
+      volume: vol > 0 ? vol : null,
+      rvol: rvol != null ? +(+rvol).toFixed(1) : null,
+      orbSize: ORB_CACHE[sym] ?? null,
+    });
+  }
+  const sectors = Object.values(by).map(e => ({
+    sector: e.sector, up: e.up, down: e.down, flat: e.flat, noData: e.noData,
+    avgOpenPct: e.no ? +(e.so / e.no).toFixed(2) : null,
+    avgPrevPct: e.np ? +(e.sp / e.np).toFixed(2) : null,
+    stocks: e.stocks.sort((a, b) => (b.openPct ?? -999) - (a.openPct ?? -999)),
+  })).sort((a, b) => (b.avgOpenPct ?? -999) - (a.avgOpenPct ?? -999));
+  if (!sectors.length) throw new Error('no sectors built');
+  return sectors;
+}
+
+/* --------------------------------------------------- cache + snapshot I/O */
+let CACHE = { ts: 0, sectors: null, source: null };
+let STATUS = { tvOk: null, tvErr: null, snapDate: null, orbSyms: 0, lastBuild: null };
+
+function saveSnap(sectors) {
+  try {
+    writeFileSync(SNAP_FILE + '.tmp', JSON.stringify({ ts: Date.now(), sectors, orb: ORB_CACHE, orbTs: ORB_TS }));
+    renameSync(SNAP_FILE + '.tmp', SNAP_FILE);
+  } catch (e) { console.error('[realSectors] snap save fail:', e.message); }
+}
+
+function loadSnap() {
+  try {
+    if (!existsSync(SNAP_FILE)) return null;
+    const s = JSON.parse(readFileSync(SNAP_FILE, 'utf8'));
+    STATUS.snapDate = new Date(s.ts).toISOString();
+    if (s.orb) Object.assign(ORB_CACHE, s.orb);
+    if (s.orbTs) Object.assign(ORB_TS, s.orbTs);
+    STATUS.orbSyms = Object.keys(ORB_TS).length;
+    return s.sectors;
+  } catch { return null; }
+}
+
+async function getSectors() {
+  const ttl = marketOpen() ? CACHE_TTL_LIVE : CACHE_TTL_OFF;
+  if (CACHE.sectors && Date.now() - CACHE.ts < ttl) return CACHE;
+  try {
+    const sectors = buildSectors(await scanTV());
+    CACHE = { ts: Date.now(), sectors, source: 'tradingview-live' };
+    STATUS.tvOk = new Date().toISOString(); STATUS.tvErr = null; STATUS.lastBuild = STATUS.tvOk;
+    saveSnap(sectors);
+    queueOrbWarm(sectors);
+  } catch (e) {
+    STATUS.tvErr = e.message;
+    const snap = loadSnap();
+    if (snap) CACHE = { ts: Date.now(), sectors: snap, source: 'snapshot:' + (STATUS.snapDate || '?') };
+    else if (!CACHE.sectors) throw e;
+  }
+  return CACHE;
+}
+
+/* ------------------------------------ ORB (<=9:30 candle) via Yahoo 15-min */
+const ORB_CACHE = {};
+let orbBusy = false;
+async function fetchOrb(sym) {
+  const u = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}.NS?interval=15m&range=1d`;
+  const r = await fetch(u, { headers: { 'User-Agent': UA['User-Agent'] }, signal: AbortSignal.timeout(12000) });
+  if (!r.ok) throw new Error('yahoo ' + r.status);
+  const res = (await r.json()).chart?.result?.[0];
+  const q = res?.indicators?.quote?.[0];
+  if (!q) throw new Error('yahoo empty');
+  const o = q.open?.[0], h = q.high?.[0], l = q.low?.[0];
+  if (!o || h == null || l == null) return null;
+  return +(((h - l) / o) * 100).toFixed(2);
+}
+function queueOrbWarm(sectors) {
+  if (orbBusy) return;
+  orbBusy = true;
+  const ttl = marketOpen() ? 15 * 60000 : 12 * 3600000;
+  const need = [];
+  for (const s of sectors) for (const st of s.stocks.slice(0, 10)) {   // top movers per sector
+    const sym = st.sym;
+    if (ORB_CACHE[sym] == null || Date.now() - (ORB_TS[sym] || 0) > ttl) need.push(sym);
+  }
+  const batch = need.slice(0, 60);   // rate-limit friendly: 60 per cycle, rest next cycle
+  (async () => {
+    for (const sym of batch) {
+      try { ORB_CACHE[sym] = await fetchOrb(sym); ORB_TS[sym] = Date.now(); STATUS.orbSyms = Object.keys(ORB_TS).length; }
+      catch { /* leave null */ }
+      await new Promise(r => setTimeout(r, 350));   // be polite to Yahoo
+    }
+    orbBusy = false;
+  })();
+}
+const ORB_TS = {};
+
+/* --------------------------------------------------------------------------
+   LIVE LTP OVERLAY — TradingView ka NSE cash feed 15-min delayed hota hai,
+   isliye price (LTP) aapke apne broker WebSocket (Angel) ke tick se overlay
+   karte hain: getCachedLTP() = true realtime. Membership/open/prev/volume/
+   RVOL TV se (ye tick-level pe nahi badalte). Broker WS off ho to TV price
+   use hota hai (meta me priceSource dikhta hai).
+   -------------------------------------------------------------------------- */
+let HOOKS = null;   // { ltp: token => number|null }
+
+function overlayLive(sectors, hooks) {
+  if (!hooks || typeof hooks.ltp !== 'function') return { sectors, priceSource: 'tradingview (15-min delayed)' };
+  let hit = 0;
+  for (const s of sectors) {
+    let up = 0, down = 0, flat = 0, noData = 0, so = 0, no = 0, sp = 0, np = 0;
+    for (const st of s.stocks) {
+      if (st.token && !String(st.token).startsWith('NSE:')) {
+        const live = hooks.ltp(st.token);
+        if (live && live > 0) { st.ltp = +live; hit++; }
+      }
+      st.openPct = (st.ltp != null && st.open > 0) ? +(((st.ltp - st.open) / st.open) * 100).toFixed(2) : st.openPct;
+      st.prevPct = (st.ltp != null && st.prev > 0) ? +(((st.ltp - st.prev) / st.prev) * 100).toFixed(2) : st.prevPct;
+      if (st.openPct != null) { if (st.ltp > st.open) up++; else if (st.ltp < st.open) down++; else flat++; so += st.openPct; no++; }
+      else noData++;
+      if (st.prevPct != null) { sp += st.prevPct; np++; }
+    }
+    s.up = up; s.down = down; s.flat = flat; s.noData = noData;
+    s.avgOpenPct = no ? +(so / no).toFixed(2) : null;
+    s.avgPrevPct = np ? +(sp / np).toFixed(2) : null;
+    s.stocks.sort((a, b) => (b.openPct ?? -999) - (a.openPct ?? -999));
+  }
+  sectors.sort((a, b) => (b.avgOpenPct ?? -999) - (a.avgOpenPct ?? -999));
+  return { sectors, priceSource: hit ? 'broker-ws realtime (' + hit + ' live ticks)' : 'tradingview (15-min delayed, broker WS off)' };
+}
+
+loadSnap();   // seed ORB cache from disk at boot (sectors themselves still come from live scan)
+
+/* ------------------------------------------------------------- HTTP layer */
+async function realSectorsHandler(req, res) {
+  const url = req.url || '/';
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Cache-Control', 'no-store');
+  const send = (code, obj) => { res.statusCode = code; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(obj)); };
+  try {
+    if (url === '/' || url === '/sectors.html' || url === '/sectors.demo.html') {
+      const p = join(__dir, '..', 'frontend', 'sectors.demo.html');
+      if (existsSync(p)) { res.statusCode = 200; res.setHeader('Content-Type', 'text/html; charset=utf-8'); return res.end(readFileSync(p)); }
+    }
+    if (url.includes('/api/sectors/meta')) {
+      const c = await getSectors().catch(() => CACHE);
+      return send(200, {
+        ok: true, source: c.source, marketOpen: marketOpen(),
+        priceSource: HOOKS ? 'broker-ws overlay active' : 'tradingview only (15-min delayed)',
+        cacheAgeMs: c.ts ? Date.now() - c.ts : null,
+        sectors: (c.sectors || []).map(s => ({ sector: s.sector, stocks: s.stocks.length, avgOpenPct: s.avgOpenPct, avgPrevPct: s.avgPrevPct })),
+        status: STATUS,
+      });
+    }
+    if (url.includes('/api/screener/stream')) {           // demo keep-alive SSE
+      res.statusCode = 200; res.setHeader('Content-Type', 'text/event-stream'); res.setHeader('Connection', 'keep-alive');
+      res.write(': ok\n\n'); const iv = setInterval(() => res.write(': ping\n\n'), 15000);
+      req.on('close', () => clearInterval(iv)); return;
+    }
+    if (url.includes('/api/screener/vc')) return send(200, { ok: false });
+    if (url.includes('/api/sectors')) {
+      const c = await getSectors();
+      const o = overlayLive(structuredClone(c.sectors), HOOKS);
+      return send(200, { ok: true, time: new Date().toISOString(), source: c.source, priceSource: o.priceSource, sectors: o.sectors });
+    }
+    return send(404, { ok: false, error: 'not found' });
+  } catch (e) {
+    return send(502, { ok: false, error: e.message, status: STATUS });
+  }
+}
+
+/* express mount: registerRealSectors(app, authMiddleware?, hooks?)
+   hooks = { ltp: angelToken => number|null }  -> broker-WS realtime price overlay */
+export function registerRealSectors(app, auth, hooks) {
+  if (hooks && typeof hooks.ltp === 'function') HOOKS = hooks;
+  const h = (req, res) => realSectorsHandler(req, res);
+  app.get('/api/sectors', ...(auth ? [auth, h] : [h]));
+  app.get('/api/sectors/meta', h);
+  console.log('[realSectors] mounted /api/sectors (real-time TV source)');
+}
+export { realSectorsHandler };
+
+/* standalone: node realSectors.js */
+if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop())) {
+  http.createServer((req, res) => realSectorsHandler(req, res)).listen(PORT, '0.0.0.0', () =>
+    console.log(`[realSectors] standalone on http://0.0.0.0:${PORT}/api/sectors`));
+  // warm once at boot
+  getSectors().then(c => console.log(`[realSectors] boot: ${c.source}, ${c.sectors.length} sectors, ${c.sectors.reduce((n, s) => n + s.stocks.length, 0)} stocks`))
+    .catch(e => console.error('[realSectors] boot fail:', e.message));
+}

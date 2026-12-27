@@ -106,6 +106,43 @@ const INDUSTRY_TO_SECTOR = {
 };
 const SKIP_INDUSTRIES = new Set(['Investment Trusts/Mutual Funds']); // MF schemes, not stocks
 
+/* Official NSE sector indices (Yahoo quote symbols) — TV/Moneycontrol jaisa
+   exact index % dikhane ke liye. Jin sectors ka official index hai hi nahi
+   (POWER, CHEMICAL, CAPITAL_GOODS, MISC) wahan chip hide rehta hai. */
+const SECTOR_INDEX = {
+  BANK:      ['^NSEBANK',    'NIFTY BANK'],
+  IT:        ['^CNXIT',      'NIFTY IT'],
+  AUTO:      ['^CNXAUTO',    'NIFTY AUTO'],
+  PHARMA:    ['^CNXPHARMA',  'NIFTY PHARMA'],
+  FMCG:      ['^CNXFMCG',    'NIFTY FMCG'],
+  METAL:     ['^CNXMETAL',   'NIFTY METAL'],
+  ENERGY:    ['^CNXENERGY',  'NIFTY ENERGY'],
+  INFRA:     ['^CNXINFRA',   'NIFTY INFRA'],
+  REALTY:    ['^CNXREALTY',  'NIFTY REALTY'],
+  MEDIA:     ['^CNXMEDIA',   'NIFTY MEDIA'],
+  FINANCIAL: ['^CNXFIN',     'NIFTY FIN SERVICE'],
+  SERVICES:  ['^CNXSERVICE', 'NIFTY SERVICES'],
+};
+let INDEX_CACHE = { ts: 0, map: {} };
+async function getIndexPcts() {
+  const ttl = marketOpen() ? 60_000 : 300_000;
+  if (INDEX_CACHE.map && Date.now() - INDEX_CACHE.ts < ttl && Object.keys(INDEX_CACHE.map).length) return INDEX_CACHE.map;
+  const entries = Object.entries(SECTOR_INDEX);
+  const out = {};
+  await Promise.allSettled(entries.map(async ([sector, [sym, name]]) => {
+    try {
+      const r = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=1d`,
+        { headers: { 'User-Agent': UA['User-Agent'] }, signal: AbortSignal.timeout(10000) });
+      if (!r.ok) return;
+      const m = (await r.json()).chart?.result?.[0]?.meta;
+      if (m && m.regularMarketPrice && m.chartPreviousClose)
+        out[sector] = { pct: +(((m.regularMarketPrice - m.chartPreviousClose) / m.chartPreviousClose) * 100).toFixed(2), name };
+    } catch { /* chip hide */ }
+  }));
+  if (Object.keys(out).length) INDEX_CACHE = { ts: Date.now(), map: out };
+  return INDEX_CACHE.map;
+}
+
 /* ----------------------------------------- angel token map (SSE/VC ticks) */
 let TOKEN_BY_SYM = {};
 try {
@@ -337,6 +374,8 @@ async function realSectorsHandler(req, res) {
     if (url.includes('/api/sectors')) {
       const c = await getSectors();
       const o = overlayLive(structuredClone(c.sectors), HOOKS);
+      const idx = await getIndexPcts();
+      for (const s of o.sectors) { const i = idx[s.sector]; s.indexPct = i ? i.pct : null; s.indexName = i ? i.name : null; }
       return send(200, { ok: true, time: new Date().toISOString(), source: c.source, priceSource: o.priceSource, sectors: o.sectors });
     }
     return send(404, { ok: false, error: 'not found' });

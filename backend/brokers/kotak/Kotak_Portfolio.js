@@ -59,40 +59,24 @@ const looksLikeSessionDeath = (body, status) => {
   );
 };
 
-/* ─── v12 (2026-12-26): RESILIENT FETCH — retries, but never blind ────────
+/* ─── Resilient fetch: timeout + auto-retry on transient network errors ───
    The Kotak gateway intermittently drops sockets (undici "fetch failed") and
-   can answer 429/502/503/504 (per official docs) → retry. But a WAF/BLOCK
-   page (HTTP 303/403, or an HTML body) must NOT be retried: 2 extra hits on a
-   block page is exactly what keeps the block alive. On failure the real HTTP
-   status + body head travel inside the error, so the log says
-   "check-margin → HTTP 503 text/html" and not "Unexpected end of JSON input". */
+   can answer 429/502/503/504 (per official docs). Retry before giving up. */
 async function fetchWithRetry(url, options = {}, { retries = 2, timeoutMs = 8000, label = '' } = {}) {
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt++) {
-    let res;
     try {
-      res = await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
+      const res = await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
+      if (res.status === 429 || res.status >= 500) throw new Error(`Kotak HTTP ${res.status}`);
+      return res;
     } catch (e) {
       lastErr = e;
       const why = e?.cause?.code || e?.name || e?.message || 'fetch failed';
-      console.warn(`⚠️  [Kotak] ${label} attempt ${attempt + 1}/${retries + 1} network failed (${why})${attempt < retries ? ' — retrying…' : ''}`);
+      console.warn(`⚠️ [Kotak] ${label} attempt ${attempt + 1}/${retries + 1} failed (${why})${attempt < retries ? ' — retrying…' : ''}`);
       if (attempt < retries) await new Promise(r => setTimeout(r, 300 * (attempt + 1)));
-      continue;
     }
-    // Transient: 429 / 5xx → back off a touch and retry (bounded).
-    if (res.status === 429 || res.status >= 500) {
-      const head = (await res.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 120);
-      lastErr = new Error(`${label} → HTTP ${res.status}${head ? `: ${head}` : ' (empty body)'}`);
-      lastErr.httpStatus = res.status;
-      console.warn(`⚠️  [Kotak] ${label} attempt ${attempt + 1}/${retries + 1} got HTTP ${res.status}${attempt < retries ? ' — retrying…' : ''}`);
-      if (attempt < retries) { await new Promise(r => setTimeout(r, 500 * (attempt + 1))); continue; }
-      throw lastErr;
-    }
-    // 303/401/403 = WAF block or dead session: return it ONCE, the caller
-    // decides (session death → single re-login; block → no re-login at all).
-    return res;
   }
-  throw lastErr || new Error(`${label}: Kotak unreachable after ${retries + 1} attempts`);
+  throw lastErr;
 }
 
 /** Extract the JSON island from a possibly dirty gateway body. */
@@ -135,22 +119,9 @@ async function kotakRequest(userId, { method = 'GET', endpoint, form = null, lab
 
   const res = await fetchWithRetry(url, options, { retries, timeoutMs, label: `${label} ${endpoint}` });
   const rawText = await res.text();
-  // v12: keep the real HTTP status on every failure path (was silently lost).
-  if (!res.ok) {
-    const e = new Error(`${label} ${endpoint} → HTTP ${res.status} ${res.headers.get('content-type') || ''}: ${(rawText || '').replace(/\s+/g, ' ').trim().slice(0, 140) || 'empty body'}`);
-    e.httpStatus = res.status;
-    if (looksLikeSessionDeath({}, res.status) && (res.status === 401 || res.status === 403)) e.sessionExpired = true;
-    throw e;
-  }
   if (!rawText || rawText.trim() === '') return { stat: 'Ok', data: [] };
 
-  let data;
-  try {
-    data = extractJson(rawText, label, endpoint);
-  } catch (e) {
-    e.httpStatus = res.status;                       // v12: "empty body"/HTML now says HTTP 503
-    throw e;
-  }
+  const data = extractJson(rawText, label, endpoint);
 
   if (looksLikeSessionDeath(data, res.status)) {
     throw new KotakSessionExpiredError(data.emsg || `Kotak session invalid (stCode ${data.stCode})`);

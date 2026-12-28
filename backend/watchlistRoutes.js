@@ -39,7 +39,7 @@
 import express from 'express';
 import { placeOrder as placeKotakOrder, modifyOrder as modifyKotakOrder, getOrderBook as getKotakOrderBook } from './brokers/kotak/Kotak_Orders.js';
 import { calculateOrderMargin, getMargins, getHoldings, getPositions, KotakSessionExpiredError } from './brokers/kotak/Kotak_Portfolio.js';
-import { loginKotak, getKotakSession, logoutKotak } from './brokers/kotak/Kotak_Auth.js';
+import { loginKotak, getKotakSession, logoutKotak, getKotakLoginBlock, describeKotakLoginState } from './brokers/kotak/Kotak_Auth.js';
 import { makeMarginCache } from './marginCache.js';   // kotak_margin_cache read/write
 import { syncWebBoth } from './brokers/kotak/Kotak_MarginList.js';   // v7 step 5: Kotak public margin list
 import { getTradeMode } from './tradeMode.js';        // ONLY for the BTST page gate — watchlist never uses it
@@ -53,6 +53,7 @@ const BOOT_TS = Date.now();
 export const markKotakLoginAttempt = () => { if (!kotakLoginStartedAt) kotakLoginStartedAt = Date.now(); };
 let kotakLoginStartedAt = 0;
 const marginCheckCooldown = new Map(); // Map<rowId, lastKotakAttemptMs> — never hammer Kotak
+const kotakWatchUsers = new Set();     // v12.1: usernames that ever tried a login (for the mute watcher)
 const balanceCache = new Map(); // Map<username, { at, value, used, source, stale }>
 
 // Helper to auto-login if server restarted.
@@ -60,10 +61,20 @@ const balanceCache = new Map(); // Map<username, { at, value, used, source, stal
 // reports a dead session, e.g. stCode 1003 / 401).
 async function ensureKotakSession(userId, db, force = false) {
   if (!force && getKotakSession(userId)) return true; // Session is alive
+
+  /* v12.1: mute window respected HERE too, so a blocked user costs ZERO work
+     (no credentials SELECT, no TOTP, no doomed POST) on every /balance, /list
+     row and /portfolio poll. loginKotak() also refuses; this just stops the
+     DB round-trip and keeps the log readable. */
+  if (!force) {
+    const b = getKotakLoginBlock(userId);
+    if (b) return false;
+  }
   if (force) logoutKotak(userId);
 
   try {
     markKotakLoginAttempt();   // v7: a login attempt has genuinely started
+    kotakWatchUsers.add(userId);   // v12.1: this user now appears in the mute watcher
     const { rows } = await db.query(
       `SELECT client_id, user_api_key, totp_secret, mpin FROM broker_credentials WHERE username = $1 AND broker = 'kotak'`,
       [userId]
@@ -90,6 +101,27 @@ export function registerWatchlistRoutes(app, deps) {
   const { db, auth } = deps;
   const router = express.Router();
   const mcache = makeMarginCache(db);   // kotak_margin_cache (early: computeBudgets bhi use karta hai)
+
+  /* v12.1 — "is Kotak still refusing us?" without grepping logs every time.
+     While a login mute is open, one line per 10 min prints the classified
+     verdict (edge block / bad creds / network) and when the next attempt is
+     allowed. Zero Kotak traffic. KOTAK_STATE_WATCH_MS=0 turns it off. */
+  const WATCH_MS = parseInt(process.env.KOTAK_STATE_WATCH_MS || '600000', 10) || 0;
+  if (WATCH_MS > 0) setInterval(() => {
+    try {
+      const users = [...new Set(kotakWatchUsers)];
+      for (const u of users) {
+        const s = describeKotakLoginState(u);
+        if (s.state === 'clean' || s.state === 'ready') {
+          console.log(`🩺 [Kotak] ${u}: ${s.message}`);
+          if (s.state === 'ready') console.log(`🩺 [Kotak] ${u}: mute over — the next Kotak call will make exactly ONE login attempt.`);
+        } else {
+          console.log(`🩺 [Kotak] ${u}: still muted, ${Math.ceil(s.retryInMs / 60000)} min left (fail #${s.fails}, HTTP ${s.httpStatus ?? '—'}) — ${s.message}`);
+        }
+      }
+    } catch { /* a watch must never break the app */ }
+  }, WATCH_MS);
+
 
   // v7 SESSION GATE: use a Kotak session only when one already exists (or a
   // login attempt has actually started). false -> caller renders a stale/retry
@@ -182,6 +214,18 @@ export function registerWatchlistRoutes(app, deps) {
       return await fn();
     } catch (e) {
       if (!(e instanceof KotakSessionExpiredError) && !e.sessionExpired) throw e;
+
+      /* v12.1 — the 2x storm multiplier. This path used to fire a SECOND
+         login POST (force:true) for every dead-session error, and every
+         route/SSE/backfill worker did it independently: one failed cycle
+         = 2 refused logins on the brute-force-sensitive endpoint. While a
+         mute window is open we skip the re-login entirely and just run fn()
+         once more (it fails fast locally, no Kotak call). */
+      const b = getKotakLoginBlock(username);
+      if (b) {
+        console.warn(`⏸️  [Kotak] session dead for ${username} but login is muted (${Math.ceil(b.retryInMs / 60000)} min left, ${b.kind}) — skipping the forced re-login`);
+        return fn();
+      }
       console.warn(`🔁 [Kotak] Session dead for ${username} — re-login and retry once`);
       logoutKotak(username);
       await ensureKotakSession(username, db, true);
@@ -392,10 +436,25 @@ export function registerWatchlistRoutes(app, deps) {
         (async () => {
           const broker = await getBroker(username);
           if (broker !== 'kotak') return;
-          const CONCURRENCY = 4;
+
+          /* v12.1 — this backfill was the real login storm: it responded to
+             /list first and then walked every row with margin missing, each
+             row running withKotakSession → ensureKotakSession → ONE login POST
+             (10-30 rows per page load, every 2 min per row, forever, because
+             the login never succeeds while Kotak is refusing us). Now: skip
+             the whole walk while a login mute is open, and go one row at a
+             time. Rows stay NULL and auto-heal on a later load — that is
+             exactly what the "leave NULL, retried later" design is for. */
+          const mute = getKotakLoginBlock(username);
+          if (mute) {
+            console.warn(`⏸️  [Watchlist] margin backfill skipped for ${username} — login muted ${Math.ceil(mute.retryInMs / 60000)} more min (${mute.kind}: ${mute.verdict || mute.lastError})`);
+            return;
+          }
+          const CONCURRENCY = 1;
+          const ROW_COOLDOWN_MS = mute ? 15 * 60 * 1000 : 120000;
           const run = async (r) => {
             const last = marginCheckCooldown.get(r.id) || 0;
-            if (Date.now() - last < 120000) return; // 1 Kotak try / 2 min per row
+            if (Date.now() - last < ROW_COOLDOWN_MS) return; // 1 Kotak try / 2 min per row
             marginCheckCooldown.set(r.id, Date.now());
             try {
               const b = await computeBudgets(username, broker, r.sym, r.qty, r.target_price, r.product, r.side);

@@ -371,6 +371,9 @@ const temp15MinOpen = new Map();
 const temp15MinHigh = new Map();
 const temp15MinLow = new Map();
 
+// NEW: Quote-based first 15-min candle snapshot (09:15→09:30) — ORB source of truth
+const first15Cache = new Map(); // token -> { o, h, l, c, v, ts, fetchedAt }
+
 const chipList = new Map();
 let chipDate = null;
 
@@ -453,6 +456,7 @@ const vwapV = new Map();
 let vwapDate = null;
 const prevCumVol = new Map();
 const prev5mCumVol = new Map(); // NEW: Tracks cumulative volume at the end of last 5m block
+const prev15mCumVol = new Map(); // FIX: own tracker for 15-min block volume (sharing the 5m one zeroed candle #1 volume at the 09:30 double-flush)
 let wsMinuteKey = null;
 
 async function flushWSMinuteClose(prevKey, prevTs, date) {
@@ -619,11 +623,11 @@ async function flush15MinClose(prevTs, date) {
 
     // Calculate volume for this 15m block using cumulative method
     const cum = lastWsVolume.get(token) ?? bsCache.get(token)?.volume ?? null;
-    const prev = prev5mCumVol.get(token) || 0; // Reusing the same cumulative volume tracker
+    const prev = prev15mCumVol.get(token) || 0; // own tracker — no collision with 5-min flush at :29/:30
     let vol = 0;
     if (cum !== null && cum > 0) {
-      vol = cum - prev;
-      prev5mCumVol.set(token, cum); 
+      vol = Math.max(0, cum - prev);
+      prev15mCumVol.set(token, cum);
     }
 
     tokens.push(token);
@@ -698,6 +702,144 @@ setInterval(() => {
     flush15MinClose(prevTs, date).catch(() => {});
   }
 }, 1000);
+
+/* ============================================================
+   SECTION 4.65 — FIRST 15-MIN CANDLE VIA getQuote (ORB source of truth)
+   ------------------------------------------------------------
+   At 09:30 the FULL-mode quote's day-so-far OHLC + cumulative volume
+   IS the 09:15→09:30 candle (day-so-far == first candle). Saved in
+   dedicated first15_* columns so source is never ambiguous:
+     first15_*   = getQuote snapshot (broker-official, WS-gap-proof)
+     ws_15min_*  = WebSocket tick pipeline (untouched, incl. fifteen.js)
+   Accepted: sweep takes ~6-10s (10 batches × 400ms) — later batches'
+   H/L/C/V may include a few post-09:30 ticks. Open is exact (official
+   day open). Window guard refuses late runs so a day-to-date snapshot
+   can never be stored as the first candle.
+   ============================================================ */
+
+const FIRST15_TOKENS = [...STOCKS.map(s => String(s.token)), ...INDEX_TOKENS];
+
+async function ensureFirst15Columns() {
+  try {
+    await db.query(`ALTER TABLE strategy_bs_snapshot
+      ADD COLUMN IF NOT EXISTS first15_open       numeric,
+      ADD COLUMN IF NOT EXISTS first15_high       numeric,
+      ADD COLUMN IF NOT EXISTS first15_low        numeric,
+      ADD COLUMN IF NOT EXISTS first15_close      numeric,
+      ADD COLUMN IF NOT EXISTS first15_volume     numeric,
+      ADD COLUMN IF NOT EXISTS first15_ts         timestamptz,
+      ADD COLUMN IF NOT EXISTS first15_fetched_at timestamptz`);
+    console.log('🧱 first15_* columns ready');
+  } catch (e) { console.error('first15 columns ensure failed:', e.message); }
+}
+
+async function fetchFirst15Candle({ silent = false, allowLate = false } = {}) {
+  const ist = getIST();
+  if (!isTradingDay(ist)) { if (!silent) console.log('🕘 first15: non-trading day — skip'); return 0; }
+
+  const p = getScreenerPhase();
+  if (p.phase !== 'ready') { if (!silent) console.log('🕘 first15: phase not ready — skip'); return 0; }
+
+  const secs = ist.getUTCHours() * 3600 + ist.getUTCMinutes() * 60 + ist.getUTCSeconds();
+  const winStart = 9 * 3600 + 30 * 60, winEnd = 9 * 3600 + 33 * 60;
+  if (!allowLate && (secs < winStart || secs > winEnd)) {
+    if (!silent) console.warn('🕘 first15: outside 09:30–09:33 window — refusing (quote H/L/V would be day-to-date, not candle #1). Pass allowLate:true to force.');
+    return 0;
+  }
+
+  const date = p.date;
+  const candleTs = `${date}T09:15:00.000+05:30`;
+  const fetchedAt = new Date();
+
+  const quotes = await fetchQuotesForTokens(FIRST15_TOKENS); // Angel_Quote.js — FULL mode, 50/batch
+  if (!quotes || !quotes.length) { console.error('🕘 first15: quote API returned 0 — nothing saved'); return 0; }
+
+  const tokens = [], syms = [], os = [], hs = [], ls = [], cs = [], vs = [];
+  for (const q of quotes) {
+    const tk = String(q.token);
+    const o = +q.open, h = +q.high, l = +q.low, c = +q.ltp, v = +q.volume || 0;
+    if (!(o > 0) || !(h > 0) || !(l > 0) || !(c > 0) || h < l) continue; // halted / no trades yet
+
+    first15Cache.set(tk, { o, h, l, c, v, ts: candleTs, fetchedAt });
+    tokens.push(tk);
+    syms.push(SYM_BY_TOKEN[tk] || INDEX_SYMS[tk] || '?');
+    os.push(o); hs.push(h); ls.push(l); cs.push(c); vs.push(v);
+  }
+  if (!tokens.length) { console.error('🕘 first15: no valid quotes — nothing saved'); return 0; }
+
+  try {
+    await db.query(
+      `INSERT INTO strategy_bs_snapshot AS s (
+           date, sym, token, strategy_id,
+           first15_open, first15_high, first15_low, first15_close, first15_volume,
+           first15_ts, first15_fetched_at
+         )
+       SELECT $1, v.sym, v.token, 'momentum',
+              v.o, v.h, v.l, v.c, v.vol, $9::timestamptz, $10::timestamptz
+       FROM unnest(
+         $2::text[], $3::text[], $4::numeric[], $5::numeric[],
+         $6::numeric[], $7::numeric[], $8::numeric[]
+       ) AS v(token, sym, o, h, l, c, vol)
+       ON CONFLICT (date, token, strategy_id) DO UPDATE SET
+         first15_open      = EXCLUDED.first15_open,
+         first15_high      = EXCLUDED.first15_high,
+         first15_low       = EXCLUDED.first15_low,
+         first15_close     = EXCLUDED.first15_close,
+         first15_volume    = EXCLUDED.first15_volume,
+         first15_ts        = EXCLUDED.first15_ts,
+         first15_fetched_at= EXCLUDED.first15_fetched_at`,
+      [date, tokens, syms, os, hs, ls, cs, vs, candleTs, fetchedAt]
+    );
+    const driftSec = Math.round((getIST().getTime() - Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate(), 9, 30, 0)) / 1000);
+    console.log(`🕘 first15 snapshot saved: ${tokens.length}/${FIRST15_TOKENS.length} tokens (${driftSec}s past 09:30 IST)`);
+  } catch (e) {
+    console.error('🕘 first15 DB save failed:', e.message);
+    return 0;
+  }
+  return tokens.length;
+}
+
+/* boot/restart recovery — restore today's snapshot from DB (quote values are
+   no longer the first candle after 09:33, so we NEVER re-fetch late) */
+async function loadFirst15FromDB(date) {
+  try {
+    const { rows } = await db.query(
+      `SELECT token, first15_open, first15_high, first15_low, first15_close,
+              first15_volume, first15_ts, first15_fetched_at
+       FROM strategy_bs_snapshot
+       WHERE date=$1 AND strategy_id='momentum' AND first15_close IS NOT NULL`,
+      [date]
+    );
+    first15Cache.clear();
+    for (const r of rows) {
+      first15Cache.set(String(r.token), {
+        o: +r.first15_open, h: +r.first15_high, l: +r.first15_low,
+        c: +r.first15_close, v: +r.first15_volume || 0,
+        ts: r.first15_ts, fetchedAt: r.first15_fetched_at, fromDb: true
+      });
+    }
+    if (rows.length) console.log(`🕘 first15 restored from DB: ${rows.length} tokens (${date})`);
+    return rows.length;
+  } catch (e) { console.error('first15 DB restore failed:', e.message); return 0; }
+}
+
+function scheduleFirst15Fetch() {
+  const ms = msUntil(9, 30) + 1500; // fire ~09:30:01.5 IST
+  console.log(`⏰ Next first-15-min quote snapshot in ${Math.round(ms / 60000)} min`);
+  setTimeout(async () => {
+    let n = 0;
+    try { n = await fetchFirst15Candle(); } catch (e) { console.error('first15 snapshot failed:', e.message); }
+    if (!n && isTradingDay(getIST())) { // one retry for session/rate hiccups (stays inside 09:30–09:33 guard; refuses after it)
+      console.warn('🕘 first15: retrying in 60s…');
+      setTimeout(() => fetchFirst15Candle({ silent: true })
+        .catch(e => console.error('first15 retry failed:', e.message)), 60000);
+    }
+    scheduleFirst15Fetch();
+  }, ms);
+}
+
+// engines/ORB read the authoritative first candle synchronously (same app.* pattern as isDynToken)
+app.getFirst15 = (t) => first15Cache.get(String(t)) ?? null;
 
 /* ============================================================
    SECTION 4.7 — MARGIN SERVICE INTEGRATION
@@ -1446,6 +1588,20 @@ app.post('/api/screener/ltp', auth, async (req, res) => {
   res.json({ ok: true, count: enriched.length, breadth: latestBreadth, results: enriched });
 });
 
+/* ORB common data — first 15-min candle (getQuote snapshot) for every token */
+app.get('/api/screener/first15', auth, (req, res) => {
+  const results = [];
+  for (const [token, c] of first15Cache) {
+    results.push({
+      token,
+      sym: SYM_BY_TOKEN[token] || INDEX_SYMS[token] || '?',
+      open: c.o, high: c.h, low: c.l, close: c.c, volume: c.v,
+      ts: c.ts, fetchedAt: c.fetchedAt
+    });
+  }
+  res.json({ ok: true, count: results.length, source: 'getQuote FULL snapshot @09:30', results });
+});
+
 app.post('/api/screener/maxqty', auth, (req, res) => {
   const { token, capital, broker = 'angelone' } = req.body || {};
   if (!token) return res.status(400).json({ error: 'token required' });
@@ -1475,6 +1631,14 @@ app.post('/api/admin/force-day-hlc', auth, adminOnly, async (req, res) => {
       [p.date]
     );
     res.json({ ok: true, date: p.date, saved: +rows[0].cnt, total: STOCKS.length });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/admin/force-first15', auth, adminOnly, async (req, res) => {
+  try {
+    const saved = await fetchFirst15Candle({ allowLate: !!req.body?.allowLate });
+    const p = getScreenerPhase();
+    res.json({ ok: true, saved, cached: first15Cache.size, date: p.date });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -2665,11 +2829,13 @@ app.listen(PORT, async () => {
   }
 
   await loadHolidaysFromDB();
+  await ensureFirst15Columns();
   await loadPrevCloseFromDB();
   await loadAvgVolumeFromDB(); 
   await loadLastEodVolumeFromDB();
   await loadBSCacheFromDB();
   await loadBSMinuteArrays(getIST().toISOString().split('T')[0]);
+  await loadFirst15FromDB(getIST().toISOString().split('T')[0]);
 
   computeBuyersGroups();
   updateMarketBreadth();
@@ -2695,6 +2861,7 @@ app.listen(PORT, async () => {
     getLeverage: (broker, token) => getLeverage(broker, token),
     perTrade: Number(process.env.AUTO_PER_TRADE || 25000),
     getDayOpen: (t) => bsCache.get(String(t))?.dayOpen ?? null,
+    getFirst15: (t) => first15Cache.get(String(t)) ?? null, // ORB: quote-accurate 09:15→09:30 candle
     getUsers: buildAutoUsers,
     getTradeMode: (uid) => getTradeMode(uid),   // v9: per-user LIVE toggle (replaces AUTO_TRADE env)
        getRvol: (t) => {
@@ -2763,6 +2930,7 @@ app.listen(PORT, async () => {
   }
 
   scheduleDailyHLC();
+  scheduleFirst15Fetch();
   scheduleBSAutoFetch();
   scheduleMorningPreload();
   scheduleAIPostMarket();
@@ -2773,6 +2941,6 @@ app.listen(PORT, async () => {
 
   setInterval(updateMarketBreadth, 5000);
 
-  console.log('ℹ️  Schedule: WS@9:14:55 | BS@9:15 (every min) | HLC@15:31 | AI@16:30 | Preload@9:00 | Margins@5min');
+  console.log('ℹ️  Schedule: WS@9:14:55 | BS@9:15 (every min) | First15Quote@9:30:01 | HLC@15:31 | AI@16:30 | Preload@9:00 | Margins@5min');
   console.log('⚠️  MANUAL-ONLY (button driven): 📥 Fetch Historical (5-min) | 📈 Fetch Volume History (ONE_DAY)');
 });

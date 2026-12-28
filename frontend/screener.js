@@ -21,7 +21,7 @@ let QUOTE_FETCHING = false;
 let DAYHLC_FETCHING = false;
 let EOD_FETCHING = false;
 let HISTORICAL_FETCHING = false;
-let VOLUME_HIST_FETCHING = false;   
+let HIST15_FETCHING = false;
 let ANGEL_3D_FETCHING = false;      
 
 let SCREENER_MOMENTUM_FILTER = 'open_gain';
@@ -101,7 +101,7 @@ function renderStrategyControls() {
   let strategyButtons = `
     <button id="fetchBSBtn" class="btn btn-primary" ${btnStyle} onclick="startBSFetch()">💹 Fetch Buy/Sell</button>
     <button id="fetchHistoricalBtn" class="btn btn-outline" ${btnStyle} onclick="startHistoricalFetch()">📥 Fetch Historical</button>
-    <button id="fetchVolumeHistBtn" class="btn btn-outline" ${btnStyle} onclick="startVolumeHistoryFetch()">📈 Fetch Volume History</button>
+    <button id="fetchHist15Btn" class="btn btn-outline" ${btnStyle} onclick="startHist15Fetch()">🕒 Fetch 15-min History</button>
     <button id="fetchAngel3dBtn" class="btn btn-outline" ${btnStyle} onclick="startAngel3dFetch()">📥 Fetch Angel 3D</button>
     <button id="fetchEODBtn" class="btn btn-outline" ${btnStyle} onclick="startEODClosesFetch()">⚙️ Fetch EOD Closes</button>`;
 
@@ -640,73 +640,73 @@ async function startHistoricalFetch() {
 
 
 /* ============================================================
-   SECTION 5.8 — FETCH VOLUME HISTORY
+   SECTION 5.8 — FETCH 15-MIN HISTORY (overwrite ws_15min_* + first15_*)
    ============================================================ */
-async function startVolumeHistoryFetch() {
-  const btn = document.getElementById('fetchVolumeHistBtn');
-  if (!btn || VOLUME_HIST_FETCHING) return;
+async function startHist15Fetch() {
+  const btn = document.getElementById('fetchHist15Btn');
+  if (!btn || HIST15_FETCHING) return;
 
   const ok = confirm(
-    '📈 Fetch last ~25 trading days of DAILY VOLUME\n\n' +
-    'Source: Angel ONE_DAY historical. Writes ONLY the volume column.\n' +
-    'OHLC / arrays / everything else untouched.\n\n' +
-    'Runs manually — safe to cancel/retry anytime. Continue?'
+    '🕒 Fetch ~1 month (22 trading days) of 15-MIN candles\n\n' +
+    'Source: Angel FIFTEEN_MINUTE (falls back to 5-min merge).\n' +
+    'OVERWRITES ws_15min_* arrays + first15_* (first candle) per date.\n\n' +
+    'Runs in background with progress bar. Continue?'
   );
   if (!ok) return;
 
-  VOLUME_HIST_FETCHING = true;
+  HIST15_FETCHING = true;
   btn.disabled = true;
-  btn.textContent = '⏳ Volume history...';
+  btn.textContent = '⏳ 15-min history...';
 
   const pb = document.getElementById('progressBar');
   if (pb) pb.style.display = 'block';
 
   try {
-    const r = await fetch(API + '/api/admin/fetch-volume-backfill', {
+    const r = await fetch(API + '/api/admin/fetch-hist15', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
-      body: JSON.stringify({ days: 35 })
+      body: JSON.stringify({ days: 22 })
     });
     let d = {};
     try { d = await r.json(); } catch { d = { error: 'Invalid response' }; }
 
     if (!r.ok) {
       showToast('⚠️ Failed', d.error || `HTTP ${r.status}`);
-      VOLUME_HIST_FETCHING = false;
+      HIST15_FETCHING = false;
       btn.disabled = false;
-      btn.textContent = '📈 Fetch Volume History';
+      btn.textContent = '🕒 Fetch 15-min History';
       if (pb) pb.style.display = 'none';
       return;
     }
 
-    showToast('✅ Started', 'Volume history backfill running…');
+    showToast('✅ Started', '15-min history backfill running…');
 
     const poll = setInterval(async () => {
       try {
-        const pr = await fetch(API + '/api/admin/fetch-volume-progress', {
+        const pr = await fetch(API + '/api/admin/fetch-hist15-progress', {
           headers: { Authorization: 'Bearer ' + getToken() }
         }).then(res => res.json());
 
         if (pr.running) {
           updateProgress(pr.done, pr.total);
-          btn.textContent = `⏳ ${pr.current || ''} (${pr.done}/${pr.total}) · upd ${pr.updated}`;
+          btn.textContent = `⏳ ${pr.current || ''} (${pr.done}/${pr.total})`;
         } else {
           clearInterval(poll);
-          VOLUME_HIST_FETCHING = false;
+          HIST15_FETCHING = false;
           btn.disabled = false;
-          btn.textContent = '📈 Fetch Volume History';
+          btn.textContent = '🕒 Fetch 15-min History';
           updateProgress(pr.total || 1, pr.total || 1);
-          showToast('🎉 Volume History Done', `${pr.updated} rows updated · ${pr.skipped} skipped`);
+          showToast('🎉 15-min History Done', 'ws_15min_* + first15_* overwritten');
           setTimeout(() => { if (pb) pb.style.display = 'none'; }, 3000);
         }
-      } catch (e) { console.error('vol progress poll:', e); }
+      } catch (e) { console.error('hist15 progress poll:', e); }
     }, 2000);
 
   } catch (e) {
     showToast('⚠️ Network Error', 'Server not reachable.');
-    VOLUME_HIST_FETCHING = false;
+    HIST15_FETCHING = false;
     btn.disabled = false;
-    btn.textContent = '📈 Fetch Volume History';
+    btn.textContent = '🕒 Fetch 15-min History';
     if (pb) pb.style.display = 'none';
   }
 }

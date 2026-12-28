@@ -1289,17 +1289,25 @@ app.post('/api/broker/test-connection', auth, async (req, res) => {
     // 2. Test Connection based on Broker
     if (broker === 'kotak') {
       // Import Kotak Auth dynamically
-      const { loginKotak } = await import('./brokers/kotak/Kotak_Auth.js');
-      
+      const { loginKotak, describeKotakLoginState } = await import('./brokers/kotak/Kotak_Auth.js');
+
       // NOTE: Since your DB schema does NOT have a "mobile" column yet, 
       // we will use the mobile number from the frontend payload OR a dummy.
       // Make sure to add mobile to the save route later if needed.
       const mobile = req.body.mobile || '+919241112146'; // Fallback to your number
 
-      /* v12 (2026-12-26): this is a HUMAN clicking "Test Connection", so it
-         bypasses the login backoff (force:true) and tells you the truth when
-         Kotak is refusing us. It also resets the mute window on success, so a
-         manual login doubles as "Kotak unblocked, you may resume". */
+      /* v12.1 — this is a HUMAN clicking "Test Connection": it is the one
+         place allowed to bypass the mute (force:true), and it is also the
+         cheapest way to run the "is Kotak still refusing us?" probe. It now
+         answers in plain language (loginKind + verdict) instead of only an
+         error string, so a single click tells you: WAIT for the edge block,
+         FIX the stored TOTP/MPIN/key/mobile, or check the VPS network. */
+      if (req.body.clearMute === true) {
+        const { resetKotakLoginBackoff } = await import('./brokers/kotak/Kotak_Auth.js');
+        resetKotakLoginBackoff(username);   // human override, after fixing creds
+        console.log(`🔓 [Kotak] login mute cleared for ${username} by hand (Test Connection)`);
+      }
+
       const loginRes = await loginKotak(username, {
         apiKey: creds.user_api_key,
         mobile: mobile,
@@ -1317,12 +1325,29 @@ app.post('/api/broker/test-connection', auth, async (req, res) => {
         // Return the exact error from Kotak (e.g., "MPIN Validation Failed")
         // v12: now includes the REAL HTTP status, so "blocked" is unmistakable
         // from "wrong TOTP/MPIN" — no log grep needed.
+        const kind = loginRes.loginKind ?? (loginRes.blocked ? 'muted' : 'network');
+        const verdict = loginRes.verdict ?? describeKotakLoginState(username).message;
+        const retrySec = loginRes.retryInMs ? Math.ceil(loginRes.retryInMs / 1000) : null;
+        // the UI only renders `error` in a toast, so the whole answer goes there
+        const friendly = `${kind === 'edge' ? '🚫 Kotak ka edge block kar raha hai' :
+                          kind === 'creds' ? '🔑 Saved TOTP/MPIN/API key/mobile Kotak ko manzoor nahi' :
+                          kind === 'muted' ? '⏸️ Login cooldown chal raha hai (storm guard)' :
+                          '🌐 Kotak tak network hi nahi ja raha'} — ${verdict}${retrySec ? ` | next attempt in ${retrySec}s` : ''}`;
         return res.json({
           success: false,
-          error: loginRes.error,
+          error: friendly,
+          detail: loginRes.error,
           httpStatus: loginRes.httpStatus ?? null,
           blockedByWaf: !!loginRes.blockedByWaf,
-          retryInMin: loginRes.retryInMs ? Math.ceil(loginRes.retryInMs / 60000) : null
+          loginKind: kind,
+          verdict,
+          retryInSec: retrySec,
+          retryInMin: retrySec ? Math.ceil(retrySec / 60) : null,
+          // never a value, only presence — this response goes to the browser
+          credsPresent: {
+            apiKey: !!creds.user_api_key, ucc: !!creds.client_id,
+            totpSecret: !!creds.totp_secret, mpin: !!creds.mpin
+          }
         });
       }
     } 

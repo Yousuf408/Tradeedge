@@ -1342,8 +1342,13 @@ app.post('/api/broker/test-connection', auth, async (req, res) => {
         const verdict = loginRes.verdict ?? describeKotakLoginState(username).message;
         const retrySec = loginRes.retryInMs ? Math.ceil(loginRes.retryInMs / 1000) : null;
         // the UI only renders `error` in a toast, so the whole answer goes there
-        const friendly = `${kind === 'edge' ? '🚫 Kotak ka edge block kar raha hai' :
+        // v12.2: transient / totp are their own answers now — "wait 60s" and
+        // "your credentials are wrong" are opposite actions, and the old code
+        // called both of them a credential problem.
+        const friendly = `${kind === 'edge' ? '🚫 Kotak ka edge/WAF block chal raha hai — retry nahi, wait karo' :
                           kind === 'creds' ? '🔑 Saved TOTP/MPIN/API key/mobile Kotak ko manzoor nahi' :
+                          kind === 'transient' ? '⏳ Kotak ne temporary mana kiya (424/internal/rate-limit) — credentials theek ho sakte hain' :
+                          kind === 'totp' ? '⏱️ TOTP code time pe refuse hua — VPS clock sync karo (skew neeche diya hai)' :
                           kind === 'muted' ? '⏸️ Login cooldown chal raha hai (storm guard)' :
                           '🌐 Kotak tak network hi nahi ja raha'} — ${verdict}${retrySec ? ` | next attempt in ${retrySec}s` : ''}`;
         return res.json({
@@ -1356,6 +1361,11 @@ app.post('/api/broker/test-connection', auth, async (req, res) => {
           verdict,
           retryInSec: retrySec,
           retryInMin: retrySec ? Math.ceil(retrySec / 60) : null,
+          // v12.2 — everything you need for a Kotak support ticket, in one click:
+          transid: loginRes.transid ?? null,
+          errorCode: loginRes.errorCode ?? null,
+          clockSkewMs: loginRes.clockSkewMs ?? null,      // >2000 ⇒ fix `timedatectl set-ntp true`
+          soft: kind === 'transient' || kind === 'totp',  // a mute that is only politeness, not a fault
           // never a value, only presence — this response goes to the browser
           credsPresent: {
             apiKey: !!creds.user_api_key, ucc: !!creds.client_id,

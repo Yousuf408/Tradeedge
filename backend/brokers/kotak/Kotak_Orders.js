@@ -11,29 +11,60 @@
 import { getKotakSession } from './Kotak_Auth.js';
 import { resolveKotakToken } from './Kotak_Portfolio.js';
 
+/* v12.1 — two silent failures fixed here:
+   1. `await res.json()` on Kotak's block page (503/303 + HTML, often an EMPTY
+      body) threw "Unexpected end of JSON input", so an order rejection was
+      indistinguishable from an edge block — and the caller's only clue was a
+      log line. Now the HTTP status + content-type ride along on the error.
+   2. no timeout at all: a hung socket inside an order path blocks the whole
+      tick processor (undici has no default request timeout). Same
+      Connection: close + AbortSignal that fixed Kotak_Portfolio (v7).
+   Nothing about the payload/endpoints changed. */
+const ORDER_TIMEOUT_MS = Math.max(3000, parseInt(process.env.KOTAK_ORDER_TIMEOUT_MS || '15000', 10) || 15000);
+
+async function readOrderResponse(res, label) {
+  const ctype = String(res.headers?.get?.('content-type') || '');
+  const raw = (await res.text().catch(() => '')) || '';
+  const head = raw.trim().replace(/\s+/g, ' ').slice(0, 160);
+  const jsonStart = raw.search(/[{[]/);
+  if (jsonStart !== -1) {
+    try { return JSON.parse(raw.slice(jsonStart, Math.max(raw.lastIndexOf('}'), raw.lastIndexOf(']')) + 1)); }
+    catch { /* fall through to the typed error below */ }
+  }
+  const e = new Error(`${label} → HTTP ${res.status} ${ctype.split(';')[0] || 'no-ctype'}: ${head || 'empty body'}`);
+  e.httpStatus = res.status;
+  e.blockedByWaf = res.status === 303 || res.status === 403 || res.status === 429 || res.status >= 500;
+  if (res.status === 401 || res.status === 403) e.sessionExpired = true;   // let the caller re-login once
+  throw e;
+}
+
 // Helper to make Kotak API requests
 async function kotakRequest(userId, endpoint, method, payloadJson) {
   const session = getKotakSession(userId);
   if (!session) {
-    throw new Error('Kotak session not found or expired. Please login again.');
+    const e = new Error('Kotak session not found or expired. Please login again.');
+    e.sessionExpired = true;   // v12.1: typed, so callers stop guessing from a string
+    throw e;
   }
 
   const url = `${session.baseUrl}${endpoint}`;
   const headers = {
+    'accept': 'application/json',
     'Auth': session.token,
     'Sid': session.sid,
     'neo-fin-key': 'neotradeapi',
-    'Content-Type': 'application/x-www-form-urlencoded'
+    'Content-Type': 'application/x-www-form-urlencoded',
+    'Connection': 'close'
   };
 
-  const options = { method, headers };
+  const options = { method, headers, signal: AbortSignal.timeout(ORDER_TIMEOUT_MS) };
 
   if (method === 'POST' || method === 'PUT') {
     options.body = new URLSearchParams({ jData: JSON.stringify(payloadJson) });
   }
 
    const res = await fetch(url, options);
-  const data = await res.json();
+  const data = await readOrderResponse(res, `Kotak ${method} ${endpoint}`);
 
   // Print the exact Kotak error to understand why it failed
   if (data.stat !== 'Ok' && !data.nOrdNo) {
@@ -44,8 +75,18 @@ async function kotakRequest(userId, endpoint, method, payloadJson) {
       return { stat: 'Ok', data: [] }; // Return empty array to prevent crashes
     }
 
+    // stCode 1002/1003/1103 = dead session, not a rejection (same rule as Kotak_Portfolio)
+    if (res.status === 401 || [1002, 1003, 1103].includes(Number(data.stCode))) {
+      const e = new Error(data.emsg || `Kotak session invalid (stCode ${data.stCode})`);
+      e.sessionExpired = true;
+      e.httpStatus = res.status;
+      throw e;
+    }
+
     console.error('🔴 Kotak API Rejection:', JSON.stringify(data));
-    throw new Error(data.emsg || data.message || data.errMsg || JSON.stringify(data));
+    const e = new Error(data.emsg || data.message || data.errMsg || JSON.stringify(data));
+    e.httpStatus = res.status;
+    throw e;
   }
 
   return data;
@@ -88,8 +129,8 @@ export async function placeOrder(userId, order) {
     return { success: true, orderId: res.nOrdNo, raw: res };
 
   } catch (error) {
-    console.error(`❌ [Kotak] Place Order Failed for ${userId}:`, error.message);
-    return { success: false, error: error.message };
+    console.error(`❌ [Kotak] Place Order Failed for ${userId}:`, error.httpStatus ? `HTTP ${error.httpStatus}` : '', error.message);
+    return { success: false, error: error.message, httpStatus: error.httpStatus ?? null, sessionExpired: !!error.sessionExpired };
   }
 }
 
@@ -132,8 +173,8 @@ export async function modifyOrder(userId, order) {
     return { success: true, orderId: res.nOrdNo || String(order.orderId), raw: res };
 
   } catch (error) {
-    console.error(`❌ [Kotak] Modify Order Failed for ${userId}:`, error.message);
-    return { success: false, error: error.message };
+    console.error(`❌ [Kotak] Modify Order Failed for ${userId}:`, error.httpStatus ? `HTTP ${error.httpStatus}` : '', error.message);
+    return { success: false, error: error.message, httpStatus: error.httpStatus ?? null, sessionExpired: !!error.sessionExpired };
   }
 }
 
@@ -153,8 +194,8 @@ export async function cancelOrder(userId, orderId) {
     return { success: true, raw: res };
 
   } catch (error) {
-    console.error(`❌ [Kotak] Cancel Order Failed for ${userId}:`, error.message);
-    return { success: false, error: error.message };
+    console.error(`❌ [Kotak] Cancel Order Failed for ${userId}:`, error.httpStatus ? `HTTP ${error.httpStatus}` : '', error.message);
+    return { success: false, error: error.message, httpStatus: error.httpStatus ?? null, sessionExpired: !!error.sessionExpired };
   }
 }
 
@@ -177,7 +218,7 @@ export async function getOrderBook(userId) {
     }));
     return { success: true, orders };
   } catch (error) {
-    console.error(`❌ [Kotak] Order Book Failed for ${userId}:`, error.message);
-    return { success: false, error: error.message };
+    console.error(`❌ [Kotak] Order Book Failed for ${userId}:`, error.httpStatus ? `HTTP ${error.httpStatus}` : '', error.message);
+    return { success: false, error: error.message, httpStatus: error.httpStatus ?? null, sessionExpired: !!error.sessionExpired };
   }
 }

@@ -89,9 +89,22 @@ const app = express();
 app.use(express.json());
 app.use(cors({ origin: process.env.FRONTEND_URL || '*' }));
 
+// ── IPv6 fix (2026-12-28) ────────────────────────────────────────────────
+// The log showed:  errno -101 ENETUNREACH  connect 2406:da18:… :5432
+// Node ≥18 returns IPv6 (AAAA) first, and this Hetzner box has no working
+// IPv6 route, so every Neon connection attempt tries the dead family first —
+// that is what "BS snapshot failed:" / the occasional 15s connectTimeout was.
+// Force IPv4 for DNS answers AND for the pool's own lookup (double safety).
+import dns from 'node:dns';
+dns.setDefaultResultOrder('ipv4first');
+const ipv4OnlyLookup = (hostname, opts, cb) =>
+  dns.lookup(hostname, typeof opts === 'function' ? cb : { ...(opts || {}), family: 4 },
+    typeof opts === 'function' ? opts : cb);
+
 const db = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false },
+  lookup: ipv4OnlyLookup,          // never try the unroutable AAAA again
   max: 10,
   connectionTimeoutMillis: 15000,
   idleTimeoutMillis: 30000,

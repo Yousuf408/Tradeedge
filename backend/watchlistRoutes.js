@@ -39,7 +39,7 @@
 import express from 'express';
 import { placeOrder as placeKotakOrder, modifyOrder as modifyKotakOrder, getOrderBook as getKotakOrderBook } from './brokers/kotak/Kotak_Orders.js';
 import { calculateOrderMargin, getMargins, getHoldings, getPositions, KotakSessionExpiredError } from './brokers/kotak/Kotak_Portfolio.js';
-import { loginKotak, getKotakSession, logoutKotak, getKotakLoginBlock, describeKotakLoginState } from './brokers/kotak/Kotak_Auth.js';
+import { loginKotak, getKotakSession, logoutKotak, getKotakLoginBlock } from './brokers/kotak/Kotak_Auth.js';
 import { makeMarginCache } from './marginCache.js';   // kotak_margin_cache read/write
 import { syncWebBoth } from './brokers/kotak/Kotak_MarginList.js';   // v7 step 5: Kotak public margin list
 import { getTradeMode } from './tradeMode.js';        // ONLY for the BTST page gate — watchlist never uses it
@@ -53,74 +53,52 @@ const BOOT_TS = Date.now();
 export const markKotakLoginAttempt = () => { if (!kotakLoginStartedAt) kotakLoginStartedAt = Date.now(); };
 let kotakLoginStartedAt = 0;
 const marginCheckCooldown = new Map(); // Map<rowId, lastKotakAttemptMs> — never hammer Kotak
-const kotakWatchUsers = new Set();     // v12.1: usernames that ever tried a login (for the mute watcher)
 const balanceCache = new Map(); // Map<username, { at, value, used, source, stale }>
+const KOTAK_MOBILE = process.env.KOTAK_MOBILE || '+919241112146';   // registered mobile (DB has no column yet)
 
-// Helper to auto-login if server restarted.
-// `force` = ignore the live in-memory session and re-login (used after Kotak
-// reports a dead session, e.g. stCode 1003 / 401).
-async function ensureKotakSession(userId, db, force = false) {
-  if (!force && getKotakSession(userId)) return true; // Session is alive
-
-  /* v12.1: mute window respected HERE too, so a blocked user costs ZERO work
-     (no credentials SELECT, no TOTP, no doomed POST) on every /balance, /list
-     row and /portfolio poll. loginKotak() also refuses; this just stops the
-     DB round-trip and keeps the log readable. */
-  if (!force) {
-    const b = getKotakLoginBlock(userId);
-    if (b) return false;
-  }
-  if (force) logoutKotak(userId);
+/* ── v13: THE single login path. No `force` flag exists anywhere any more. ──
+   ensureKotakSession(user, db) → true (session usable) / false (not now)
+     · live session in memory      → true, zero work, zero Kotak call
+     · no session, not cooling down→ read creds from DB → loginKotak() (3 tries
+       inside that one call) → true/false
+     · login cooling down          → false, and a live session is KEPT if one
+       exists (throwing away a good session for an attempt that cannot run is
+       what produced "session not found or expired" + "login skipped" together)
+   Re-login after Kotak reports the session dead = withKotakSession() below:
+   logoutKotak() first, then this function — one time, no loop.               */
+async function ensureKotakSession(userId, db) {
+  if (getKotakSession(userId)) return true;          // session is alive
+  if (getKotakLoginBlock(userId)) return false;      // cooling down: no DB read, no POST
 
   try {
     markKotakLoginAttempt();   // v7: a login attempt has genuinely started
-    kotakWatchUsers.add(userId);   // v12.1: this user now appears in the mute watcher
     const { rows } = await db.query(
       `SELECT client_id, user_api_key, totp_secret, mpin FROM broker_credentials WHERE username = $1 AND broker = 'kotak'`,
       [userId]
     );
     if (rows.length === 0) return false;
 
-    const creds = rows[0];
+    const c = rows[0];
     const loginRes = await loginKotak(userId, {
-      apiKey: creds.user_api_key,
-      mobile: '+919241112146', // Fallback mobile (since it's not in DB)
-      ucc: creds.client_id,
-      totpSecret: creds.totp_secret,
-      mpin: creds.mpin
+      apiKey: c.user_api_key,
+      mobile: KOTAK_MOBILE,
+      ucc: c.client_id,
+      totpSecret: c.totp_secret,
+      mpin: c.mpin
     });
     if (loginRes.success) balanceCache.delete(userId); // fresh session → fresh cash
-    return loginRes.success;
+    return !!loginRes.success;
   } catch (e) {
-    console.error('Auto-login failed:', e.message);
+    console.error('Kotak auto-login failed:', e.message);
     return false;
   }
 }
+
 
 export function registerWatchlistRoutes(app, deps) {
   const { db, auth } = deps;
   const router = express.Router();
   const mcache = makeMarginCache(db);   // kotak_margin_cache (early: computeBudgets bhi use karta hai)
-
-  /* v12.1 — "is Kotak still refusing us?" without grepping logs every time.
-     While a login mute is open, one line per 10 min prints the classified
-     verdict (edge block / bad creds / network) and when the next attempt is
-     allowed. Zero Kotak traffic. KOTAK_STATE_WATCH_MS=0 turns it off. */
-  const WATCH_MS = parseInt(process.env.KOTAK_STATE_WATCH_MS || '600000', 10) || 0;
-  if (WATCH_MS > 0) setInterval(() => {
-    try {
-      const users = [...new Set(kotakWatchUsers)];
-      for (const u of users) {
-        const s = describeKotakLoginState(u);
-        if (s.state === 'clean' || s.state === 'ready') {
-          console.log(`🩺 [Kotak] ${u}: ${s.message}`);
-          if (s.state === 'ready') console.log(`🩺 [Kotak] ${u}: mute over — the next Kotak call will make exactly ONE login attempt.`);
-        } else {
-          console.log(`🩺 [Kotak] ${u}: still muted, ${Math.ceil(s.retryInMs / 60000)} min left (fail #${s.fails}, HTTP ${s.httpStatus ?? '—'}) — ${s.message}`);
-        }
-      }
-    } catch { /* a watch must never break the app */ }
-  }, WATCH_MS);
 
 
   // v7 SESSION GATE: use a Kotak session only when one already exists (or a
@@ -167,7 +145,7 @@ export function registerWatchlistRoutes(app, deps) {
           PRIMARY KEY (sym, d)
         );
       `);
-      console.log('🧱 [Watchlist] Budget columns ready (user_margin, broker_margin, total_value, ...)');
+
     } catch (e) {
       console.error('🧱 [Watchlist] Migration failed:', e.message);
     }
@@ -207,28 +185,19 @@ export function registerWatchlistRoutes(app, deps) {
   app.registerWatchlistPush = (fn) => { app.__watchlistPush = fn; };
   app.invalidateBalance = (username) => balanceCache.delete(username);
 
-  // Re-login ONCE when Kotak says the session is dead, then retry the call.
+  /* Kotak ne session dead bola (stCode 1002/1003/1103, 401) → drop it, log in
+     ONCE through the single path above, retry the call once. No loop, no
+     second re-login: if that retry also reports a dead session the caller
+     renders a stale state, which is the correct answer while Kotak is down. */
   async function withKotakSession(username, fn) {
     await ensureKotakSession(username, db);
     try {
       return await fn();
     } catch (e) {
       if (!(e instanceof KotakSessionExpiredError) && !e.sessionExpired) throw e;
-
-      /* v12.1 — the 2x storm multiplier. This path used to fire a SECOND
-         login POST (force:true) for every dead-session error, and every
-         route/SSE/backfill worker did it independently: one failed cycle
-         = 2 refused logins on the brute-force-sensitive endpoint. While a
-         mute window is open we skip the re-login entirely and just run fn()
-         once more (it fails fast locally, no Kotak call). */
-      const b = getKotakLoginBlock(username);
-      if (b) {
-        console.warn(`⏸️  [Kotak] session dead for ${username} but login is muted (${Math.ceil(b.retryInMs / 60000)} min left, ${b.kind}) — skipping the forced re-login`);
-        return fn();
-      }
-      console.warn(`🔁 [Kotak] Session dead for ${username} — re-login and retry once`);
+      console.warn(`🔁 [Kotak] session dead for ${username} — one re-login, then retry once`);
       logoutKotak(username);
-      await ensureKotakSession(username, db, true);
+      await ensureKotakSession(username, db);
       return fn();
     }
   }
@@ -340,7 +309,9 @@ export function registerWatchlistRoutes(app, deps) {
 
     const book = await withKotakSession(username, async () => {
       const b = await getKotakOrderBook(username);
-      if (b.sessionExpired) { logoutKotak(username); await ensureKotakSession(username, db, true); return getKotakOrderBook(username); }
+      // getOrderBook reports { sessionExpired } instead of throwing, so withKotakSession's
+      // catch never sees it: drop the dead session and go through the login path once.
+      if (b.sessionExpired) { logoutKotak(username); await ensureKotakSession(username, db); return getKotakOrderBook(username); }
       return b;
     });
     if (!book.success) return { success: false, error: book.error };
@@ -441,17 +412,16 @@ export function registerWatchlistRoutes(app, deps) {
              /list first and then walked every row with margin missing, each
              row running withKotakSession → ensureKotakSession → ONE login POST
              (10-30 rows per page load, every 2 min per row, forever, because
-             the login never succeeds while Kotak is refusing us). Now: skip
+             the login never succeeds while Kotak is refusing us). v13: skip
              the whole walk while a login mute is open, and go one row at a
              time. Rows stay NULL and auto-heal on a later load — that is
              exactly what the "leave NULL, retried later" design is for. */
-          const mute = getKotakLoginBlock(username);
-          if (mute) {
-            console.warn(`⏸️  [Watchlist] margin backfill skipped for ${username} — login muted ${Math.ceil(mute.retryInMs / 60000)} more min (${mute.kind}: ${mute.verdict || mute.lastError})`);
+          if (getKotakLoginBlock(username)) {
+            console.warn(`⏸️  [Watchlist] margin backfill skipped for ${username} — Kotak login is cooling down, rows stay NULL and heal on a later load`);
             return;
           }
           const CONCURRENCY = 1;
-          const ROW_COOLDOWN_MS = mute ? 15 * 60 * 1000 : 120000;
+          const ROW_COOLDOWN_MS = 120000;
           const run = async (r) => {
             const last = marginCheckCooldown.get(r.id) || 0;
             if (Date.now() - last < ROW_COOLDOWN_MS) return; // 1 Kotak try / 2 min per row
@@ -1416,8 +1386,9 @@ export function registerWatchlistRoutes(app, deps) {
 
     if (!result.success && DEAD_SESSION.test(String(result.error || ''))) {
       console.warn(`🔁 [BTST Entry] "${errText(result)}" -> forcing Kotak re-login and retrying once for ${kotakSym}`);
+      // Kotak just said this session is dead, so dropping it here is correct.
       logoutKotak(username);
-      const reLogged = await ensureKotakSession(username, db, true);
+      const reLogged = await ensureKotakSession(username, db);
       if (reLogged) {
         result = await placeKotakOrder(username, {
           sym: kotakSym, qty: q, side: 'BUY', price: lmtPx, type: 'LMT', product: prod

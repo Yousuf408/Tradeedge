@@ -153,7 +153,9 @@ function noteLoginFailure(userId, err) {
       verdict = 'Kotak answered and REFUSED the credentials (bad TOTP/MPIN/key/mobile)';
     } else {
       kind = 'edge';
-      verdict = `Kotak edge refused the request (HTTP ${err.httpStatus}${err.blockedByWaf ? ' — WAF/rate-limit block' : ''})`;
+      verdict = err.websec
+        ? `Kotak KS-WebSec policy block${err.transid ? ` (transid ${err.transid})` : ''} on HTTP ${err.httpStatus} — NOT a credential problem: check the API Dashboard IP whitelist / access token, then quote the transid to Kotak support`
+        : `Kotak edge refused the request (HTTP ${err.httpStatus}${err.blockedByWaf ? ' — WAF/rate-limit block' : ''})`;
     }
   }
 
@@ -178,6 +180,31 @@ function noteLoginFailure(userId, err) {
  * res.json() on that throws "Unexpected end of JSON input" (the message that
  * hid the real problem). text-first + JSON.parse keeps the truth in the error.
  */
+/* ── 2026-12-28: what Kotak actually answers when it refuses us ──────────
+   The live log proved it is NOT a plain HTTP 503 any more. The edge returns
+   HTTP 200 + an HTML page titled:  "KS-WebSec:Unauthorized Request Blocked"
+   (served from https://www.kotakneo.com/websec/websec.html?_event_transid=<id>).
+   That page is Kotak's own web-security layer saying "this request is not
+   allowed from here" — it carries a *_event_transid* which support can look
+   up, so we always capture it into the error message. It is a policy block
+   (IP whitelist / token / signature), not a wrong password. */
+const WEBSEC_TRANSID_RE = /_event_transid=([0-9]+)/i;
+
+function websecHint(raw) {
+  const m = String(raw || '').match(WEBSEC_TRANSID_RE);
+  if (!/KS-WebSec|Unauthorized Request Blocked/i.test(raw || '')) return '';
+  return ' ← Kotak KS-WebSec block page' + (m
+    ? ` (transid ${m[1]} — quote this to Kotak support, they can look the rule up)`
+    : ' (quote the body to Kotak support)');
+}
+
+/* Docs (Kotak-Neo/docs/troubleshooting.md Q8-Q9): the login APIs need ONLY
+   Authorization: <access token, NO "Bearer"> + neo-fin-key: neotradeapi.
+   The official cURL sends no User-Agent/Origin/Referer, so we do not invent
+   any — KOTAK_LOGIN_UA is opt-in only (in case their WAF starts keying on it). */
+const LOGIN_UA = process.env.KOTAK_LOGIN_UA
+  ? { 'user-agent': process.env.KOTAK_LOGIN_UA } : {};
+
 async function readKotakResponse(res, label) {
   const ctype = String(res.headers?.get?.('content-type') || '');
   const raw = await (res.text ? res.text() : Promise.resolve('')).catch?.(() => '') ?? '';
@@ -197,11 +224,13 @@ async function readKotakResponse(res, label) {
     || /access denied|request blocked|captcha|cloudfront|rate limit|<html/i.test(head);
   const err = new Error(
     `${label} → HTTP ${res.status} ${ctype.split(';')[0] || 'no-ctype'}: ` +
-    (head || 'empty body') + (res.status === 303 ? ' (Kotak WAF redirect — IP/UCC temporarily blocked)' : '')
+    (head || 'empty body') + (res.status === 303 ? ' (Kotak WAF redirect — IP/UCC temporarily blocked)' : '') + websecHint(trimmed)
   );
   err.httpStatus = res.status;
   err.blockedByWaf = blocked;
-  err.retryable = res.status === 429 || res.status >= 500 || res.status === 303;
+  err.websec = /KS-WebSec|Unauthorized Request Blocked/i.test(trimmed);
+  err.transid = (trimmed.match(WEBSEC_TRANSID_RE) || [])[1] || null;
+  err.retryable = res.status === 429 || res.status >= 500 || res.status === 303 || err.websec;
   if (res.status === 401 || res.status === 403) err.badCreds = true;
   throw err;
 }
@@ -258,7 +287,8 @@ export async function loginKotak(userId, creds, { force = false } = {}) {
           'Authorization': creds.apiKey,
           'neo-fin-key': 'neotradeapi',
           'accept': 'application/json',
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          ...LOGIN_UA
         },
         body: JSON.stringify({
           mobileNumber: creds.mobile,
@@ -290,7 +320,8 @@ export async function loginKotak(userId, creds, { force = false } = {}) {
           'Auth': viewToken,
           'neo-fin-key': 'neotradeapi',
           'accept': 'application/json',
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          ...LOGIN_UA
         },
         body: JSON.stringify({
           mpin: creds.mpin
@@ -334,6 +365,8 @@ export async function loginKotak(userId, creds, { force = false } = {}) {
         badCreds: !!error.badCreds,
         loginKind: b?.kind ?? 'network',
         verdict: b?.verdict ?? null,
+        websec: !!error.websec,
+        transid: error.transid ?? null,
         retryInMs: b ? b.blockedUntil - Date.now() : null
       };
     }

@@ -1995,6 +1995,9 @@ app.post('/api/admin/fetch-historical', auth, adminOnly, async (req, res) => {
   if (historicalRunning) {
     return res.status(409).json({ error: 'Historical fetch already running' });
   }
+  if (hist15Running) {
+    return res.status(409).json({ error: '15-min history is running — wait for it to finish first' });
+  }
   historicalRunning = true;
   
   res.json({ ok: true, message: 'Historical fetch started in background. Check server logs for progress.' });
@@ -2006,152 +2009,232 @@ app.post('/api/admin/fetch-historical', auth, adminOnly, async (req, res) => {
 });
 
 /* ============================================================
-   SECTION 7.3 — VOLUME-ONLY BACKFILL (ONE_DAY, MANUAL ONLY)
+   SECTION 7.3 — 15-MIN HISTORY BACKFILL (MANUAL, OVERWRITE)
+   ------------------------------------------------------------
+   Reuses the 5-min historical concept (SECTION 7.2) but for
+   15-min candles: fetches FIFTEEN_MINUTE (falls back to merging
+   FIVE_MINUTE 3→1 if Angel refuses), then OVERWRITES per date:
+     ws_15min_open/high/low/close/volume/ts  (full 15-min series)
+     first15_open/high/low/close/volume/ts   (09:15 bucket = candle #1)
+   Default window = 22 working days (~1 calendar month), max 45.
+   Today is only touched after 15:35 IST (incomplete before that).
    ============================================================ */
-const VOLUME_LOCK_KEY = 7453;
-let volumeBackfillRunning = false;
-let volumeBackfillProgress = { running: false, done: 0, total: 0, current: '', updated: 0, skipped: 0 };
+const HIST15_DAYS_DEFAULT = 22;
+const HIST15_LOCK_KEY = 7454;
+let hist15Running = false;
+let hist15Progress = { running: false, total: 0, done: 0, current: '' };
+const hist15Failed = new Set();
 
-async function fetchDailyVolumes(token, daysBack) {
-  const raw = await fetchAngelInterval(token, 'ONE_DAY', daysBack);
-  const out = {};
-  const today = getIST().toISOString().split('T')[0];
-  const nowMins = getIST().getUTCHours() * 60 + getIST().getUTCMinutes();
+app.get('/api/admin/fetch-hist15-progress', auth, (req, res) => {
+  res.json({ running: hist15Running || hist15Progress.running, ...hist15Progress });
+});
 
+/* Group raw Angel candles into 15-min buckets (IST). Works for
+   FIFTEEN_MINUTE rows as-is AND for FIVE_MINUTE rows (3 merge into 1). */
+function group15OHLCV(raw) {
+  const byDate = {};
   for (const b of raw) {
     const ms = typeof b[0] === 'number' ? b[0] : new Date(b[0]).getTime();
     if (!Number.isFinite(ms)) continue;
-    /* ⚡ same double-+5.5h bug: ONE_DAY candle ts UTC-based hi aata hai */
-    const date = typeof b[0] === 'string'
-      ? b[0].slice(0, 10)
-      : new Date(ms < 1e12 ? ms * 1000 : ms).toISOString().slice(0, 10);
-    const vol  = +b[5] || 0;
-    if (vol <= 0) continue;
-    if (date === today && nowMins < 15 * 60 + 35) continue;
-    out[date] = vol;
+    const d = new Date(ms + 5.5 * 3600 * 1000);
+    const date = d.toISOString().slice(0, 10);
+    const mins = d.getUTCHours() * 60 + d.getUTCMinutes();
+    if (mins < 555 || mins > 929) continue;
+    const bucket = mins - ((mins - 555) % 15);
+    byDate[date] = byDate[date] || {};
+    const cur = byDate[date][bucket];
+    const o = +b[1], h = +b[2], l = +b[3], c = +b[4], v = +b[5] || 0;
+    if (!cur) byDate[date][bucket] = { o, h, l, c, v };
+    else { cur.h = Math.max(cur.h, h); cur.l = Math.min(cur.l, l); cur.c = c; cur.v += v; }
+  }
+  const out = {};
+  for (const date of Object.keys(byDate)) {
+    out[date] = Object.keys(byDate[date]).map(Number).sort((a, b) => a - b).map(k => {
+      const x = byDate[date][k];
+      const hh = String(Math.floor(k / 60)).padStart(2, '0');
+      const mm = String(k % 60).padStart(2, '0');
+      return { o: x.o, h: x.h, l: x.l, c: x.c, v: x.v, ts: `${date}T${hh}:${mm}:00.000+05:30`, mins: k };
+    });
   }
   return out;
 }
 
-async function updateVolumeOnly(stock, byDate) {
-  let updated = 0, skipped = 0;
-  for (const date of Object.keys(byDate)) {
-    try {
-      const r = await db.query(
-        `UPDATE strategy_bs_snapshot
-         SET volume = $1
-         WHERE date = $2 AND token = $3 AND strategy_id = 'momentum'`,
-        [byDate[date], date, String(stock.token)]
-      );
-      if (r.rowCount > 0) updated++;
-      else skipped++;
-    } catch (e) {
-      console.warn(`vol update ${stock.sym} ${date}:`, e.message);
-    }
+async function backfill15OneStock(stock, daysBack) {
+  const token = String(stock.token);
+  const ist = getIST();
+  const todayStr = ist.toISOString().slice(0, 10);
+  const nowMins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+
+  let raw;
+  try {
+    raw = await fetchAngelInterval(token, 'FIFTEEN_MINUTE', daysBack);
+  } catch (e) {
+    if (isSessionError(e) || isRateError(e)) throw e; // never mask safety errors
+    raw = await fetchAngelInterval(token, 'FIVE_MINUTE', daysBack); // exact 3→1 merge
   }
-  return { updated, skipped };
+
+  const by15 = group15OHLCV(raw);
+  const dates = Object.keys(by15).sort().slice(-daysBack);
+  let saved = 0;
+
+  for (const date of dates) {
+    if (date === todayStr && nowMins < 15 * 60 + 35) continue; // today incomplete before 15:35
+    const rowsArr = by15[date];
+    if (!rowsArr.length) continue;
+
+    const first = rowsArr.find(x => x.mins === 555) || null; // 09:15 bucket = candle #1
+
+    await db.query(
+      `INSERT INTO strategy_bs_snapshot AS s
+         (date, sym, token, strategy_id,
+          ws_15min_open, ws_15min_high, ws_15min_low, ws_15min_close, ws_15min_volume, ws_15min_ts,
+          first15_open, first15_high, first15_low, first15_close, first15_volume, first15_ts, first15_fetched_at,
+          fetched_at)
+       VALUES ($1,$2,$3,'momentum',
+               $4::numeric[],$5::numeric[],$6::numeric[],$7::numeric[],$8::numeric[],$9::timestamptz[],
+               $10,$11,$12,$13,$14,$15::timestamptz,NOW(),
+               NOW())
+       ON CONFLICT (date, token, strategy_id) DO UPDATE SET
+         ws_15min_open=EXCLUDED.ws_15min_open,   ws_15min_high=EXCLUDED.ws_15min_high,
+         ws_15min_low=EXCLUDED.ws_15min_low,     ws_15min_close=EXCLUDED.ws_15min_close,
+         ws_15min_volume=EXCLUDED.ws_15min_volume, ws_15min_ts=EXCLUDED.ws_15min_ts,
+         first15_open=COALESCE(EXCLUDED.first15_open, s.first15_open),
+         first15_high=COALESCE(EXCLUDED.first15_high, s.first15_high),
+         first15_low=COALESCE(EXCLUDED.first15_low, s.first15_low),
+         first15_close=COALESCE(EXCLUDED.first15_close, s.first15_close),
+         first15_volume=COALESCE(EXCLUDED.first15_volume, s.first15_volume),
+         first15_ts=COALESCE(EXCLUDED.first15_ts, s.first15_ts),
+         first15_fetched_at=COALESCE(EXCLUDED.first15_fetched_at, s.first15_fetched_at),
+         fetched_at=NOW()`,
+      [date, stock.sym, token,
+       rowsArr.map(x => x.o), rowsArr.map(x => x.h), rowsArr.map(x => x.l),
+       rowsArr.map(x => x.c), rowsArr.map(x => x.v), rowsArr.map(x => x.ts),
+       first ? first.o : null, first ? first.h : null, first ? first.l : null,
+       first ? first.c : null, first ? first.v : null,
+       first ? `${date}T09:15:00.000+05:30` : null]
+    );
+    saved++;
+  }
+  return { sym: stock.sym, days_saved: saved };
 }
 
-async function processVolumeBackfill(body) {
+async function processHist15Fetch(body) {
   let lockClient = null;
   try {
     lockClient = await db.connect();
-    const lk = await lockClient.query(`SELECT pg_try_advisory_lock($1) AS got`, [VOLUME_LOCK_KEY]);
+    const lk = await lockClient.query(`SELECT pg_try_advisory_lock($1) AS got`, [HIST15_LOCK_KEY]);
     if (!lk.rows[0]?.got) {
       lockClient.release(); lockClient = null;
-      volumeBackfillRunning = false;
-      console.log('📈 Volume backfill: another run holds the lock — skipping');
+      hist15Running = false; hist15Progress.running = false;
+      console.log('🕒 15-min hist: another run holds the lock — skipping');
       return;
     }
   } catch {
     try { if (lockClient) lockClient.release(); } catch {}
-    volumeBackfillRunning = false;
+    hist15Running = false; hist15Progress.running = false;
     return;
   }
 
-  const days = Math.min(Math.max(+body?.days || 35, 5), 60);
-  const queue = [...STOCKS].sort((a, b) => String(a.sym).localeCompare(String(b.sym)));
-  volumeBackfillProgress = { running: true, total: queue.length, done: 0, current: '', updated: 0, skipped: 0 };
+  const days = Math.min(Math.max(+body?.days || HIST15_DAYS_DEFAULT, 1), 45);
+  const t0 = Date.now();
+  const summary = { ok: 0, failed: 0, skipped: 0, days_saved: 0 };
+  const DELAY_MS = 1500;
+  const retryOnly = body?.all !== true && hist15Failed.size > 0;
+  const queue = retryOnly ? STOCKS.filter(s => hist15Failed.has(String(s.token))) : [...STOCKS];
+  if (!retryOnly) hist15Failed.clear();
+  queue.sort((a, b) => String(a.sym).localeCompare(String(b.sym)));
+  hist15Progress = { running: true, total: queue.length, done: 0, current: '' };
+
+  console.log(`🕒 15-min hist start: ${queue.length} stocks (${retryOnly ? 'retry-failed only' : 'full run'}) | window=${days} working days | OVERWRITE ws_15min_* + first15_*`);
+  let processed = 0;
 
   try {
-    try { await loginREST(); } catch (e) { console.error('vol backfill init login:', e.message); }
+    try { await loginREST(); } catch (e) { console.error('🕒 15-min hist init login:', e.message); }
 
     while (queue.length) {
+      if (historicalRunning) { // don't fight the 5-min backfill for the same Angel session
+        console.warn('⏸️ 15-min hist pausing — 5-min historical is running');
+        await sleepMs(30000);
+        continue;
+      }
       const stock = queue.shift();
-      volumeBackfillProgress.current = stock.sym;
+      hist15Progress.current = stock.sym;
 
       if (!getSessionStatusREST()?.loggedIn) {
-        try { await loginREST(); } catch {}
+        try { await loginREST(); } catch (e) { console.error('🔑 15-min hist re-login failed:', e.message); }
       }
 
       try {
-        const byDate = await fetchDailyVolumes(stock.token, days);
-        const { updated, skipped } = await updateVolumeOnly(stock, byDate);
-        volumeBackfillProgress.updated += updated;
-        volumeBackfillProgress.skipped += skipped;
+        const r = await backfill15OneStock(stock, days);
+        if (r.days_saved > 0) { summary.ok++; summary.days_saved += r.days_saved; } else summary.skipped++;
+        hist15Failed.delete(String(stock.token));
       } catch (e) {
         if (isSessionError(e)) {
+          console.error(`🔑 15-min hist session error on ${stock.sym}: ${e.message} — re-login → 30s → retry`);
           try { await forceReloginREST(); } catch {}
+          await sleepMs(30000);
           try {
-            const byDate = await fetchDailyVolumes(stock.token, days);
-            const { updated, skipped } = await updateVolumeOnly(stock, byDate);
-            volumeBackfillProgress.updated += updated;
-            volumeBackfillProgress.skipped += skipped;
-          } catch {}
-        } else if (isRateError(e)) {
+            const r2 = await backfill15OneStock(stock, days);
+            if (r2.days_saved > 0) { summary.ok++; summary.days_saved += r2.days_saved; } else summary.skipped++;
+            hist15Failed.delete(String(stock.token));
+          } catch (e2) {
+            console.error(`🛑 15-min hist session dead on ${stock.sym} (${e2.message}) — STOPPING, leftovers resume next run`);
+            hist15Failed.add(String(stock.token));
+            for (const s of queue) hist15Failed.add(String(s.token));
+            break;
+          }
+        } else if (isRateError(e) || /403/.test(e?.message || '')) {
+          console.warn(`⛔ 15-min hist rate-limit on ${stock.sym}: ${e.message} — 60s wait, 1 retry`);
           await sleepMs(60000);
           try {
-            const byDate = await fetchDailyVolumes(stock.token, days);
-            const { updated, skipped } = await updateVolumeOnly(stock, byDate);
-            volumeBackfillProgress.updated += updated;
-            volumeBackfillProgress.skipped += skipped;
-          } catch {}
+            const r2 = await backfill15OneStock(stock, days);
+            if (r2.days_saved > 0) { summary.ok++; summary.days_saved += r2.days_saved; } else summary.skipped++;
+            hist15Failed.delete(String(stock.token));
+          } catch (e2) {
+            console.error(`🛑 15-min hist still limited on ${stock.sym} (${e2.message}) — STOPPING, leftovers resume next run`);
+            hist15Failed.add(String(stock.token));
+            for (const s of queue) hist15Failed.add(String(s.token));
+            break;
+          }
+        } else {
+          summary.failed++;
+          hist15Failed.add(String(stock.token));
+          if (summary.failed <= 10) console.warn(`⚠️ 15-min hist skip ${stock.sym}: ${e.message}`);
         }
       }
 
-      volumeBackfillProgress.done++;
-      if (volumeBackfillProgress.done % 25 === 0) {
-        console.log(`📈 Volume backfill: ${volumeBackfillProgress.done}/${volumeBackfillProgress.total} | updated=${volumeBackfillProgress.updated} skipped=${volumeBackfillProgress.skipped}`);
-      }
-      await sleepMs(400);
+      processed++;
+      hist15Progress.done = processed;
+      if (processed % 25 === 0) console.log(`🕒 15-min hist: ${processed}/${hist15Progress.total} | ok=${summary.ok} fail=${summary.failed}`);
+      await sleepMs(DELAY_MS);
     }
 
-    console.log(`✅ Volume backfill DONE | updated=${volumeBackfillProgress.updated} skipped=${volumeBackfillProgress.skipped}`);
+    console.log(`✅ 15-min hist DONE ${Math.round((Date.now() - t0) / 1000)}s | ok=${summary.ok} skip=${summary.skipped} fail=${summary.failed} days=${summary.days_saved} | retry_pending=${hist15Failed.size}`);
   } catch (e) {
-    console.error('Volume backfill error:', e);
+    console.error('15-min hist error:', e);
   } finally {
-    volumeBackfillRunning = false;
-    volumeBackfillProgress.running = false;
-    volumeBackfillProgress.current = '';
+    hist15Running = false;
+    hist15Progress.running = false;
+    hist15Progress.current = '';
     try {
       if (lockClient) {
-        await lockClient.query(`SELECT pg_advisory_unlock($1)`, [VOLUME_LOCK_KEY]).catch(() => {});
+        await lockClient.query(`SELECT pg_advisory_unlock($1)`, [HIST15_LOCK_KEY]).catch(() => {});
         lockClient.release();
       }
     } catch {}
   }
 }
 
-app.post('/api/admin/fetch-volume-backfill', auth, adminOnly, async (req, res) => {
-  if (volumeBackfillRunning) return res.status(409).json({ error: 'Volume backfill already running' });
+app.post('/api/admin/fetch-hist15', auth, adminOnly, async (req, res) => {
+  if (hist15Running) return res.status(409).json({ error: '15-min history already running' });
   if (historicalRunning) return res.status(409).json({ error: '5-min historical is running — wait for it to finish first' });
-  try {
-    const { rows } = await db.query(
-      `SELECT 1 FROM pg_locks WHERE locktype='advisory' AND objid=7452 AND granted`
-    );
-    if (rows.length) return res.status(409).json({ error: '15-min fetch is running — wait for it to finish first' });
-  } catch {}
-  volumeBackfillRunning = true;
-  res.json({ ok: true, message: 'Volume backfill started' });
-  processVolumeBackfill(req.body).catch(e => {
-    console.error('🛑 Volume backfill bg error:', e.message);
-    volumeBackfillRunning = false;
-    volumeBackfillProgress.running = false;
+  hist15Running = true;
+  res.json({ ok: true, message: '15-min history backfill started (overwrite ws_15min_* + first15_*)' });
+  processHist15Fetch(req.body).catch(e => {
+    console.error('🛑 15-min hist bg error:', e.message);
+    hist15Running = false;
+    hist15Progress.running = false;
   });
-});
-
-app.get('/api/admin/fetch-volume-progress', auth, (req, res) => {
-  res.json({ running: volumeBackfillRunning || volumeBackfillProgress.running, ...volumeBackfillProgress });
 });
 
 /* ============================================================

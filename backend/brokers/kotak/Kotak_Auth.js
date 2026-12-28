@@ -1,401 +1,327 @@
 /* ============================================================
-   Kotak_Auth.js — Multi-User Authentication for Kotak Neo
+   Kotak_Auth.js — Kotak Neo login + session store   (v13, simplified)
    ============================================================
-   Flow:
-   1. Generate TOTP from user's secret using Node's built-in crypto.
-   2. Login (Get View Token).
-   3. Validate MPIN (Get Trading Token).
-   4. Store session in a Map isolated by userId.
+   Is file ka kaam sirf ek hai: (TOTP secret + MPIN) se ek LIVE session banana,
+   aur fail hone par ek line me sach bolna. Margins, order book, backfill pacing
+   — sab watchlistRoutes.js me hai, yahan nahi.
+
+   Rules (ye poore policy hai, bas 6 line):
+     1. TOTP Kotak ki clock pe hash hota hai (response ke Date header se skew
+        nikaal ke), aur code kabhi tab nahi bheja jata jab window me 7s se kam
+        bacha ho — boundary pe "Invalid TOTP" isiliye aata tha.
+     2. Ek login = ek call ke ANDAR max KOTAK_LOGIN_TRIES (3) attempts, 2.5s/5s
+        ke gap pe. Attempts ke beech koi mute nahi — pehle bhi 2-3 try me login
+        ho jata tha, wo behaviour wapas.
+     3. Saari tries fail → KOTAK_COOLDOWN_MS (60s) chup. 3 login lagataar fail
+        hue to 5 min. Bas. Koi 5/10/20/40/60 ki ladder nahi.
+     4. Kotak ne *naam se* mana ki (TOTP/MPIN/access token/UCC/mobile galat) →
+        sirf 1 attempt, seedha 5 min. Galat MPIN pe tap karna account lock hai.
+     5. Ek hi waqt pe ek hi asli login (single-flight): 200 concurrent calls =
+        1 login POST.
+     6. Live session kabhi us attempt ke liye nahi phenka jata jo chal hi nahi
+        sakta (cooldown khula ho to session jaisa hai waisa rakho).
+     7. Har decision ke saath reason: 'creds' | 'blocked' | 'network' — kyunki
+        in teen ka ilaaj ulta-ulta hai (fix creds / wait+Kotak support / retry).
+
+   Exports: loginKotak, getKotakSession, logoutKotak, getKotakLoginBlock,
+            describeKotakLoginState, classifyKotakAnswer, generateTOTP
    ============================================================ */
 
 import crypto from 'crypto';
 
-// In-memory session store: Map<userId, { token, sid, baseUrl, lastLogin }>
-const kotakSessions = new Map();
+/* ─── config (sab optional, defaults hi chalenge) ───────────────────── */
+let TRIES = Math.max(1, Math.min(5, parseInt(process.env.KOTAK_LOGIN_TRIES || '3', 10) || 3));
+let TRY_GAP_MS = Math.max(300, parseInt(process.env.KOTAK_LOGIN_RETRY_MS || '2500', 10) || 2500);
+let COOLDOWN_MS = Math.max(5000, parseInt(process.env.KOTAK_COOLDOWN_MS || '60000', 10) || 60000);
+let LONG_COOLDOWN_MS = Math.max(COOLDOWN_MS, parseInt(process.env.KOTAK_CREDS_COOLDOWN_MS || '300000', 10) || 300000);
+const LOGIN_TIMEOUT_MS = Math.max(3000, parseInt(process.env.KOTAK_LOGIN_TIMEOUT_MS || '12000', 10) || 12000);
+let TOTP_MIN_FRESH_MS = Math.max(0, parseInt(process.env.KOTAK_TOTP_MIN_FRESH_MS || '7000', 10) || 0);
+const SESSION_MAX_MS = 12 * 60 * 60 * 1000;
 
-/**
- * Generate a 6-digit TOTP code from a Base32 secret.
- * (RFC 6238 standard - no external packages required)
- */
-function generateTOTP(secret) {
-  // Decode Base32 secret
-  const base32chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+/* ─── state ─────────────────────────────────────────────────────────── */
+const kotakSessions = new Map();   // userId -> { token, sid, baseUrl, apiKey, lastLogin }
+const cooldown = new Map();        // userId -> { until, loginsFailed, reason, detail }
+const inflight = new Map();        // userId -> Promise  (single-flight)
+
+/* A login POST with no User-Agent at all is what a bot-rule looks for. Measured
+   2026-12-28: it is NOT what triggers the KS-WebSec page (an empty-UA POST got a
+   clean JSON gateway answer), but sending one costs nothing. KOTAK_LOGIN_UA=""
+   turns it off. */
+const LOGIN_HEADERS_BASE = {
+  'neo-fin-key': 'neotradeapi',
+  'accept': 'application/json',
+  'Content-Type': 'application/json',
+  'user-agent': process.env.KOTAK_LOGIN_UA !== undefined
+    ? process.env.KOTAK_LOGIN_UA
+    : `Mozilla/5.0 (X11; Linux x86_64) Tradeedge (+api-client) node/${process.versions.node}`,
+  'accept-language': 'en-US,en;q=0.9'
+};
+
+/* ════════════════════════════════════════════════════════════════════════
+   1. TOTP  (RFC 6238, no external package)
+   ════════════════════════════════════════════════════════════════════════ */
+const STEP_MS = 30000;
+let clockSkewMs = 0;                       // local − Kotak, in ms (positive = we are ahead)
+
+const keyCache = new Map();
+function hmacKey(secret) {
+  const b32 = String(secret || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+  if (keyCache.has(b32)) return keyCache.get(b32);
+  const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
   let bits = '';
-  secret = secret.toUpperCase().replace(/[^A-Z2-7]/g, '');
-  
-  for (let i = 0; i < secret.length; i++) {
-    const val = base32chars.indexOf(secret.charAt(i));
-    if (val === -1) throw new Error('Invalid Base32 character in TOTP secret');
-    bits += val.toString(2).padStart(5, '0');
+  for (const ch of b32) {
+    const v = A.indexOf(ch);
+    if (v === -1) throw new Error('Invalid Base32 character in TOTP secret');
+    bits += v.toString(2).padStart(5, '0');
   }
-  
   const bytes = [];
-  for (let i = 0; i + 8 <= bits.length; i += 8) {
-    bytes.push(parseInt(bits.substring(i, i + 8), 2));
-  }
+  for (let i = 0; i + 8 <= bits.length; i += 8) bytes.push(parseInt(bits.substring(i, i + 8), 2));
+  if (!bytes.length) throw new Error('Empty TOTP secret');
   const key = Buffer.from(bytes);
+  keyCache.set(b32, key);
+  return key;
+}
 
-  // Calculate time step (30 seconds)
-  const epoch = Math.round(new Date().getTime() / 1000.0);
-  const time = Math.floor(epoch / 30);
-  
-  // Create buffer for time
-  const timeBuffer = Buffer.alloc(8);
-  timeBuffer.writeUInt32BE(0, 0);
-  timeBuffer.writeUInt32BE(time, 4);
+/** 6-digit code. offset: 0 = current window, +1 = next, −1 = previous. */
+export function generateTOTP(secret, offset = 0) {
+  const step = Math.floor((Date.now() - clockSkewMs) / STEP_MS) + offset;
+  const buf = Buffer.alloc(8);
+  buf.writeUInt32BE(0, 0);
+  buf.writeUInt32BE(step, 4);
+  const h = crypto.createHmac('sha1', hmacKey(secret)).update(buf).digest();
+  const o = h[h.length - 1] & 0xf;
+  const code = (((h[o] & 0x7f) << 24) | ((h[o + 1] & 0xff) << 16) | ((h[o + 2] & 0xff) << 8) | (h[o + 3] & 0xff)) % 1000000;
+  return String(code).padStart(6, '0');
+}
 
-  // HMAC-SHA1
-  const hmac = crypto.createHmac('sha1', key);
-  hmac.update(timeBuffer);
-  const hmacResult = hmac.digest();
+const msLeftInWindow = () => STEP_MS - ((Date.now() - clockSkewMs) % STEP_MS);
 
-  // Dynamic truncation
-  const offset = hmacResult[hmacResult.length - 1] & 0xf;
-  const code =
-    ((hmacResult[offset] & 0x7f) << 24) |
-    ((hmacResult[offset + 1] & 0xff) << 16) |
-    ((hmacResult[offset + 2] & 0xff) << 8) |
-    (hmacResult[offset + 3] & 0xff);
+/** Kotak ka apna clock yaad rakho — drift = "Invalid TOTP", wrong secret nahi. */
+export function noteServerClock(res) {
+  const d = res?.headers?.get?.('date');
+  if (!d) return;
+  const theirs = Date.parse(d);
+  if (!Number.isFinite(theirs)) return;
+  clockSkewMs = Date.now() - theirs;
+  if (Math.abs(clockSkewMs) > 2000) {
+    console.warn(`⚠️  [Kotak] VPS clock is ${clockSkewMs}ms off Kotak — TOTP ab Kotak ki clock pe banega. Fix: sudo timedatectl set-ntp true`);
+  }
+}
 
-  return (code % 1000000).toString().padStart(6, '0');
+/** Window ke end pe code mat bhejo — 7s ruk jaana ek login me sasta hai. */
+async function waitFreshWindow() {
+  if (!TOTP_MIN_FRESH_MS) return;
+  const left = msLeftInWindow();
+  if (left >= TOTP_MIN_FRESH_MS) return;
+  await new Promise(r => setTimeout(r, left + 300));
 }
 
 /* ════════════════════════════════════════════════════════════════════════
-   v12.1 (2026-12-28) — LOGIN STORM KILLER, restored + hardened
-   ────────────────────────────────────────────────────────────────────────
-   PROBLEM (why the 503 never goes away): every failed margin/LTP call ran
-   ensureKotakSession → loginKotak, and res.json() on Kotak's block page threw
-   "Unexpected end of JSON input" -> the caller could not tell "blocked" from
-   "wrong MPIN" -> it retried immediately. A LOGIN endpoint receiving 5-15
-   refused POSTs per minute for the same UCC is a textbook brute-force
-   signature, so the WAF keeps extending the block. The v12 commit (450bbd6,
-   2026-12-26) fixed this; commit 22e8aa8 (2026-12-28) reverted it. This is
-   v12 again, plus the three holes that let the storm through anyway:
-     1. BACKOFF    : after a failed login the user is muted 5 min, doubling
-                     5→10→20→40→60 min max (KOTAK_BACKOFF_MINUTES override).
-                     v12.1: a *credential* refusal (Kotak answered JSON and
-                     said no) mutes for the FULL ladder top — hammering a
-                     wrong TOTP/MPIN is how an account gets locked for real.
-     2. SINGLE-FLIGHT: 200 concurrent margin calls = 1 login attempt.
-                     v12.1: `force:true` (post-session-death re-login) is no
-                     longer unlimited — one real attempt per
-                     KOTAK_FORCE_MIN_GAP_MS (default 20s), otherwise N dead
-                     sessions = N force logins every tick.
-     3. REAL HTTP  : status + content-type + raw body head go into the error
-                     (and the console), and describeKotakLoginState() prints
-                     the VERDICT (blocked-by-edge / bad-creds / network) so a
-                     human knows whether to wait, fix creds, or call Kotak.
-     4. v12.1: every login POST now has AbortSignal.timeout — a hung socket
-                     used to park the single-flight promise forever.
-   NOTE: the normal 12h session refresh in getKotakSession() is untouched —
-         a HEALTHY user keeps exactly the old behaviour (one login / 12h).
+   2. Reading Kotak's answer (status + body kabhi nahi khona chahiye)
    ════════════════════════════════════════════════════════════════════════ */
-const BACKOFF_STEPS = (process.env.KOTAK_BACKOFF_MINUTES || '5,10,20,40,60')
-  .split(',').map(n => Math.max(1, parseInt(n, 10) || 5));
-const BACKOFF_MAX_MS = BACKOFF_STEPS[BACKOFF_STEPS.length - 1] * 60000;
-const FORCE_MIN_GAP_MS = Math.max(1000, parseInt(process.env.KOTAK_FORCE_MIN_GAP_MS || '20000', 10) || 20000);
-const LOGIN_TIMEOUT_MS = Math.max(3000, parseInt(process.env.KOTAK_LOGIN_TIMEOUT_MS || '12000', 10) || 12000);
-
-const backoff = new Map();  // userId -> { fails, blockedUntil, lastError, lastStatus, kind }
-const loginInflight = new Map(); // userId -> Promise (single-flight)
-const lastAttemptAt = new Map(); // userId -> ms  (the force floor)
+const WEBSEC = /KS-WebSec|Unauthorized Request Blocked/i;
+const CREDS_MSG = /(invalid|incorrect|wrong|unauthorized).{0,14}(totp|otp|mpin|access\s+token|api\s+key|consumer\s+key|ucc|client\s*code|mobile|credential|user)|(consumer\s*key|access\s+token|ucc|mobile\s*number|credential).{0,24}(does\s+not\s+exist|not\s+exist|not\s+found|not\s+registered|inactive|expired|deleted)|account.{0,10}(locked|blocked)/i;
+const BLOCKED_MSG = /dependenc|internal\s*(server\s*)?error|temporar|try\s+again|later|please\s+wait|service\s+error|cooldown|rate\s*limit|too\s+many|throttl|high\s+demand|maintenance|not\s+available|already\s+(active|logged)|session.{0,12}(already|active)/i;
 
 /**
- * Is this user still in login cooldown? Routes MUST check this before
- * calling ensureKotakSession for anything optional (margin display, LTP
- * warm-up, balance refresh). Returns null when login is allowed.
+ * Kotak ka JSON refusal → { reason, detail }. Teen hi jawab hain:
+ *   creds   → tumhari details galat hain (fix karo, retry se account lock)
+ *   blocked → Kotak refuse kar raha hai (wait karo / support ko transid bhejo)
+ *   network → jawab aaya hi nahi
+ * Teeno shapes handle karta hai: {data:{...}}, top-level, aur {error:[{...}]}.
  */
-export function getKotakLoginBlock(userId) {
-  const b = backoff.get(userId);
-  if (!b) return null;
-  const left = b.blockedUntil - Date.now();
-  if (left <= 0) return null;               // window passed -> next attempt allowed
-  return {
-    blocked: true, retryInMs: left, fails: b.fails, kind: b.kind,
-    lastError: b.lastError, lastStatus: b.lastStatus, verdict: b.verdict || null
-  };
-}
+export function classifyKotakAnswer(body, httpStatus) {
+  const d = body?.data ?? body ?? {};
+  const gw = Array.isArray(body?.error) ? body.error[0] : null;
+  const code = String(d.errorcode ?? d.errorCode ?? body?.errorcode ?? gw?.code ?? d.stCode ?? '');
+  const msg = String(d.errorMessage ?? d.errormessage ?? d.message ?? gw?.message ??
+    body?.errorMessage ?? body?.errormessage ?? body?.message ?? '') || JSON.stringify(body ?? {}).slice(0, 160);
+  const text = `${msg} ${code}`;
 
-/** One-line human verdict for logs / the "Test Connection" response. */
-export function describeKotakLoginState(userId) {
-  const b = backoff.get(userId);
-  if (!b) return { state: 'clean', message: 'no failed login recorded for this user' };
-  const left = b.blockedUntil - Date.now();
-  if (left <= 0) return { state: 'ready', fails: b.fails, message: b.verdict || 'cooldown over — one attempt allowed' };
-  const mins = Math.ceil(left / 60000);
-  return {
-    state: b.kind || 'unknown', fails: b.fails, retryInMs: left,
-    httpStatus: b.lastStatus, message: `${b.verdict || 'login failing'} — muted ${mins} more min (backoff #${b.fails})`
-  };
-}
-
-/** Test/admin hook: clear the cooldown (e.g. after the user fixes creds). */
-export function resetKotakLoginBackoff(userId) {
-  if (userId === undefined) { backoff.clear(); lastAttemptAt.clear(); }
-  else { backoff.delete(userId); lastAttemptAt.delete(userId); }  // also drops the force floor
-}
-
-function noteLoginFailure(userId, err) {
-  const prev = backoff.get(userId);
-  const fails = (prev?.fails || 0) + 1;
-  const mins = BACKOFF_STEPS[Math.min(fails - 1, BACKOFF_STEPS.length - 1)];
-
-  /* Classify so a human sees WHAT to do next — these three need opposite fixes:
-     edge   : 303/403/429/5xx or an HTML body  -> WAIT (or Kotak whitelist);
-              retrying is what keeps it alive.
-     creds  : Kotak answered JSON and refused  -> FIX the TOTP secret / MPIN /
-              consumer key / registered mobile. Retrying burns an account lock.
-     network: no HTTP answer at all (timeout/DNS/TLS) -> usually transient. */
-  let kind = 'network', verdict = 'no HTTP answer from Kotak (timeout / DNS / TLS)';
-  if (err?.httpStatus) {
-    if (err.badCreds && !err.blockedByWaf) {
-      kind = 'creds';
-      verdict = 'Kotak answered and REFUSED the credentials (bad TOTP/MPIN/key/mobile)';
-    } else {
-      kind = 'edge';
-      verdict = err.websec
-        ? `Kotak KS-WebSec policy block${err.transid ? ` (transid ${err.transid})` : ''} on HTTP ${err.httpStatus} — NOT a credential problem: check the API Dashboard IP whitelist / access token, then quote the transid to Kotak support`
-        : `Kotak edge refused the request (HTTP ${err.httpStatus}${err.blockedByWaf ? ' — WAF/rate-limit block' : ''})`;
-    }
+  if (/mpin/i.test(text) && /(invalid|incorrect|wrong|block|attempt)/i.test(text)) {
+    return { reason: 'creds', detail: `MPIN refused ("${msg.trim()}") — do NOT retry, Kotak locks the MPIN`, msg };
   }
-
-  /* A credential refusal gets the max window: hammering a wrong MPIN is how a
-     real account lock is triggered, and an account lock is far worse than the
-     current session-less state. */
-  const muteMs = kind === 'creds' ? BACKOFF_MAX_MS : mins * 60000;
-
-  backoff.set(userId, {
-    fails,
-    blockedUntil: Date.now() + muteMs,
-    lastError: String(err?.message || err).slice(0, 300),
-    lastStatus: err?.httpStatus ?? null,
-    kind, verdict
-  });
-  console.error(`🛑 [Kotak] login failed for ${userId} [${kind}] → ${verdict} | ${err?.message} → next attempt in ${Math.round(muteMs / 60000)} min (backoff #${fails})`);
+  if (CREDS_MSG.test(text)) return { reason: 'creds', detail: `Kotak refused the credentials: "${msg.trim()}"`, msg };
+  if (BLOCKED_MSG.test(text) || httpStatus === 424 || httpStatus === 429 || httpStatus >= 500) {
+    return { reason: 'blocked', detail: `Kotak refused temporarily: "${msg.trim()}"${code ? ` (code ${code})` : ''} — retry is fine, this is not a credential problem`, msg };
+  }
+  /* status !== success but Kotak ne kuch naam nahi diya → credential maan ke
+     5 minute chup rehna hi pichla bug tha. Blocked maano: sasta side-effect. */
+  return { reason: 'blocked', detail: `Kotak answered "status != success" without naming a fault: ${JSON.stringify(body ?? {}).slice(0, 160)}`, msg };
 }
-
-/**
- * Read a Kotak response safely and NEVER lose the HTTP status.
- * Kotak's WAF returns 503/303 + HTML when the IP/ucc is temporarily blocked;
- * res.json() on that throws "Unexpected end of JSON input" (the message that
- * hid the real problem). text-first + JSON.parse keeps the truth in the error.
- */
-/* ── 2026-12-28: what Kotak actually answers when it refuses us ──────────
-   The live log proved it is NOT a plain HTTP 503 any more. The edge returns
-   HTTP 200 + an HTML page titled:  "KS-WebSec:Unauthorized Request Blocked"
-   (served from https://www.kotakneo.com/websec/websec.html?_event_transid=<id>).
-   That page is Kotak's own web-security layer saying "this request is not
-   allowed from here" — it carries a *_event_transid* which support can look
-   up, so we always capture it into the error message. It is a policy block
-   (IP whitelist / token / signature), not a wrong password. */
-const WEBSEC_TRANSID_RE = /_event_transid=([0-9]+)/i;
-
-function websecHint(raw) {
-  const m = String(raw || '').match(WEBSEC_TRANSID_RE);
-  if (!/KS-WebSec|Unauthorized Request Blocked/i.test(raw || '')) return '';
-  return ' ← Kotak KS-WebSec block page' + (m
-    ? ` (transid ${m[1]} — quote this to Kotak support, they can look the rule up)`
-    : ' (quote the body to Kotak support)');
-}
-
-/* Docs (Kotak-Neo/docs/troubleshooting.md Q8-Q9): the login APIs need ONLY
-   Authorization: <access token, NO "Bearer"> + neo-fin-key: neotradeapi.
-   The official cURL sends no User-Agent/Origin/Referer, so we do not invent
-   any — KOTAK_LOGIN_UA is opt-in only (in case their WAF starts keying on it). */
-const LOGIN_UA = process.env.KOTAK_LOGIN_UA
-  ? { 'user-agent': process.env.KOTAK_LOGIN_UA } : {};
 
 async function readKotakResponse(res, label) {
+  noteServerClock(res);
   const ctype = String(res.headers?.get?.('content-type') || '');
-  const raw = await (res.text ? res.text() : Promise.resolve('')).catch?.(() => '') ?? '';
-  let parsed = null;
+  const raw = (await (res.text ? res.text() : Promise.resolve('')).catch(() => '')) || '';
   const trimmed = raw.trim();
   if (trimmed) {
-    try {
-      parsed = JSON.parse(trimmed.slice(trimmed.search(/[{[]/)));
-    } catch (e) {
-      parsed = null;
-    }
+    try { return JSON.parse(trimmed.slice(trimmed.search(/[{[]/))); } catch { /* not JSON */ }
   }
-  if (parsed) return parsed;
-
   const head = trimmed.replace(/\s+/g, ' ').slice(0, 160);
-  const blocked = res.status === 303 || res.status === 403 || res.status === 429 || res.status >= 500
-    || /access denied|request blocked|captcha|cloudfront|rate limit|<html/i.test(head);
-  const err = new Error(
-    `${label} → HTTP ${res.status} ${ctype.split(';')[0] || 'no-ctype'}: ` +
-    (head || 'empty body') + (res.status === 303 ? ' (Kotak WAF redirect — IP/UCC temporarily blocked)' : '') + websecHint(trimmed)
-  );
-  err.httpStatus = res.status;
-  err.blockedByWaf = blocked;
-  err.websec = /KS-WebSec|Unauthorized Request Blocked/i.test(trimmed);
-  err.transid = (trimmed.match(WEBSEC_TRANSID_RE) || [])[1] || null;
-  err.retryable = res.status === 429 || res.status >= 500 || res.status === 303 || err.websec;
-  if (res.status === 401 || res.status === 403) err.badCreds = true;
-  throw err;
+  const e = new Error(`${label} → HTTP ${res.status} ${ctype.split(';')[0] || 'no-ctype'}: ${head || 'empty body'}`);
+  e.reason = WEBSEC.test(trimmed) || res.status === 303 || res.status === 429 || res.status >= 500 || /<html/i.test(head)
+    ? 'blocked'
+    : (res.status === 401 || res.status === 403 ? 'creds' : 'network');
+  e.transid = (trimmed.match(/_event_transid=([0-9a-f]+)/i) || [])[1] || null;
+  if (e.transid) e.message += ` ← Kotak KS-WebSec block (transid ${e.transid} — quote it to Kotak support)`;
+  throw e;
 }
 
+/* ════════════════════════════════════════════════════════════════════════
+   3. Cooldown (poora rate-limiting policy = ye 12 line)
+   ════════════════════════════════════════════════════════════════════════ */
+function noteLoginFailure(userId, reason, detail) {
+  const prev = cooldown.get(userId);
+  const loginsFailed = (prev?.loginsFailed || 0) + 1;
+  const ms = reason === 'creds' || loginsFailed >= 3 ? LONG_COOLDOWN_MS : COOLDOWN_MS;
+  cooldown.set(userId, { until: Date.now() + ms, loginsFailed, reason, detail: String(detail || '').slice(0, 300) });
+  console.error(`🛑 [Kotak] login failed for ${userId} [${reason}] → ${detail} | ${loginsFailed} failed login(s) → next attempt in ${Math.round(ms / 1000)}s`);
+}
+
+/** null = login allowed. Warna { retryInMs, reason, detail }. */
+export function getKotakLoginBlock(userId) {
+  const c = cooldown.get(userId);
+  if (!c) return null;
+  const left = c.until - Date.now();
+  if (left <= 0) return null;
+  return { blocked: true, retryInMs: left, reason: c.reason, detail: c.detail, loginsFailed: c.loginsFailed };
+}
+
+/** Ek line, human + UI ke liye. */
+export function describeKotakLoginState(userId) {
+  const c = cooldown.get(userId);
+  if (!c) return { state: 'clean', message: 'no failed login recorded' };
+  const left = c.until - Date.now();
+  if (left <= 0) return { state: 'ready', reason: c.reason, message: `cooldown over — one login allowed (last: ${c.reason})` };
+  return {
+    state: c.reason, retryInMs: left, loginsFailed: c.loginsFailed, clockSkewMs,
+    message: `${c.detail} — waiting ${Math.ceil(left / 60000) || Math.ceil(left / 1000) + 's'} more`
+  };
+}
+
+export function resetKotakLoginCooldown(userId) {
+  if (userId === undefined) cooldown.clear(); else cooldown.delete(userId);
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+   4. loginKotak — 3 tries inside one call, then cooldown
+   ════════════════════════════════════════════════════════════════════════ */
 /**
- * Main Login Function
- * @param {string} userId - Unique ID of the user in your system
- * @param {Object} creds - { apiKey, mobile, ucc, totpSecret, mpin }
+ * @param {string} userId
+ * @param {Object} creds { apiKey, mobile, ucc, totpSecret, mpin }
+ * @returns {Promise<{success:boolean, session?:Object, reason?:string, error?:string, retryInMs?:number}>}
  */
-export async function loginKotak(userId, creds, { force = false } = {}) {
-  /* v12 GUARD 1 — cooldown. A live session is never disturbed; only a
-     FAILED login mutes this user for BACKOFF_STEPS[n] minutes. `force`
-     (an explicit re-login after Kotak said the session is dead) is a real
-     need, so it is allowed through — but only once, because the in-flight
-     map below keeps it single. */
+export async function loginKotak(userId, creds) {
   const blocked = getKotakLoginBlock(userId);
-  if (blocked && !force) {
-    console.warn(`⏸️  [Kotak] login skipped for ${userId} — backoff active, retry in ${Math.ceil(blocked.retryInMs / 1000)}s`);
-    return { success: false, blocked: true, retryInMs: blocked.retryInMs, error: `login backoff (${blocked.lastStatus || '?'}: ${blocked.lastError})` };
+  if (blocked) {
+    console.warn(`⏸️  [Kotak] login skipped for ${userId} — ${blocked.reason}, retry in ${Math.ceil(blocked.retryInMs / 1000)}s`);
+    return { success: false, blocked: true, reason: blocked.reason, retryInMs: blocked.retryInMs, error: blocked.detail };
   }
-
-  /* v12 GUARD 2 — single-flight: N concurrent margin/LTP calls that all
-     find "no session" share ONE real login. */
-  if (loginInflight.has(userId)) {
-    if (!force) return loginInflight.get(userId);
-  }
-
-  /* v12.1 GUARD 2b — the force floor. Without it, every dead-session caller
-     (withKotakSession, order-book sync, /balance, /list rows) is allowed to
-     bypass its own backoff and the "storm killer" only throttles the
-     non-forced path. One real attempt per FORCE_MIN_GAP_MS, forced or not. */
-  const sinceLast = Date.now() - (lastAttemptAt.get(userId) || 0);
-  if (force && sinceLast < FORCE_MIN_GAP_MS) {
-    const waitMs = FORCE_MIN_GAP_MS - sinceLast;
-    console.warn(`⏸️  [Kotak] forced re-login for ${userId} skipped — last attempt ${sinceLast / 1000}s ago (floor ${FORCE_MIN_GAP_MS / 1000}s, retry in ${Math.ceil(waitMs / 1000)}s)`);
-    return {
-      success: false, blocked: true, retryInMs: waitMs,
-      error: `login attempt floor (${Math.ceil(waitMs / 1000)}s)`,
-      httpStatus: blocked?.lastStatus ?? null, blockedByWaf: blocked?.kind === 'edge'
-    };
-  }
-  lastAttemptAt.set(userId, Date.now());
+  if (inflight.has(userId)) return inflight.get(userId);          // rule 5
 
   const work = (async () => {
-    let step = 'login';
-    try {
-      const totp = generateTOTP(creds.totpSecret);
-
-      // --- Step 2A: Login with TOTP ---
-      step = 'tradeApiLogin';
-      const loginRes = await fetch('https://mis.kotaksecurities.com/login/1.0/tradeApiLogin', {
-        method: 'POST',
-        headers: {
-          'Authorization': creds.apiKey,
-          'neo-fin-key': 'neotradeapi',
-          'accept': 'application/json',
-          'Content-Type': 'application/json',
-          ...LOGIN_UA
-        },
-        body: JSON.stringify({
-          mobileNumber: creds.mobile,
-          ucc: creds.ucc,
-          totp: totp
-        }),
-        signal: AbortSignal.timeout(LOGIN_TIMEOUT_MS)
-      });
-
-      // v12 GUARD 3 — real status/body, never "Unexpected end of JSON input"
-      const loginData = await readKotakResponse(loginRes, 'tradeApiLogin');
-      if (loginData.data?.status !== 'success') {
-        const e = new Error(`Login Failed: HTTP ${loginRes.status} ${JSON.stringify(loginData).slice(0, 200)}`);
-        e.httpStatus = loginRes.status;
-        e.badCreds = true;   // Kotak answered properly, it just refused the creds/TOTP
-        throw e;
+    let last = { reason: 'network', detail: 'login did not run' };
+    for (let i = 1; i <= TRIES; i++) {
+      try {
+        return await attemptLogin(userId, creds, i);
+      } catch (error) {
+        last = {
+          reason: error.reason || 'network',
+          detail: error.detail || error.message,
+          transid: error.transid || null
+        };
+        // creds = kotii try se nahi sudhrega (account lock) → turant ruk jao
+        if (last.reason === 'creds') i = TRIES;
+        if (i < TRIES) {
+          const wait = TRY_GAP_MS * i + Math.floor(Math.random() * 400);
+          console.warn(`🔁 [Kotak] ${userId} try ${i}/${TRIES} failed (${last.reason}: ${String(last.detail).slice(0, 120)}) — retrying in ${Math.round(wait / 1000)}s`);
+          await new Promise(r => setTimeout(r, wait));
+        }
       }
-
-      const viewToken = loginData.data.token;
-      const viewSid = loginData.data.sid;
-
-      // --- Step 2B: Validate with MPIN ---
-      step = 'tradeApiValidate';
-      const validateRes = await fetch('https://mis.kotaksecurities.com/login/1.0/tradeApiValidate', {
-        method: 'POST',
-        headers: {
-          'Authorization': creds.apiKey,
-          'sid': viewSid,
-          'Auth': viewToken,
-          'neo-fin-key': 'neotradeapi',
-          'accept': 'application/json',
-          'Content-Type': 'application/json',
-          ...LOGIN_UA
-        },
-        body: JSON.stringify({
-          mpin: creds.mpin
-        }),
-        signal: AbortSignal.timeout(LOGIN_TIMEOUT_MS)
-      });
-
-      const validateData = await readKotakResponse(validateRes, 'tradeApiValidate');
-      if (validateData.data?.status !== 'success') {
-        const e = new Error(`MPIN Validation Failed: HTTP ${validateRes.status} ${JSON.stringify(validateData).slice(0, 200)}`);
-        e.httpStatus = validateRes.status;
-        e.badCreds = true;   // wrong MPIN -> hammering only burns the account lock
-        throw e;
-      }
-
-      // --- Save Session for this specific User ---
-      const session = {
-        token: validateData.data.token,
-        sid: validateData.data.sid,
-        baseUrl: validateData.data.baseUrl,
-        apiKey: creds.apiKey, // consumer_key — needed by the Quotes API (live LTP)
-        lastLogin: Date.now()
-      };
-
-      kotakSessions.set(userId, session);
-      backoff.delete(userId);                       // v12: healthy again
-      console.log(`✅ [Kotak] Logged in successfully for User: ${userId}`);
-
-      return { success: true, session };
-
-    } catch (error) {
-      noteLoginFailure(userId, error);              // v12: start the mute window
-      const b = backoff.get(userId);
-      console.error(`❌ [Kotak] Login Error for User ${userId} @ ${step}:`,
-        error.httpStatus ? `HTTP ${error.httpStatus}` : '(no HTTP response)', '—', error.message);
-      return {
-        success: false,
-        error: error.message,
-        httpStatus: error.httpStatus ?? null,
-        blockedByWaf: !!error.blockedByWaf,
-        badCreds: !!error.badCreds,
-        loginKind: b?.kind ?? 'network',
-        verdict: b?.verdict ?? null,
-        websec: !!error.websec,
-        transid: error.transid ?? null,
-        retryInMs: b ? b.blockedUntil - Date.now() : null
-      };
     }
+    noteLoginFailure(userId, last.reason, last.detail);           // rule 3 — ONE entry per login
+    return { success: false, ...last, retryInMs: cooldown.get(userId)?.until - Date.now() || null };
   })();
 
-  loginInflight.set(userId, work);
-  try { return await work; } finally { loginInflight.delete(userId); }
+  inflight.set(userId, work);
+  try { return await work; } finally { if (inflight.get(userId) === work) inflight.delete(userId); }
 }
 
-/**
- * Get active session for a user.
- * If session doesn't exist or is older than 12 hours, it returns null.
- */
-export function getKotakSession(userId) {
-  const session = kotakSessions.get(userId);
-  if (!session) return null;
-  
-  // Kotak sessions typically expire in 24h, we'll refresh if older than 12h
-  if (Date.now() - session.lastLogin > 12 * 60 * 60 * 1000) {
-    kotakSessions.delete(userId);
-    return null;
+/** Ek asli TOTP → MPIN round trip. Fail = classified Error (reason set). */
+async function attemptLogin(userId, creds, tryNo = 1) {
+  await waitFreshWindow();
+
+  /* step 1 — TOTP. Window +1/−1 bhi try kiye ja sakte hain, par pehle
+     fresh-window rule se zyadatar boundary fails khatam ho jate hain. */
+  const loginRes = await fetch('https://mis.kotaksecurities.com/login/1.0/tradeApiLogin', {
+    method: 'POST',
+    headers: { Authorization: creds.apiKey, ...LOGIN_HEADERS_BASE },
+    body: JSON.stringify({ mobileNumber: creds.mobile, ucc: creds.ucc, totp: generateTOTP(creds.totpSecret, 0) }),
+    signal: AbortSignal.timeout(LOGIN_TIMEOUT_MS)
+  }).catch(e => {
+    const err = new Error(`login POST got no answer (${e?.cause?.code || e?.name || e?.message || 'failed'})`);
+    err.reason = 'network'; err.detail = err.message; throw err;
+  });
+  console.log(`🔑 [Kotak] try ${tryNo}/${TRIES} tradeApiLogin ${userId}: HTTP ${loginRes.status} (skew ${clockSkewMs}ms)`);
+
+  const loginData = await readKotakResponse(loginRes, 'tradeApiLogin');
+  if (loginData.data?.status !== 'success') {
+    const c = classifyKotakAnswer(loginData, loginRes.status);
+    const e = new Error(`Login refused: HTTP ${loginRes.status} ${c.msg || ''}`.trim());
+    e.reason = c.reason; e.detail = c.detail; throw e;
   }
-  
-  return session;
+
+  /* step 2 — MPIN validate */
+  const validateRes = await fetch('https://mis.kotaksecurities.com/login/1.0/tradeApiValidate', {
+    method: 'POST',
+    headers: { Authorization: creds.apiKey, sid: loginData.data.sid, Auth: loginData.data.token, ...LOGIN_HEADERS_BASE },
+    body: JSON.stringify({ mpin: creds.mpin }),
+    signal: AbortSignal.timeout(LOGIN_TIMEOUT_MS)
+  }).catch(e => {
+    const err = new Error(`validate POST got no answer (${e?.cause?.code || e?.name || e?.message || 'failed'})`);
+    err.reason = 'network'; err.detail = err.message; throw e;
+  });
+
+  const validateData = await readKotakResponse(validateRes, 'tradeApiValidate');
+  if (validateData.data?.status !== 'success') {
+    const c = classifyKotakAnswer(validateData, validateRes.status);
+    const e = new Error(`MPIN validation refused: HTTP ${validateRes.status} ${c.msg || ''}`.trim());
+    e.reason = 'creds'; e.detail = c.detail;      // MPIN stage = credentials, hamesha
+    throw e;
+  }
+
+  const session = {
+    token: validateData.data.token,
+    sid: validateData.data.sid,
+    baseUrl: validateData.data.baseUrl,
+    apiKey: creds.apiKey,                        // consumer key — Quotes API ke liye
+    lastLogin: Date.now()
+  };
+  kotakSessions.set(userId, session);
+  cooldown.delete(userId);                       // healthy
+  console.log(`✅ [Kotak] Logged in for ${userId} (try ${tryNo})`);
+  return { success: true, session };
 }
 
-/**
- * Clear session (Logout)
- */
-export function logoutKotak(userId) {
-  kotakSessions.delete(userId);
+/* ════════════════════════════════════════════════════════════════════════
+   5. Session store
+   ════════════════════════════════════════════════════════════════════════ */
+/** Live session, warna null (12h ke baad auto-expire). */
+export function getKotakSession(userId) {
+  const s = kotakSessions.get(userId);
+  if (!s) return null;
+  if (Date.now() - s.lastLogin > SESSION_MAX_MS) { kotakSessions.delete(userId); return null; }
+  return s;
 }
+
+export function logoutKotak(userId) { kotakSessions.delete(userId); }
+
+/* test-only surface (scripts/kotak-login-selftest.mjs) — koi secret nahi */
+export const __testing = {
+  generateTOTP, classifyKotakAnswer, noteLoginFailure, noteServerClock, msLeftInWindow, cooldown, kotakSessions,
+  constants: () => ({ TRIES, TRY_GAP_MS, COOLDOWN_MS, LONG_COOLDOWN_MS, TOTP_MIN_FRESH_MS, clockSkewMs }),
+  setTimings: (o = {}) => { if (o.tries != null) TRIES = o.tries; if (o.gapMs != null) TRY_GAP_MS = o.gapMs;
+    if (o.cooldownMs != null) COOLDOWN_MS = o.cooldownMs; if (o.longMs != null) LONG_COOLDOWN_MS = o.longMs;
+    if (o.freshMs != null) TOTP_MIN_FRESH_MS = o.freshMs; }
+};

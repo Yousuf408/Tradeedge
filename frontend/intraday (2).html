@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Intraday ORB Screener — TradeAlgo Pro</title>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+  <script>
+    /* theme sync with the parent app (same trick as btst.html) */
+    (function () {
+      const saved = localStorage.getItem('ta_theme') || 'light';
+      document.documentElement.setAttribute('data-theme', saved);
+      if (document.body) document.body.setAttribute('data-theme', saved);
+    })();
+    window.addEventListener('storage', (e) => {
+      if (e.key !== 'ta_theme') return;
+      document.documentElement.setAttribute('data-theme', e.newValue);
+      if (document.body) document.body.setAttribute('data-theme', e.newValue);
+    });
+  </script>
+
+  <style>
+    :root {
+      --bg-main: #f4f6fc;  --bg-card: #ffffff;  --border: rgba(0,0,0,.06);
+      --text-main: #0b1a33; --text-muted: #7e8fa3; --brand: #6C5CE7;
+      --success: #00b894;  --danger: #e17055;   --warning: #f39c12;
+      --hover-bg: rgba(108,92,231,.04);
+    }
+    [data-theme="dark"] {
+      --bg-main: #0b0a1a;  --bg-card: #14122e;  --border: rgba(255,255,255,.08);
+      --text-main: #e8ebf5; --text-muted: #7a849e; --brand: #6C5CE7;
+      --success: #00b894;  --danger: #e17055;   --warning: #f39c12;
+      --hover-bg: rgba(108,92,231,.06);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Inter', sans-serif; }
+    body { background: var(--bg-main); color: var(--text-main); padding: 16px; font-size: 13px;
+           transition: background-color .3s, color .3s; }
+
+    .hd { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+    .hd h1 { font-size: 16px; font-weight: 700; }
+    .hd h1 span { color: var(--brand); }
+    .hd .sub { font-size: 11.5px; color: var(--text-muted); }
+
+    .controls { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap;
+                background: var(--bg-card); padding: 12px; border-radius: 10px; border: 1px solid var(--border); }
+    input[type="date"], input[type="number"], input[type="text"], select {
+      background: var(--bg-main); border: 1px solid var(--border); color: var(--text-main);
+      padding: 8px 12px; border-radius: 8px; font-family: inherit; outline: none; font-size: 13px; }
+    input:focus, select:focus { border-color: var(--brand); }
+    .sep { width: 1px; height: 24px; background: var(--border); margin: 0 4px; }
+    .lbl { font-size: 11px; font-weight: 600; color: var(--text-muted); }
+
+    .btn { padding: 8px 16px; border-radius: 8px; border: none; font-weight: 600; cursor: pointer;
+           display: inline-flex; align-items: center; gap: 6px; transition: .2s; font-size: 13px; }
+    .btn-primary { background: var(--brand); color: #fff; }
+    .btn-primary:hover { background: #5a4bcf; }
+    .btn-ghost { background: var(--bg-main); color: var(--text-main); border: 1px solid var(--border); }
+    .btn-ghost:hover { background: var(--hover-bg); }
+    .btn:disabled { opacity: .6; cursor: not-allowed; }
+
+    .chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600;
+           color: var(--text-muted); cursor: pointer; user-select: none; white-space: nowrap; }
+    .chk:hover { color: var(--text-main); }
+    .chk input { width: 15px; height: 15px; accent-color: var(--brand); cursor: pointer; margin: 0; }
+
+    .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
+    .seg button { background: var(--bg-card); color: var(--text-muted); border: 0; padding: 7px 11px;
+                  font-size: 11.5px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+    .seg button + button { border-left: 1px solid var(--border); }
+    .seg button.on { background: var(--brand); color: #fff; }
+    .seg button.on.bear { background: var(--danger); }
+    .seg button.on.bull { background: var(--success); }
+
+    .summary { display: flex; gap: 14px; margin-bottom: 14px; flex-wrap: wrap; }
+    .card { background: var(--bg-card); border: 1px solid var(--border); padding: 12px 16px;
+            border-radius: 10px; min-width: 116px; }
+    .card-label { font-size: 11px; text-transform: uppercase; color: var(--text-muted);
+                  font-weight: 600; margin-bottom: 4px; }
+    .card-val { font-size: 20px; font-weight: 700; }
+
+    .table-wrap { background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th { background: var(--bg-card); color: var(--text-muted); font-size: 11px; font-weight: 600;
+         padding: 11px 10px; text-transform: uppercase; border-bottom: 1px solid var(--border);
+         white-space: nowrap; position: sticky; top: 0; z-index: 2; cursor: pointer; }
+    th.nosort { cursor: default; }
+    th.sorted { color: var(--brand); }
+    td { padding: 9px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    tr:hover td { background: var(--hover-bg); }
+    .sym { font-weight: 700; }
+    .mut { color: var(--text-muted); }
+    .pos { color: var(--success); }
+    .neg { color: var(--danger); }
+
+    .badge { padding: 3px 8px; border-radius: 12px; font-size: 11px; font-weight: 700; display: inline-block; }
+    .b-bo   { background: rgba(0,184,148,.15); color: var(--success); }   /* breakout   */
+    .b-bd   { background: rgba(225,112,85,.15); color: var(--danger);  }  /* breakdown  */
+    .b-bm   { background: rgba(225,112,85,.10); color: var(--danger);  }  /* below mid  */
+    .b-am   { background: rgba(0,184,148,.10); color: var(--success); }   /* above mid  */
+    .b-in   { background: rgba(243,156,18,.15); color: var(--warning); }  /* inside     */
+    .b-pd   { background: rgba(126,143,163,.14); color: var(--text-muted); }
+
+    .lvl { font-variant-numeric: tabular-nums; }
+    .lvl b { font-weight: 700; }
+    .bar { display: inline-block; width: 46px; height: 5px; border-radius: 3px; background: var(--border);
+           position: relative; margin-left: 6px; vertical-align: middle; }
+    .bar i { position: absolute; top: -2px; width: 2px; height: 9px; background: var(--brand); border-radius: 1px; }
+
+    .tape { display: inline-flex; gap: 3px; }
+    .tape i { width: 8px; height: 14px; border-radius: 2px; display: inline-block; }
+    .tape i.up { background: rgba(0,184,148,.55); }
+    .tape i.dn { background: rgba(225,112,85,.55); }
+    .tape i.na { background: var(--border); }
+
+    /* detail popup */
+    .modal-overlay { display: none; position: fixed; inset: 0; z-index: 70; background: rgba(4,6,20,.58);
+                     backdrop-filter: blur(2px); align-items: center; justify-content: center; padding: 16px; }
+    .modal-overlay.open { display: flex; }
+    .modal { background: var(--bg-card); border: 1px solid var(--border); border-radius: 14px; width: 560px;
+             max-width: 96vw; max-height: 88vh; overflow: auto; padding: 18px; box-shadow: 0 22px 60px rgba(0,0,0,.28); }
+    .m-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+    .m-head h3 { font-size: 16px; font-weight: 700; }
+    .m-head h3 span { color: var(--brand); }
+    .m-x { background: none; border: 0; color: var(--text-muted); font-size: 15px; cursor: pointer;
+           padding: 2px 6px; border-radius: 6px; }
+    .m-x:hover { background: var(--hover-bg); color: var(--text-main); }
+    .m-strip { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
+    .m-strip > div { flex: 1 1 0; min-width: 88px; background: var(--bg-main); border: 1px solid var(--border);
+                     border-radius: 9px; padding: 7px 9px; font-size: 13px; font-weight: 700; }
+    .m-k { display: block; font-size: 10px; font-weight: 600; text-transform: uppercase;
+           letter-spacing: .04em; color: var(--text-muted); margin-bottom: 3px; }
+    .m-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .m-tbl th, .m-tbl td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: right; }
+    .m-tbl th:first-child, .m-tbl td:first-child { text-align: left; }
+    .m-note { margin-top: 10px; font-size: 10.5px; color: var(--text-muted); line-height: 1.5; }
+
+    .toast { position: fixed; right: 16px; bottom: 16px; z-index: 90; max-width: 330px;
+             background: var(--bg-card); border: 1px solid var(--border); border-left: 3px solid var(--brand);
+             color: var(--text-main); border-radius: 10px; padding: 10px 13px; font-size: 12.5px; font-weight: 600;
+             box-shadow: 0 12px 30px rgba(0,0,0,.18); opacity: 0; transform: translateY(6px);
+             transition: opacity .22s, transform .22s; }
+    .toast.in { opacity: 1; transform: none; }
+  </style>
+</head>
+<body>
+
+  <div class="hd">
+    <h1>🕘 Intraday <span>15-min ORB</span> Screener</h1>
+    <div class="sub">First 15-min candle High / Low / Mid &nbsp;·&nbsp; screen = 15-min <b>close below the mid</b> &nbsp;·&nbsp; screening only, no trade logic</div>
+    <span id="liveStatus" style="margin-left:auto;font-size:12px;font-weight:600;color:var(--success)">🟢 Live Feed Connecting…</span>
+  </div>
+
+  <div class="controls">
+    <input type="date" id="scanDate" title="Snapshot date (strategy_bs_snapshot.date)">
+    <button class="btn btn-primary" id="scanBtn">🔍 Scan</button>
+    <button class="btn btn-ghost" id="resetBtn" title="Reset filters">↺</button>
+
+    <div class="sep"></div>
+
+    <span class="lbl">Screen</span>
+    <div class="seg" id="sideSeg">
+      <button data-side="bear" class="on bear" title="15-min close BELOW the ORB mid (what you asked for)">Below Mid</button>
+      <button data-side="bull" title="15-min close ABOVE the ORB mid">Above Mid</button>
+      <button data-side="all"  title="Every stock with an ORB">All</button>
+    </div>
+
+    <label class="chk" title="ON (default) = judge on the LAST COMPLETED 15-min candle close (ws_15min_close). OFF = judge on live LTP.">
+      <input type="checkbox" id="useClose" checked> Candle close
+    </label>
+    <label class="chk" title="ON = sirf confirmed ORB breaks (close above ORB high / below ORB low). OFF = mid-based list bhi dikhega.">
+      <input type="checkbox" id="strictOnly"> Breakout / Breakdown only
+    </label>
+
+    <div class="sep"></div>
+
+    <input type="text" id="searchBox" placeholder="Search symbol…" style="width:150px">
+    <select id="sectorSel"><option value="">All sectors</option></select>
+    <label class="lbl" for="minRange">ORB range ≥</label>
+    <input type="number" id="minRange" min="0" step="0.1" placeholder="0" style="width:64px" title="Hide dead/sideways openings: first 15-min candle width (H−L) as % of mid">
+    <label class="lbl" for="minRvol">RVOL ≥</label>
+    <input type="number" id="minRvol" min="0" step="0.1" placeholder="0" style="width:60px">
+
+    <span id="scanInfo" class="mut" style="margin-left:auto;font-size:11.5px"></span>
+  </div>
+
+  <div class="summary" id="summary"></div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr id="headRow">
+          <th class="nosort">#</th>
+          <th data-sort="sym">Symbol</th>
+          <th data-sort="ltp">LTP</th>
+          <th data-sort="day_chg_pct">Chg %</th>
+          <th data-sort="orb_high">ORB High</th>
+          <th data-sort="orb_mid" title="(ORB High + ORB Low) / 2">ORB Mid</th>
+          <th data-sort="orb_low">ORB Low</th>
+          <th data-sort="last_close" title="ws_15min_close — last completed 15-min candle close">15m Close</th>
+          <th data-sort="vs_mid_pct" title="Price vs ORB mid">vs Mid %</th>
+          <th data-sort="vs_high_pct" title="Price vs ORB high">vs High %</th>
+          <th data-sort="state">State</th>
+          <th data-sort="first_below_mid_ts" title="IST time of the FIRST 15-min candle that closed below the mid">First close &lt; Mid</th>
+          <th data-sort="below_streak" title="Consecutive 15-min closes below mid (newest first)">Streak</th>
+          <th data-sort="rvol">RVOL</th>
+          <th data-sort="rsi">RSI</th>
+          <th data-sort="orb_range_pct" title="(H − L) / Mid of the first 15-min candle">Range %</th>
+          <th class="nosort">Sector</th>
+          <th class="nosort">15m tape</th>
+        </tr>
+      </thead>
+      <tbody id="tbody">
+        <tr><td colspan="18" style="text-align:center;padding:40px;color:var(--text-muted)">Loading…</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="modal-overlay" id="detailModal">
+    <div class="modal">
+      <div class="m-head">
+        <div>
+          <h3 id="mSym">—</h3>
+          <div class="mut" id="mSub" style="font-size:11.5px;margin-top:4px"></div>
+        </div>
+        <button class="m-x" onclick="closeModal()">✕</button>
+      </div>
+      <div class="m-strip" id="mStrip"></div>
+      <table class="m-tbl">
+        <thead><tr><th>15-min candle</th><th>Close</th><th>vs Mid</th><th>Close vs Mid</th></tr></thead>
+        <tbody id="mTape"></tbody>
+      </table>
+      <div class="m-note">Levels come from <b>first15_high / first15_low</b> (getQuote snapshot at 09:30); if missing, the first element of <b>ws_15min_high / ws_15min_low</b>. Candle closes come from <b>ws_15min_close</b>. No orders are placed from this page.</div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="intraday.js?v=20261229v1"></script>
+</body>
+</html>

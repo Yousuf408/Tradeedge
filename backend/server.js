@@ -64,6 +64,7 @@ import {
 import { registerAdminRoutes } from './admin.js';
 import { registerBtstRoutes } from './btstRoutes.js'; 
 import { registerWatchlistRoutes, markKotakLoginAttempt } from './watchlistRoutes.js'; // <-- ADD THIS
+import { registerIntradayRoutes } from './intradayRoutes.js'; // <-- ADD THIS (intraday ORB setup screener)
 import { ensureTradeModeColumn, registerTradeModeRoutes, getTradeMode } from './tradeMode.js';
 import { generateAIPlan } from './aiAnalyzer.js';
 import { registerRealSectors } from './realSectors.js';   // REAL sector data (TV scan + broker-WS LTP)
@@ -2877,6 +2878,9 @@ registerBtstRoutes(app, db, () => {
 });
 
 registerWatchlistRoutes(app, { db, auth });// <-- ADD THIS related to watclist
+
+// 🕘 Intraday 15-min ORB setup screener — /api/intraday (scan + stock)
+registerIntradayRoutes(app, db, auth);
 
 // v9: ONE trade-mode system for the whole platform (LIVE toggle).
 ensureTradeModeColumn(db);

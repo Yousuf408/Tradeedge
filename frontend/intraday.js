@@ -29,6 +29,31 @@ const getToken = () => {
 };
 
 const $ = id => document.getElementById(id);
+
+/* fetch with a hard 12s timeout + clear errors — never hangs on "Loading…"
+   and tells you when the backend returns HTML (route not mounted / not restarted) */
+async function fetchJson(url, opts = {}, ms = 12000) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  let res;
+  try {
+    res = await fetch(url, { ...opts, signal: ctl.signal });
+  } catch (e) {
+    throw new Error(e.name === 'AbortError'
+      ? `Server did not respond in ${Math.round(ms / 1000)}s — check the backend is running`
+      : `Network error: ${e.message}`);
+  } finally { clearTimeout(timer); }
+
+  const text = await res.text();
+  if (text.trim().startsWith('<')) {
+    throw new Error(res.status === 404
+      ? 'API route not found (404 HTML page) — server.js must call registerIntradayRoutes(app, db, auth). Restart the backend after updating it.'
+      : `Server returned HTML (HTTP ${res.status}) instead of JSON — check the backend logs.`);
+  }
+  let json; try { json = JSON.parse(text); } catch { throw new Error(`Invalid JSON (HTTP ${res.status})`); }
+  if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+  return json;
+}
 const fmt = (v, d = 2) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v))) ? '—' : Number(v).toFixed(d);
 const pctCls = v => v > 0 ? 'pos' : v < 0 ? 'neg' : 'mut';
 const istNow = () => new Date(Date.now() + 5.5 * 3600 * 1000);
@@ -135,15 +160,19 @@ function setLiveStatus(txt, color) {
 /* ============================================================
    3 — SCAN
    ============================================================ */
+let scanBusy = false;
 async function runScan({ silent = false, force = false } = {}) {
+  if (scanBusy) return;                       // spam-click guard: one request at a time
+  scanBusy = true;
+  const btn = $('scanBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Scanning…'; }
   const date = $('scanDate').value || todayIst();
   if (!silent) $('tbody').innerHTML =
     `<tr><td colspan="15" style="text-align:center;padding:30px;color:var(--text-muted)">Loading ${date} ORB setups…</td></tr>`;
 
   try {
-    const res = await fetch(`${API}/api/intraday/scan?date=${date}${force ? '&force=true' : ''}`,
+    const json = await fetchJson(`${API}/api/intraday/scan?date=${date}${force ? '&force=true' : ''}`,
       { headers: { Authorization: 'Bearer ' + getToken() } });
-    const json = await res.json();
     if (!json.success) throw new Error(json.error || 'scan failed');
 
     scanRows = (json.data || []).map(d => applyRowCalc(d));
@@ -157,7 +186,12 @@ async function runScan({ silent = false, force = false } = {}) {
     if (scanRows.length) seedLTP();            // first-paint LTP without waiting for a tick
   } catch (e) {
     $('tbody').innerHTML =
-      `<tr><td colspan="15" style="text-align:center;padding:30px;color:var(--danger)">Scan failed: ${e.message}</td></tr>`;
+      `<tr><td colspan="15" style="text-align:center;padding:30px;color:var(--danger)">Scan failed: ${e.message}
+        <br><span class="mut" style="font-size:11px">Check: backend running with the new server.js (registerIntradayRoutes mounted) → restart it, then click Scan again.</span></td></tr>`;
+    renderSummary();
+  } finally {
+    scanBusy = false;
+    if (btn) { btn.disabled = false; btn.textContent = '🔍 Scan'; }
   }
 }
 
@@ -165,12 +199,11 @@ async function runScan({ silent = false, force = false } = {}) {
 async function seedLTP() {
   try {
     const tokens = scanRows.map(d => d.token);
-    const res = await fetch(`${API}/api/screener/ltp`, {
+    const json = await fetchJson(`${API}/api/screener/ltp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
       body: JSON.stringify({ tokens })
-    });
-    const json = await res.json();
+    }, 8000);
     (json.results || []).forEach(r => {
       if (r.ltp != null) {
         const prev = liveTicks[r.token];

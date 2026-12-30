@@ -5,25 +5,22 @@
      0. ORB   = FIRST 15-min candle (09:15 → 09:30)
                 high/low from first15_high / first15_low (getQuote
                 snapshot), fallback = ws_15min_high[0] / ws_15min_low[0]
-                MID = (ORB high + ORB low) / 2
-     1. Candle #2 (09:30–09:45): CLOSE above ORB high or below
-                ORB low  →  IGNORED (EARLY_BREAK), not tracked
-     2. Any candle from #2 onward: OPEN or CLOSE below MID
-                                 →  IGNORED (OPEN_BELOW_MID / CLOSE_BELOW_MID)
-                (wicks below mid are tolerated — only open/close matter)
-     3. Consolidation: candles holding in range ABOVE mid
-                (open >= mid AND close >= mid AND close <= ORB high).
-                Need >= 3 such candles before the high breaks.
-     4. Trigger: price crosses ABOVE ORB high (live tick, or a candle
-                high/close once confirmed) with >= 3 consolidation
-                candles already done  →  TRIGGERED (the setup list).
-                Cross with < 3 consolidation candles → IGNORED (PREMATURE_BREAK)
+                MID = (ORB high + ORB low) / 2  (display reference only)
+     1. GATE  = the 3 candles after the ORB (closes at the 09:45,
+                10:00 and 10:15 boundaries). A gate CLOSE above the
+                ORB high  → IGNORED (PREMATURE_BREAK); a gate CLOSE
+                below the ORB low → IGNORED (EARLY_BREAK).
+                Wicks outside the range are tolerated; a missed
+                (NULL) boundary is unknown, never a break.
+     2. TRIGGER = after 10:15, price above the ORB high — no close
+                confirmation: a live LTP tick triggers instantly;
+                on stored/past data the first boundary close (or WS
+                candle high) above the ORB high from slot 4 onward.
 
    States:
-     TRIGGERED  high broken after >= 3 above-mid candles   ← the list
-     READY      >= 3 above-mid candles done, still in range, awaiting break
-     TRACKING   consolidation in progress (0–2 above-mid candles)
-     IGNORED    rejected by rule 1/2/4 (reason in ignore_reason)
+     TRIGGERED  LTP/close above ORB high after the gate   ← the list
+     TRACKING   gate running or passed, high not broken yet
+     IGNORED    rejected by the gate (reason in ignore_reason)
      PENDING    ORB not formed yet (before 09:30 / no data)
 
    NO trade logic — no orders, no qty, no broker call. Read-only.
@@ -36,7 +33,13 @@ import { q15Funnel, Q15_META } from './quote15.js';
 const SCAN_TTL_LIVE_MS = 45000;    // today  -> re-read DB after 45s
 const SCAN_TTL_OLD_MS  = 30 * 60000; // past   -> 30 min cache
 
-const MIN_CONS = 3;                // min consolidation candles above mid
+const MIN_CONS = Q15_META.GATE_SLOTS;   // gate candles (09:45/10:00/10:15) that must stay in range
+const GATE_END_MIN = 615;               // 10:15 IST — live-tick trigger allowed only from here on
+
+const istMinNow = () => {
+  const d = new Date(Date.now() + 5.5 * 3600 * 1000);
+  return d.getUTCHours() * 60 + d.getUTCMinutes();
+};
 
 const num  = v => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null; };
 const numz = v => { const n = Number(v); return Number.isFinite(n) ? n : null; };
@@ -100,9 +103,10 @@ export function buildOrbRowQuote(r, sectorMap, { live = false } = {}) {
   const ltpLive   = live ? numz(r.ltp) : null;      // past date: DB ltp is EOD, not a tick
   const ref_price = ltpLive ?? last_close;
 
-  if (live && (state === 'TRACKING' || state === 'READY') && orb_high && ltpLive != null && ltpLive > orb_high) {
-    if (res.cons >= Q15_META.MIN_CONS) { state = 'TRIGGERED'; trigger_ts = 'LIVE'; trigger_mode = 'tick'; }
-    else { state = 'IGNORED'; ignore_reason = 'PREMATURE_BREAK'; ignore_ts = 'LIVE'; }
+  /* post-10:15 the entry is a pure LTP cross — no close confirmation and
+     no consolidation count; before 10:15 only gate CLOSES can kill. */
+  if (live && state === 'TRACKING' && orb_high && ltpLive != null && ltpLive > orb_high && istMinNow() >= GATE_END_MIN) {
+    state = 'TRIGGERED'; trigger_ts = 'LIVE'; trigger_mode = 'tick';
   }
 
   const prevCum = lastSlot > 0 ? (cum[lastSlot - 1] ?? num(r.first15_volume) ?? 0) : 0;
@@ -126,7 +130,7 @@ export function buildOrbRowQuote(r, sectorMap, { live = false } = {}) {
 
     state, ignore_reason, ignore_ts,
     above_mid_candles: res.cons,
-    min_cons: Q15_META.MIN_CONS,
+    min_cons: MIN_CONS,
     trigger_ts, trigger_mode,
 
     ltp: numz(r.ltp),
@@ -213,54 +217,45 @@ export function buildOrbRow(r, sectorMap, opts = {}) {
   const tape = [];
   let settled = false;
 
-  if (orb_mid != null && orb_high != null && orb_low != null) {
+  if (orb_high != null && orb_low != null) {
     state = 'TRACKING';                       // ORB formed, funnel running
     for (let i = 0; i < after.length; i++) {
       const cd  = after[i];
       const lbl = candleLabel(cd.ts, conv);
 
-      // rule 1 — candle #2 closes outside the ORB range
-      if (i === 0 && (cd.c > orb_high || cd.c < orb_low)) {
-        state = 'IGNORED'; ignore_reason = 'EARLY_BREAK'; ignore_ts = lbl;
-        tape.push({ lbl, ...cd, flag: 'IGNORED' });
-        settled = true; break;
-      }
-      // rule 2 — open or close below mid (wicks tolerated)
-      if (cd.o != null && cd.o < orb_mid) {
-        state = 'IGNORED'; ignore_reason = 'OPEN_BELOW_MID'; ignore_ts = lbl;
-        tape.push({ lbl, ...cd, flag: 'IGNORED' });
-        settled = true; break;
-      }
-      if (cd.c < orb_mid) {
-        state = 'IGNORED'; ignore_reason = 'CLOSE_BELOW_MID'; ignore_ts = lbl;
-        tape.push({ lbl, ...cd, flag: 'IGNORED' });
-        settled = true; break;
-      }
-      // rule 4 — the high got crossed during this candle (its high > ORB high)
-      if (cd.h != null && cd.h > orb_high) {
-        if (cons >= MIN_CONS) {
-          state = 'TRIGGERED'; trigger_ts = lbl;
-          trigger_mode = cd.c > orb_high ? 'close' : 'tick';
-          tape.push({ lbl, ...cd, flag: 'TRIGGER' });
-        } else {
+      // gate — candles #2..#4 (closes up to 10:15) must CLOSE inside the ORB
+      if (i < MIN_CONS) {
+        if (cd.c > orb_high) {
           state = 'IGNORED'; ignore_reason = 'PREMATURE_BREAK'; ignore_ts = lbl;
           tape.push({ lbl, ...cd, flag: 'IGNORED' });
+          settled = true; break;
         }
+        if (cd.c < orb_low) {
+          state = 'IGNORED'; ignore_reason = 'EARLY_BREAK'; ignore_ts = lbl;
+          tape.push({ lbl, ...cd, flag: 'IGNORED' });
+          settled = true; break;
+        }
+        cons++;
+        tape.push({ lbl, ...cd, flag: 'GATE' });
+        continue;
+      }
+      // post-10:15 — any cross above the ORB high is the entry
+      if (cd.h != null && cd.h > orb_high) {
+        state = 'TRIGGERED'; trigger_ts = lbl;
+        trigger_mode = cd.c > orb_high ? 'close' : 'tick';
+        tape.push({ lbl, ...cd, flag: 'TRIGGER' });
         settled = true; break;
       }
-      // consolidation candle: open & close above mid, still inside the range
-      cons++;
-      tape.push({ lbl, ...cd, flag: 'CONS' });
+      tape.push({ lbl, ...cd, flag: 'TRACK' });
     }
 
     if (!settled) {
-      // running candle: live snapshot price crossing the high right now
-      const live = numz(r.ltp);
-      if (live != null && live > orb_high) {
-        if (cons >= MIN_CONS) { state = 'TRIGGERED'; trigger_ts = 'LIVE'; trigger_mode = 'tick'; }
-        else                  { state = 'IGNORED';  ignore_reason = 'PREMATURE_BREAK'; ignore_ts = 'LIVE'; }
+      // running candle: live snapshot price crossing the high right now (only after 10:15)
+      const livePx = live ? numz(r.ltp) : null;
+      if (livePx != null && livePx > orb_high && istMinNow() >= GATE_END_MIN) {
+        state = 'TRIGGERED'; trigger_ts = 'LIVE'; trigger_mode = 'tick';
       } else {
-        state = cons >= MIN_CONS ? 'READY' : 'TRACKING';
+        state = 'TRACKING';
       }
     }
   }
@@ -290,9 +285,9 @@ export function buildOrbRow(r, sectorMap, opts = {}) {
     last_close, last_close_ts,
     ref_price,
 
-    state,                                          // TRIGGERED|READY|TRACKING|IGNORED|PENDING
+    state,                                          // TRIGGERED|TRACKING|IGNORED|PENDING
     ignore_reason, ignore_ts,
-    above_mid_candles: cons,                        // consolidation candles done (open&close > mid)
+    above_mid_candles: cons,                        // gate candles (pre-10:15 closes) inside the ORB
     min_cons: MIN_CONS,
     trigger_ts, trigger_mode,                       // 'tick' = live cross, 'close' = confirmed close
 
@@ -386,7 +381,7 @@ export function registerIntradayRoutes(app, db, auth) {
           ready:     counts.READY     || 0,
           triggered: counts.TRIGGERED || 0,
           ignored:   counts.IGNORED   || 0,
-          setups:    (counts.READY || 0) + (counts.TRIGGERED || 0)
+          setups:    counts.TRIGGERED || 0
         },
         data
       };

@@ -2,13 +2,13 @@
    INTRADAY.JS — 15-min ORB SETUP screener (screening only, no trade logic)
    ------------------------------------------------------------
    Funnel (backend computes it on completed candles, /api/intraday/scan):
-     ORB  = first 15-min candle 09:15–09:30, mid = (H+L)/2
-     #2 close outside range            -> IGNORED (EARLY_BREAK)
-     any candle open/close below mid   -> IGNORED (OPEN/CLOSE_BELOW_MID)
-     >=3 candles holding above mid     -> READY
-     live tick above ORB high after >=3-> TRIGGERED  (the setup list)
-     high crossed with <3 consolidation-> IGNORED (PREMATURE_BREAK)
-   Live: /api/screener/stream SSE ticks re-judge READY/TRIGGERED instantly.
+     ORB  = first 15-min candle 09:15–09:30, mid = (H+L)/2 (reference only)
+     GATE = candles #2..#4 (09:45/10:00/10:15 closes) must stay
+            inside the ORB; a close above high -> PREMATURE_BREAK,
+            a close below low -> EARLY_BREAK
+     after 10:15: LTP above ORB high (live tick, no close condition)
+            -> TRIGGERED  (the setup list)
+   Live: /api/screener/stream SSE ticks re-judge TRIGGERED instantly.
    ============================================================ */
 
 const API = '';
@@ -60,7 +60,7 @@ const istNow = () => new Date(Date.now() + 5.5 * 3600 * 1000);
 const todayIst = () => istNow().toISOString().slice(0, 10);
 
 const GROUPS = {
-  setups:    ['READY', 'TRIGGERED'],
+  setups:    ['TRIGGERED'],
   triggered: ['TRIGGERED'],
   tracking:  ['TRACKING'],
   ignored:   ['IGNORED'],
@@ -104,16 +104,16 @@ function livePrice(d) {
        : (d.last_close != null) ? Number(d.last_close) : null;
 }
 
-/* backend state is sticky once TRIGGERED / IGNORED; while the funnel is
-   still running (TRACKING / READY) a live tick above the ORB high decides
-   right now — that is the confirmed trigger rule. */
+/* backend state is sticky once TRIGGERED / IGNORED; while the gate is still
+   running (TRACKING) a live tick above the ORB high decides right now — but
+   only after 10:15 IST, because before that the gate judges on closes. */
 function liveState(d, px) {
   if (!isToday) return d.state;              // no live ticks on a historical date
   if (d.state === 'TRIGGERED' || d.state === 'IGNORED' || d.state === 'PENDING') return d.state;
   if (d.orb_high == null || px == null) return d.state;
-  if (px > Number(d.orb_high)) {
-    return (d.above_mid_candles >= (d.min_cons ?? 3)) ? 'TRIGGERED' : 'IGNORED';
-  }
+  const ist = istNow();
+  const istMin = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  if (px > Number(d.orb_high) && istMin >= 615) return 'TRIGGERED';
   return d.state;
 }
 
@@ -288,26 +288,26 @@ function buildSectorOptions() {
 function badge(st, d) {
   switch (st) {
     case 'TRIGGERED': return `<span class="badge b-tr">🚀 TRIGGERED${d && d._live_trigger ? ' ·LIVE' : ''}</span>`;
-    case 'READY':     return `<span class="badge b-rd">✅ READY ${d ? d.above_mid_candles : 3}/3</span>`;
-    case 'TRACKING':  return `<span class="badge b-tk">⏳ ${d ? d.above_mid_candles : 0}/3 ABOVE MID</span>`;
+    case 'READY':     return `<span class="badge b-rd">✅ GATE ${d ? d.above_mid_candles : 3}/3</span>`;
+    case 'TRACKING':  return `<span class="badge b-tk">⏳ GATE ${d ? d.above_mid_candles : 0}/3 · AWAITING HIGH BREAK</span>`;
     case 'IGNORED':   return `<span class="badge b-ig">🚫 IGNORED</span>`;
     default:          return `<span class="badge b-pd">⏳ ORB PENDING</span>`;
   }
 }
 
 const IGNORE_TXT = {
-  EARLY_BREAK: 'candle #2 closed outside the ORB range',
+  EARLY_BREAK: 'a gate candle (before 10:15) closed below the ORB low',
   OPEN_BELOW_MID: 'a candle opened below mid',
   CLOSE_BELOW_MID: 'a candle closed below mid',
   BELOW_MID: 'a boundary close below mid (quote-grade)',
-  PREMATURE_BREAK: 'high broke before 3 above-mid candles'
+  PREMATURE_BREAK: 'a gate candle (09:45/10:00/10:15) closed above the ORB high'
 };
 
 function tapeCell(d) {
   const cs = (d.candles || []).slice(-10);
   if (!cs.length) return '<span class="mut">—</span>';
   return `<span class="tape">${cs.map(c => {
-    const cls = c.flag === 'TRIGGER' ? 'trig' : c.flag === 'IGNORED' ? 'ign' : c.flag === 'CONS' ? 'cons' : 'na';
+    const cls = c.flag === 'TRIGGER' ? 'trig' : c.flag === 'IGNORED' ? 'ign' : (c.flag === 'CONS' || c.flag === 'GATE' || c.flag === 'TRACK') ? 'cons' : 'na';
     return `<i class="${cls}" title="${c.ts || ''} · O ${fmt(c.open)} C ${fmt(c.close)} · ${c.flag || ''}"></i>`;
   }).join('')}</span>`;
 }
@@ -318,9 +318,9 @@ function paint() {
   renderSummary();
   if (!viewRows.length) {
     const hint = {
-      setups:    'No setups yet — a stock needs 3 candles above mid (READY) or the high broken after them (TRIGGERED). Earliest trigger = the 10:15–10:30 candle.',
-      triggered: 'No triggers yet — watch Tracking/Ready for stocks building 3 above-mid candles.',
-      tracking:  'Nothing consolidating above mid right now.',
+      setups:    'No setups yet — a stock triggers when LTP crosses the ORB high after 10:15, provided the 3 gate candles (09:45/10:00/10:15 closes) stayed inside the ORB.',
+      triggered: 'No triggers yet — watch Tracking for stocks whose gate candles are holding inside the ORB; the trigger fires on the LTP break of the high after 10:15.',
+      tracking:  'Nothing inside the ORB gate right now.',
       ignored:   'Nothing ignored yet.',
       all:       'No ORB rows for this date yet — the 15-min snapshot lands after 09:30 (or run “Fetch 15-min History” on the Screener page).'
     }[side];
@@ -368,7 +368,7 @@ function renderSummary() {
   $('summary').innerHTML = `
     <div class="card"><div class="card-label">In view (${side})</div><div class="card-val">${viewRows.length}</div></div>
     <div class="card"><div class="card-label">Triggered</div><div class="card-val" style="color:var(--success)">${c('TRIGGERED')}</div></div>
-    <div class="card"><div class="card-label">Ready (3/3)</div><div class="card-val" style="color:var(--brand)">${c('READY')}</div></div>
+    <div class="card"><div class="card-label">Gate 3/3</div><div class="card-val" style="color:var(--brand)">${scanRows.filter(d => d._state === 'TRACKING' && (d.above_mid_candles ?? 0) >= (d.min_cons ?? 3)).length}</div></div>
     <div class="card"><div class="card-label">Tracking</div><div class="card-val" style="color:var(--warning)">${c('TRACKING')}</div></div>
     <div class="card"><div class="card-label">Ignored</div><div class="card-val" style="color:var(--danger)">${c('IGNORED')}</div></div>
     <div class="card"><div class="card-label">ORB formed</div><div class="card-val">${scanRows.filter(d => d._state !== 'PENDING').length}/${scanRows.length}</div></div>`;
@@ -384,7 +384,7 @@ function openModal(d) {
     <div><span class="m-k">ORB High</span>${fmt(d.orb_high)}</div>
     <div><span class="m-k">ORB Mid</span><span style="color:var(--brand)">${fmt(d.orb_mid)}</span></div>
     <div><span class="m-k">ORB Low</span>${fmt(d.orb_low)}</div>
-    <div><span class="m-k">Above-mid candles</span>${d.above_mid_candles ?? 0}/${d.min_cons ?? 3}</div>
+    <div><span class="m-k">Gate candles (pre-10:15)</span>${d.above_mid_candles ?? 0}/${d.min_cons ?? 3}</div>
     <div><span class="m-k">State</span>${badge(d._state, d)}</div>
     <div><span class="m-k">${d._state === 'IGNORED' ? 'Ignored' : 'Trigger'}</span>${d._state === 'IGNORED' ? `${d.ignore_ts || '—'} · ${(d.ignore_reason || '').replace(/_/g, ' ').toLowerCase()}` : (d.trigger_ts || '—')}</div>`;
 
@@ -396,7 +396,8 @@ function openModal(d) {
     const vs = (c.close != null && mid) ? ((c.close - mid) / mid) * 100 : null;
     const flag = c.flag === 'TRIGGER' ? '<span class="badge b-tr">TRIGGER</span>'
                : c.flag === 'IGNORED' ? '<span class="badge b-ig">IGNORED</span>'
-               : '<span class="badge b-tk">ABOVE MID</span>';
+               : c.flag === 'GATE' ? '<span class="badge b-tk">GATE OK</span>'
+               : '<span class="badge b-tk">TRACKING</span>';
     return `<tr>
       <td>${c.ts || '—'}</td>
       <td>${fmt(c.open)}</td>

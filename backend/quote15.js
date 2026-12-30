@@ -20,8 +20,8 @@
                          candle volume = q15_volume[i] - q15_volume[i-1]
      q15_fetched_at[i] = real fetch time (drift audit)
      q15_flag[i]       = terminal remark written on the slot that killed
-                         the stock: EARLY_BREAK | BELOW_MID |
-                         PREMATURE_BREAK | TRIGGERED.  NULL = still alive.
+                         the stock: EARLY_BREAK | PREMATURE_BREAK |
+                         TRIGGERED.  NULL = still alive.
 
    SHRINKING POOL: once a slot holds a flag the token is terminal for the
    day and is DROPPED from every later boundary fetch — ~70% of the
@@ -39,7 +39,7 @@
           registerQ15Routes(app, deps) for the admin/force + status routes.
    ============================================================ */
 
-const MIN_CONS = 3;                 // candles holding above mid before a valid break
+const GATE_SLOTS = 3;               // slots 1..3 = 09:45,10:00,10:15 closes must stay inside the ORB
 const Q15_SLOTS = 25;               // 09:15→09:30 … 15:15→15:30
 const FIRST_BOUNDARY = 585;         // 09:45 — first round we fetch (slot 1)
 const LAST_BOUNDARY = 930;          // 15:30 — last round (slot 24)
@@ -55,15 +55,22 @@ const labelOf = i => {
 
 /* ============================================================
    PURE FUNNEL — one source of truth for quote15 + intradayRoutes
-   closes: (number|null)[25]   high/low/mid: ORB from first15_*
+   ENTRY RULE: the 3 candles after the ORB (closes at the 09:45,
+   10:00 and 10:15 boundaries = slots 1..3) must NOT close outside
+   the ORB range; from 10:15 onward any price above the ORB high
+   (boundary close here, live LTP in intradayRoutes) = TRIGGERED.
+   No mid / consolidation condition — a missed (NULL) boundary is
+   unknown, not a break, so gaps can never kill a setup.
+   closes: (number|null)[25]   high/low: ORB from first15_*
    returns { state, reason, slot, cons, flags:[25], tape:[...] }
+   cons = gate candles observed inside the range (0..GATE_SLOTS)
    ============================================================ */
-export function q15Funnel({ high, low, mid, closes }) {
+export function q15Funnel({ high, low, closes }) {
   const flags = new Array(Q15_SLOTS).fill(null);
   const tape = [];
   let cons = 0;
 
-  if (!(high > 0) || !(low > 0) || !(mid > 0) || low > high) {
+  if (!(high > 0) || !(low > 0) || low > high) {
     return { state: 'PENDING', reason: null, slot: null, cons: 0, flags, tape };
   }
 
@@ -73,34 +80,33 @@ export function q15Funnel({ high, low, mid, closes }) {
     const o = closes[i - 1] > 0 ? closes[i - 1] : null;
     const row = { slot: i, ts: labelOf(i), open: o, close: c };
 
-    if (i === 1 && (c > high || c < low)) {       // candle #2 broke the range → early break
-      flags[i] = 'EARLY_BREAK';
-      tape.push({ ...row, flag: 'IGNORED' });
-      return { state: 'IGNORED', reason: 'EARLY_BREAK', slot: i, cons, flags, tape };
-    }
-    if (c < mid) {                                // below mid = dead for the day
-      flags[i] = 'BELOW_MID';
-      tape.push({ ...row, flag: 'IGNORED' });
-      return { state: 'IGNORED', reason: 'BELOW_MID', slot: i, cons, flags, tape };
-    }
-    if (c > high) {                               // close beyond the ORB high
-      if (cons >= MIN_CONS) {
-        flags[i] = 'TRIGGERED';
-        tape.push({ ...row, flag: 'TRIGGER' });
-        return { state: 'TRIGGERED', reason: null, slot: i, cons, flags, tape };
+    if (i <= GATE_SLOTS) {                        // pre-10:15 gate: closes stay inside the ORB
+      if (c > high) {
+        flags[i] = 'PREMATURE_BREAK';
+        tape.push({ ...row, flag: 'IGNORED' });
+        return { state: 'IGNORED', reason: 'PREMATURE_BREAK', slot: i, cons, flags, tape };
       }
-      flags[i] = 'PREMATURE_BREAK';
-      tape.push({ ...row, flag: 'IGNORED' });
-      return { state: 'IGNORED', reason: 'PREMATURE_BREAK', slot: i, cons, flags, tape };
+      if (c < low) {
+        flags[i] = 'EARLY_BREAK';
+        tape.push({ ...row, flag: 'IGNORED' });
+        return { state: 'IGNORED', reason: 'EARLY_BREAK', slot: i, cons, flags, tape };
+      }
+      cons++;
+      tape.push({ ...row, flag: 'GATE' });
+      continue;
     }
-    cons++;                                       // holding above mid, inside the range
-    tape.push({ ...row, flag: 'CONS' });
+    if (c > high) {                               // post-10:15: price above ORB high = entry
+      flags[i] = 'TRIGGERED';
+      tape.push({ ...row, flag: 'TRIGGER' });
+      return { state: 'TRIGGERED', reason: null, slot: i, cons, flags, tape };
+    }
+    tape.push({ ...row, flag: 'TRACK' });
   }
 
-  return { state: cons >= MIN_CONS ? 'READY' : 'TRACKING', reason: null, slot: null, cons, flags, tape };
+  return { state: 'TRACKING', reason: null, slot: null, cons, flags, tape };
 }
 
-export const Q15_META = { Q15_SLOTS, MIN_CONS, FIRST_BOUNDARY, LAST_BOUNDARY, labelOf, boundaryOf, slotOf };
+export const Q15_META = { Q15_SLOTS, GATE_SLOTS, FIRST_BOUNDARY, LAST_BOUNDARY, labelOf, boundaryOf, slotOf };
 
 /* ============================================================
    SCHEMA — same table, 5 new columns
@@ -241,7 +247,7 @@ async function runQ15Round(D, boundary, { force = false, silent = false } = {}) 
   const fetchedAt = new Date().toISOString();
   const byTok = new Map(quotes.map(q => [String(q.token), q]));
 
-  const killed = { EARLY_BREAK: 0, BELOW_MID: 0, PREMATURE_BREAK: 0, TRIGGERED: 0 };
+  const killed = { EARLY_BREAK: 0, PREMATURE_BREAK: 0, TRIGGERED: 0 };
   let ok = 0, unknown = 0;
 
   for (const p of pool) {
@@ -253,10 +259,9 @@ async function runQ15Round(D, boundary, { force = false, silent = false } = {}) 
     r.v[slot] = +(q.volume || 0) || null;
     r.a[slot] = fetchedAt;
 
-    const mid = +(((p.f.h + p.f.l) / 2)).toFixed(4);
-    const res = q15Funnel({ high: p.f.h, low: p.f.l, mid, closes: r.c });
+    const res = q15Funnel({ high: p.f.h, low: p.f.l, closes: r.c });
     r.f = res.flags;                              // fully derived from stored closes
-    if (res.slot === slot && res.state !== 'TRACKING' && res.state !== 'READY') {
+    if (res.slot === slot && (res.state === 'IGNORED' || res.state === 'TRIGGERED')) {
       killed[res.state === 'TRIGGERED' ? 'TRIGGERED' : res.reason]++;
     }
     ok++;
@@ -264,7 +269,7 @@ async function runQ15Round(D, boundary, { force = false, silent = false } = {}) 
 
   const wrote = await saveQ15(D, date, pool.filter(p => rec(p.tk, false)));
   const alive = D.STOCKS.filter(s => { const r = q15Cache.get(String(s.token)); return r && !isTerminal(r); }).length;
-  console.log(`🕘 q15 ${labelOf(slot)} saved ${ok} (db=${wrote}) | killed: ${killed.TRIGGERED} triggered, ${killed.EARLY_BREAK} early-break, ${killed.BELOW_MID} below-mid, ${killed.PREMATURE_BREAK} premature | unknown=${unknown} | next pool=${alive} | ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+  console.log(`🕘 q15 ${labelOf(slot)} saved ${ok} (db=${wrote}) | killed: ${killed.TRIGGERED} triggered, ${killed.EARLY_BREAK} early-break, ${killed.PREMATURE_BREAK} premature | unknown=${unknown} | next pool=${alive} | ${((Date.now() - t0) / 1000).toFixed(1)}s`);
   return ok;
 }
 

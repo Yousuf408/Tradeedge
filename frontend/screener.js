@@ -756,53 +756,79 @@ async function startHist60Fetch() {
   const pb = document.getElementById('progressBar');
   if (pb) pb.style.display = 'block';
 
+  const resetBtn = (hidePb = true) => {
+    HIST60_FETCHING = false;
+    btn.disabled = false;
+    btn.textContent = '🕒 Fetch Candle History';
+    if (hidePb && pb) pb.style.display = 'none';
+  };
+
   try {
     const r = await fetch(API + '/api/admin/fetch-hist60', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
       body: JSON.stringify({ days: 22 })
     });
+    const ct = r.headers.get('content-type') || '';
     let d = {};
-    try { d = await r.json(); } catch { d = { error: 'Invalid response' }; }
+    if (ct.includes('application/json')) { try { d = await r.json(); } catch {} }
 
-    if (!r.ok) {
-      showToast('⚠️ Failed', d.error || `HTTP ${r.status}`);
-      HIST60_FETCHING = false;
-      btn.disabled = false;
-      btn.textContent = '🕒 Fetch Candle History';
-      if (pb) pb.style.display = 'none';
+    if (!r.ok || !ct.includes('application/json')) {
+      showToast('⚠️ Failed', d.error ||
+        `HTTP ${r.status} ${ct.includes('application/json') ? '' : '(' + (ct.split(';')[0] || 'no JSON') + ') — '}` +
+        'backend did not accept the 1-hour fetch. Is the server running the latest server.js + hourly60.js (restart it)?');
+      resetBtn();
       return;
     }
 
     showToast('✅ Started', '1-hour history backfill running…');
 
+    const startedAt = Date.now();
+    let badPolls = 0;
     const poll = setInterval(async () => {
+      let pr;
       try {
-        const pr = await fetch(API + '/api/admin/fetch-hist60-progress', {
+        const res = await fetch(API + '/api/admin/fetch-hist60-progress', {
           headers: { Authorization: 'Bearer ' + getToken() }
-        }).then(res => res.json());
-
-        if (pr.running) {
-          updateProgress(pr.done, pr.total);
-          btn.textContent = `⏳ ${pr.current || ''} (${pr.done}/${pr.total})`;
-        } else {
+        });
+        const pct = res.headers.get('content-type') || '';
+        if (!res.ok || !pct.includes('application/json')) {
+          throw new Error(`HTTP ${res.status} (${pct.split(';')[0] || 'no JSON'})`);
+        }
+        pr = await res.json();
+      } catch (e) {
+        badPolls++;
+        console.error('hist60 progress poll:', e);
+        if (badPolls >= 3) {
           clearInterval(poll);
-          HIST60_FETCHING = false;
-          btn.disabled = false;
-          btn.textContent = '🕒 Fetch Candle History';
+          showToast('⚠️ Progress lost', `1-hour progress endpoint unreachable: ${e.message} — check backend logs / restart with latest code.`);
+          resetBtn();
+        }
+        return;
+      }
+      badPolls = 0;
+
+      if (pr.running) {
+        updateProgress(pr.done, pr.total);
+        btn.textContent = `⏳ ${pr.current || ''} (${pr.done}/${pr.total})`;
+      } else {
+        clearInterval(poll);
+        const endedEarly = !pr.total && !pr.done && (Date.now() - startedAt < 120000);
+        resetBtn(false);
+        if (endedEarly) {
+          updateProgress(0, 0);
+          showToast('⚠️ Ended immediately', 'ok=0 skip=0 fail=0 — backend aborted early (pm2 logs: "60-min fetch error"), e.g. missing ws_60min_* columns or DB/lock issue.');
+        } else {
           updateProgress(pr.total || 1, pr.total || 1);
           showToast('🎉 1-hour History Done', `ok=${pr.ok ?? 0} · skip=${pr.skip ?? 0} · fail=${pr.fail ?? 0} — ws_60min_* updated`);
-          setTimeout(() => { if (pb) pb.style.display = 'none'; }, 3000);
         }
-      } catch (e) { console.error('hist60 progress poll:', e); }
+        setTimeout(() => { if (pb) pb.style.display = 'none'; }, 3000);
+      }
     }, 2000);
 
   } catch (e) {
     showToast('⚠️ Network Error', 'Server not reachable.');
-    HIST60_FETCHING = false;
-    btn.disabled = false;
-    btn.textContent = '🕒 Fetch Candle History';
-    if (pb) pb.style.display = 'none';
+    resetBtn();
   }
 }
 

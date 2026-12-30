@@ -24,6 +24,11 @@
      the ONE_HOUR reply, derives it from 15-min rows (5-min last resort).
    - Safety: session error → re-login → 30s → retry → 120s → last retry → stop;
      rate error → 60s → 1 retry → stop; leftovers resume next press
+   - SPEED: every Angel call shares one global pacer (≥450ms gap ≈ 2.2 req/s,
+     inside Angel's 3 req/s limit) instead of the old blind 1500ms/stock sleep
+     → full universe ~3-4× faster. Optional body { merge15:true } = skip
+     ONE_HOUR and use ONE FIFTEEN_MINUTE call per stock (exact 4→1 merge,
+     stub included) — fastest predictable path: exactly 1 call/stock.
    - END-OF-RUN: re-checks stored MAX(ws_60min_ts)/coverage from the DB,
      retries ONLY failed/missing stocks (from their first missing day) once,
      then logs ok/skip/fail. Final cross-check: first60_close (getQuote
@@ -36,6 +41,24 @@ const hist60Progress = { running: false, done: 0, total: 0, current: '', ok: 0, 
 const sleep60 = ms => new Promise(r => setTimeout(r, ms));
 const getIST60 = () => new Date(Date.now() + 5.5 * 60 * 60 * 1000);
 export const isHist60Running = () => hist60Running;
+
+/* ---- Angel REST pacer: Angel's historical-candle endpoint is capped at
+   3 requests/sec per API key. Instead of a blind 1500ms sleep per stock
+   (old 15-min flow → ~0.5 req/s), EVERY fetch (main + stub + fallback)
+   shares this pacer: >= 450ms between call starts ≈ 2.2 req/s — fastest
+   safe throughput. 429 safety handling is unchanged. ---- */
+let lastFetchAt60 = 0;
+const FETCH_SPACING_MS60 = 450;
+async function fetch60(D, token, interval, daysBack) {
+  const wait = lastFetchAt60 + FETCH_SPACING_MS60 - Date.now();
+  if (wait > 0) await sleep60(wait);
+  lastFetchAt60 = Date.now();
+  return D.fetchAngelInterval(token, interval, daysBack);
+}
+
+/* body.merge15 = true → skip ONE_HOUR, always ONE FIFTEEN_MINUTE call per
+   stock (exact 4→1 merge, 15:15 stub included) — guaranteed 1 API call/stock. */
+let merge15Mode = false;
 
 /* ---------- ts = LAST minute of the block (same as flush60MinClose) ----------
    09:15 block → 10:14 … 14:15 block → 15:14, stub 15:15 block → 15:29.          */
@@ -154,13 +177,18 @@ async function backfill60OneStock(D, stock, daysKeep, missingFrom) {
   const calDays = Math.max(1, Math.ceil((ist.getTime() - fromMs) / 86400000));
 
   let raw, raw15 = null;
-  try {
-    raw = await D.fetchAngelInterval(token, 'ONE_HOUR', calDays);
-  } catch (e) {
-    if (D.isRateError(e) || isSess60(D, e)) throw e;         // never mask safety/session errors
-    console.log(`🕛 ${stock.sym}: ONE_HOUR unavailable → merging FIFTEEN_MINUTE 4→1 (exact OHLCV)`);
-    raw15 = await D.fetchAngelInterval(token, 'FIFTEEN_MINUTE', calDays);
+  if (merge15Mode) {
+    raw15 = await fetch60(D, token, 'FIFTEEN_MINUTE', calDays); // one call/stock: exact 4→1, stub included
     raw = raw15;
+  } else {
+    try {
+      raw = await fetch60(D, token, 'ONE_HOUR', calDays);
+    } catch (e) {
+      if (D.isRateError(e) || isSess60(D, e)) throw e;         // never mask safety/session errors
+      console.log(`🕛 ${stock.sym}: ONE_HOUR unavailable → merging FIFTEEN_MINUTE 4→1 (exact OHLCV)`);
+      raw15 = await fetch60(D, token, 'FIFTEEN_MINUTE', calDays);
+      raw = raw15;
+    }
   }
 
   const by60 = group60OHLCV(raw);
@@ -171,10 +199,10 @@ async function backfill60OneStock(D, stock, daysKeep, missingFrom) {
   if (noStub.length) {
     if (!raw15) {
       try {
-        raw15 = await D.fetchAngelInterval(token, 'FIFTEEN_MINUTE', calDays);
+        raw15 = await fetch60(D, token, 'FIFTEEN_MINUTE', calDays);
       } catch (e) {
         if (D.isRateError(e) || isSess60(D, e)) throw e;
-        raw15 = await D.fetchAngelInterval(token, 'FIVE_MINUTE', calDays); // exact 3→1 into 15-min
+        raw15 = await fetch60(D, token, 'FIVE_MINUTE', calDays); // exact 3→1 into 15-min
       }
     }
     const by15 = group15OHLCV60(raw15);
@@ -299,7 +327,7 @@ async function runQueue60(D, queue, stats, isRetryPass) {
     hist60Progress.done++;
     hist60Progress.ok = stats.ok; hist60Progress.fail = stats.fail;
     if (hist60Progress.done % 25 === 0) console.log(`🕛 60-min${isRetryPass ? ' retry' : ''}: ${hist60Progress.done}/${hist60Progress.total} | ok=${stats.ok} fail=${stats.fail}`);
-    await sleep60(1500);
+    await sleep60(50);   // pacer already enforces Angel's 3/sec — this is just a breath
   }
 }
 
@@ -352,6 +380,7 @@ async function process60Fetch(D, body) {
   }
 
   const daysKeep = Math.min(Math.max(+body?.days || 22, 1), 60);
+  merge15Mode = body?.merge15 === true;
   const ist0 = getIST60();
   const todayStr = ist0.toISOString().slice(0, 10);
   const mins0 = ist0.getUTCHours() * 60 + ist0.getUTCMinutes();
@@ -381,6 +410,7 @@ async function process60Fetch(D, body) {
     hist60Progress.done = 0; hist60Progress.total = queue.length;
     hist60Progress.ok = 0; hist60Progress.skip = complete; hist60Progress.fail = 0;
     hist60Progress.current = '';
+    console.log(`🕛 60-min start: source=${merge15Mode ? 'FIFTEEN_MINUTE 4→1 merge (1 call/stock)' : 'ONE_HOUR (+15-min stub fallback)'} | pacer ≥450ms between calls (~2.2 req/s of Angel's 3/s limit)`);
     console.log(`🕛 60-min resume check: ${complete} stocks already COMPLETE (0 API calls) | ${queue.length} to fetch (each from its first missing day, expected ${expected.length} days × 7 slots)`);
     if (!queue.length) {
       console.log('✅ 60-min: nothing to fetch — all stocks complete');

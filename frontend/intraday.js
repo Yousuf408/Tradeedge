@@ -76,9 +76,11 @@ let tickDir = {};       // token -> 'up' | 'down'
 let sse = null;
 let refreshTimer = null;
 let lastScan = null;
+let lastScanDate = null;
 let sortBy = 'state';
 let sortDir = 1;
 let side = 'setups';
+let isToday = true;   // viewing today -> live ticks may upgrade state
 
 const AUTO_REFRESH_MS = 60000;
 
@@ -89,6 +91,13 @@ const AUTO_REFRESH_MS = 60000;
    _state = backend funnel state, upgraded live by SSE ticks
    ============================================================ */
 function livePrice(d) {
+  /* PAST DATE: today's SSE/seed LTP has nothing to do with that session's
+     rows — use the stored snapshot price only (this was the "yesterday
+     view shows wrong prices/states" bug). */
+  if (!isToday) {
+    return (d.ltp != null) ? Number(d.ltp)
+         : (d.last_close != null) ? Number(d.last_close) : null;
+  }
   const live = liveTicks[String(d.token)];
   if (live != null) return Number(live);
   return (d.ltp != null) ? Number(d.ltp)
@@ -99,6 +108,7 @@ function livePrice(d) {
    still running (TRACKING / READY) a live tick above the ORB high decides
    right now — that is the confirmed trigger rule. */
 function liveState(d, px) {
+  if (!isToday) return d.state;              // no live ticks on a historical date
   if (d.state === 'TRIGGERED' || d.state === 'IGNORED' || d.state === 'PENDING') return d.state;
   if (d.orb_high == null || px == null) return d.state;
   if (px > Number(d.orb_high)) {
@@ -145,7 +155,7 @@ function startSSE() {
       liveTicks[token] = Number(px);
       if (rowMap[token]) touched = true;
     }
-    if (!touched) return;
+    if (!touched || !isToday) return;      // SSE ticks are TODAY's prices
     paint();                       // a tick can trigger / prematurely-break a setup
   };
 }
@@ -167,23 +177,30 @@ async function runScan({ silent = false, force = false } = {}) {
   const btn = $('scanBtn');
   if (btn) { btn.disabled = true; btn.textContent = '⏳ Scanning…'; }
   const date = $('scanDate').value || todayIst();
+  const dateChanged = date !== lastScanDate;
+  if (dateChanged) { liveTicks = {}; tickDir = {}; }   // never carry today's ticks into another session
   if (!silent) $('tbody').innerHTML =
     `<tr><td colspan="15" style="text-align:center;padding:30px;color:var(--text-muted)">Loading ${date} ORB setups…</td></tr>`;
 
   try {
-    const json = await fetchJson(`${API}/api/intraday/scan?date=${date}${force ? '&force=true' : ''}`,
+    const json = await fetchJson(`${API}/api/intraday/scan?date=${date}${force || dateChanged ? '&force=true' : ''}`,
       { headers: { Authorization: 'Bearer ' + getToken() } });
     if (!json.success) throw new Error(json.error || 'scan failed');
 
+    isToday = json.is_today !== false;                 // backend decides, not the browser clock
+    lastScanDate = date;
     scanRows = (json.data || []).map(d => applyRowCalc(d));
     rowMap = {};
     scanRows.forEach(d => { rowMap[String(d.token)] = d; });
     lastScan = json;
 
+    setLiveStatus(isToday ? '🟢 Live Feed Connected' : `🕘 ${date} · historical snapshot (ticks frozen)`,
+                  isToday ? 'var(--success)' : 'var(--text-muted)');
+
     buildSectorOptions();
     paint();
 
-    if (scanRows.length) seedLTP();            // first-paint LTP without waiting for a tick
+    if (scanRows.length && isToday) seedLTP();         // first-paint LTP without waiting for a tick
   } catch (e) {
     $('tbody').innerHTML =
       `<tr><td colspan="15" style="text-align:center;padding:30px;color:var(--danger)">Scan failed: ${e.message}
@@ -282,6 +299,7 @@ const IGNORE_TXT = {
   EARLY_BREAK: 'candle #2 closed outside the ORB range',
   OPEN_BELOW_MID: 'a candle opened below mid',
   CLOSE_BELOW_MID: 'a candle closed below mid',
+  BELOW_MID: 'a boundary close below mid (quote-grade)',
   PREMATURE_BREAK: 'high broke before 3 above-mid candles'
 };
 
@@ -445,6 +463,6 @@ window.addEventListener('load', () => {
   startSSE();
   runScan();
   if (refreshTimer) clearInterval(refreshTimer);
-  refreshTimer = setInterval(() => { if (!document.hidden) runScan({ silent: true }); }, AUTO_REFRESH_MS);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) runScan({ silent: true }); });
+  refreshTimer = setInterval(() => { if (!document.hidden && isToday) runScan({ silent: true }); }, AUTO_REFRESH_MS);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && isToday) runScan({ silent: true }); });
 });

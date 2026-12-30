@@ -741,8 +741,7 @@ async function startHist60Fetch() {
 
   const ok = confirm(
     '🕛 Fetch ~1 month (22 trading days) of 1-HOUR candles\n\n' +
-    'Source: Angel ONE_HOUR (falls back to 15-min 4→1 merge; the 15:15→15:30\n' +
-    'stub is derived from 15-min rows if the API omits it).\n' +
+    'Source: Angel ONE_HOUR ONLY — no fallback to any other interval.\n' +
     'Writes ws_60min_* ONLY — resume-safe: existing slots are never overwritten,\n' +
     'stocks fetched A→Z from their first missing day, failed/missing retried once\n' +
     'at the END of the run, then first60_close is cross-checked.\n\n' +

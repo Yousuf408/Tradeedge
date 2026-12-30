@@ -167,7 +167,7 @@ export async function loadQ15FromDB(D, date) {
         const a = r.q15_fetched_at?.[i], f = r.q15_flag?.[i];
         x.c[i] = c != null ? +c : null;
         x.v[i] = v != null ? +v : null;
-        x.a[i] = a ?? null;
+        x.a[i] = iso(a);
         x.f[i] = f || null;
       }
       q15Cache.set(tk, x); n++;
@@ -177,11 +177,21 @@ export async function loadQ15FromDB(D, date) {
   } catch (e) { console.error('q15 DB restore failed:', e.message); return 0; }
 }
 
+/* pg returns timestamptz[] elements as JS Date objects and first15_fetchedAt
+   is a Date too — String(Date) is NOT a valid timestamptz, so normalise here
+   once instead of at every writer/reader. */
+const iso = x => {
+  if (x == null || x === '') return null;
+  if (x instanceof Date) return isNaN(x) ? null : x.toISOString();
+  const d = new Date(x);
+  return isNaN(d) ? null : d.toISOString();
+};
+
 /* slot 0 = the ORB candle; mirror it from the 09:30 first15 snapshot */
 function seedSlot0(D, tk, r) {
   if (r.c[0] > 0) return;
   const f = D.getFirst15?.(tk);
-  if (f && f.c > 0) { r.c[0] = +f.c; r.v[0] = +f.v || null; r.a[0] = f.fetchedAt ?? null; }
+  if (f && f.c > 0) { r.c[0] = +f.c; r.v[0] = +f.v || null; r.a[0] = iso(f.fetchedAt); }
 }
 
 /* ============================================================
@@ -259,7 +269,12 @@ async function runQ15Round(D, boundary, { force = false, silent = false } = {}) 
 }
 
 /* arrays travel as comma-joined text → NULL = empty field (no driver quirks) */
-const enc = arr => arr.map(x => (x === null || x === undefined || x === '' ? '' : String(x))).join(',');
+const enc = arr => arr.map(x => {
+  if (x === null || x === undefined || x === '') return '';
+  if (x instanceof Date) return iso(x) || '';
+  if (typeof x === 'string' && /GMT|\b( mon| tue| wed| thu| fri| sat| sun)/i.test(x)) return iso(x) || '';
+  return String(x);
+}).join(',');
 
 async function saveQ15(D, date, rows) {
   if (!rows.length) return 0;

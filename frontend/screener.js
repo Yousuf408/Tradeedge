@@ -22,6 +22,7 @@ let DAYHLC_FETCHING = false;
 let EOD_FETCHING = false;
 let HISTORICAL_FETCHING = false;
 let HIST15_FETCHING = false;
+let HIST60_FETCHING = false;
 let ANGEL_3D_FETCHING = false;      
 
 let SCREENER_MOMENTUM_FILTER = 'open_gain';
@@ -101,7 +102,7 @@ function renderStrategyControls() {
   let strategyButtons = `
     <button id="fetchBSBtn" class="btn btn-primary" ${btnStyle} onclick="startBSFetch()">💹 Fetch Buy/Sell</button>
     <button id="fetchHistoricalBtn" class="btn btn-outline" ${btnStyle} onclick="startHistoricalFetch()">📥 Fetch Historical</button>
-    <button id="fetchHist15Btn" class="btn btn-outline" ${btnStyle} onclick="startHist15Fetch()">🕒 Fetch 15-min History</button>
+    <button id="fetchHist15Btn" class="btn btn-outline" ${btnStyle} onclick="startHistPicker()">🕒 Fetch Candle History</button>
     <button id="fetchAngel3dBtn" class="btn btn-outline" ${btnStyle} onclick="startAngel3dFetch()">📥 Fetch Angel 3D</button>
     <button id="fetchEODBtn" class="btn btn-outline" ${btnStyle} onclick="startEODClosesFetch()">⚙️ Fetch EOD Closes</button>`;
 
@@ -674,7 +675,7 @@ async function startHist15Fetch() {
       showToast('⚠️ Failed', d.error || `HTTP ${r.status}`);
       HIST15_FETCHING = false;
       btn.disabled = false;
-      btn.textContent = '🕒 Fetch 15-min History';
+      btn.textContent = '🕒 Fetch Candle History';
       if (pb) pb.style.display = 'none';
       return;
     }
@@ -694,7 +695,7 @@ async function startHist15Fetch() {
           clearInterval(poll);
           HIST15_FETCHING = false;
           btn.disabled = false;
-          btn.textContent = '🕒 Fetch 15-min History';
+          btn.textContent = '🕒 Fetch Candle History';
           updateProgress(pr.total || 1, pr.total || 1);
           showToast('🎉 15-min History Done', 'ws_15min_* + first15_* overwritten');
           setTimeout(() => { if (pb) pb.style.display = 'none'; }, 3000);
@@ -706,7 +707,102 @@ async function startHist15Fetch() {
     showToast('⚠️ Network Error', 'Server not reachable.');
     HIST15_FETCHING = false;
     btn.disabled = false;
-    btn.textContent = '🕒 Fetch 15-min History';
+    btn.textContent = '🕒 Fetch Candle History';
+    if (pb) pb.style.display = 'none';
+  }
+}
+
+/* ============================================================
+   SECTION 5.85 — 1-HOUR HISTORY (ws_60min_* only, resume-safe)
+   + timeframe picker for the 🕒 button. 15-min flow below the
+   picker is UNCHANGED (startHist15Fetch untouched).
+   ============================================================ */
+async function startHistPicker() {
+  const btn = document.getElementById('fetchHist15Btn');
+  if (!btn) return;
+  if (HIST15_FETCHING || HIST60_FETCHING) return;
+
+  const ans = prompt(
+    '🕒 Fetch intraday candle history — which timeframe?\n\n' +
+    '  15 → 15-min candles (ws_15min_* + first15_*, overwrite)\n' +
+    '  60 → 1-hour candles (ws_60min_* only, resume-safe)\n\n' +
+    'Type 15 or 60:'
+  );
+  if (ans === null) return;                        // cancelled
+  const v = String(ans).trim();
+  if (v === '15') return startHist15Fetch();
+  if (v === '60') return startHist60Fetch();
+  showToast('⚠️ Invalid choice', 'Type 15 or 60');
+}
+
+async function startHist60Fetch() {
+  const btn = document.getElementById('fetchHist15Btn');
+  if (!btn || HIST60_FETCHING) return;
+
+  const ok = confirm(
+    '🕛 Fetch ~1 month (22 trading days) of 1-HOUR candles\n\n' +
+    'Source: Angel ONE_HOUR (falls back to 15-min 4→1 merge; the 15:15→15:30\n' +
+    'stub is derived from 15-min rows if the API omits it).\n' +
+    'Writes ws_60min_* ONLY — resume-safe: existing slots are never overwritten,\n' +
+    'stocks fetched A→Z from their first missing day, failed/missing retried once\n' +
+    'at the END of the run, then first60_close is cross-checked.\n\n' +
+    'Runs in background with progress bar. Continue?'
+  );
+  if (!ok) return;
+
+  HIST60_FETCHING = true;
+  btn.disabled = true;
+  btn.textContent = '⏳ 1-hour history...';
+
+  const pb = document.getElementById('progressBar');
+  if (pb) pb.style.display = 'block';
+
+  try {
+    const r = await fetch(API + '/api/admin/fetch-hist60', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
+      body: JSON.stringify({ days: 22 })
+    });
+    let d = {};
+    try { d = await r.json(); } catch { d = { error: 'Invalid response' }; }
+
+    if (!r.ok) {
+      showToast('⚠️ Failed', d.error || `HTTP ${r.status}`);
+      HIST60_FETCHING = false;
+      btn.disabled = false;
+      btn.textContent = '🕒 Fetch Candle History';
+      if (pb) pb.style.display = 'none';
+      return;
+    }
+
+    showToast('✅ Started', '1-hour history backfill running…');
+
+    const poll = setInterval(async () => {
+      try {
+        const pr = await fetch(API + '/api/admin/fetch-hist60-progress', {
+          headers: { Authorization: 'Bearer ' + getToken() }
+        }).then(res => res.json());
+
+        if (pr.running) {
+          updateProgress(pr.done, pr.total);
+          btn.textContent = `⏳ ${pr.current || ''} (${pr.done}/${pr.total})`;
+        } else {
+          clearInterval(poll);
+          HIST60_FETCHING = false;
+          btn.disabled = false;
+          btn.textContent = '🕒 Fetch Candle History';
+          updateProgress(pr.total || 1, pr.total || 1);
+          showToast('🎉 1-hour History Done', `ok=${pr.ok ?? 0} · skip=${pr.skip ?? 0} · fail=${pr.fail ?? 0} — ws_60min_* updated`);
+          setTimeout(() => { if (pb) pb.style.display = 'none'; }, 3000);
+        }
+      } catch (e) { console.error('hist60 progress poll:', e); }
+    }, 2000);
+
+  } catch (e) {
+    showToast('⚠️ Network Error', 'Server not reachable.');
+    HIST60_FETCHING = false;
+    btn.disabled = false;
+    btn.textContent = '🕒 Fetch Candle History';
     if (pb) pb.style.display = 'none';
   }
 }

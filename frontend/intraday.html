@@ -138,7 +138,7 @@
 
   <div class="hd">
     <h1>🕘 Intraday <span>ORB Setup</span> Screener</h1>
-    <div class="sub">ORB = 09:15–09:30 candle · hold <b>above mid</b> ≥ 3 candles · <b>live break of ORB high</b> = trigger · screening only, no trade logic</div>
+    <div class="sub">ORB = 09:15–09:30 candle · gate = 3 closes (09:45/10:00/10:15) must stay in range · <b>LTP break of ORB high after 10:15</b> = trigger · screening only, no trade logic</div>
     <span id="liveStatus" style="margin-left:auto;font-size:12px;font-weight:600;color:var(--success)">🟢 Live Feed Connecting…</span>
   </div>
 
@@ -151,10 +151,10 @@
 
     <span class="lbl">View</span>
     <div class="seg" id="sideSeg">
-      <button data-side="setups" class="on" title="READY + TRIGGERED — the usable setups">Setups</button>
-      <button data-side="triggered" class="trig" title="High broken after ≥3 above-mid candles">Triggered</button>
-      <button data-side="tracking" title="Consolidation in progress above mid (0–2 candles)">Tracking</button>
-      <button data-side="ignored" class="ign" title="Rejected: candle-2 close outside range / open-close below mid / premature break">Ignored</button>
+      <button data-side="setups" class="on" title="TRIGGERED — the usable setups">Setups</button>
+      <button data-side="triggered" class="trig" title="LTP above the ORB high after 10:15 with the gate intact">Triggered</button>
+      <button data-side="tracking" title="Gate running/cleared, high not broken yet">Tracking</button>
+      <button data-side="ignored" class="ign" title="Rejected: a gate candle closed outside the ORB range">Ignored</button>
       <button data-side="all" title="Every stock with an ORB">All</button>
     </div>
 
@@ -181,7 +181,7 @@
           <th data-sort="orb_high">ORB High</th>
           <th data-sort="orb_mid" title="(ORB High + ORB Low) / 2">ORB Mid</th>
           <th data-sort="orb_low">ORB Low</th>
-          <th data-sort="above_mid_candles" title="Completed 15-min candles holding above mid (open & close ≥ mid, close ≤ high). Need 3 before the high break.">Cons ≥3</th>
+          <th data-sort="above_mid_candles" title="Gate candles: the 09:45, 10:00 and 10:15 closes that stayed inside the ORB. All 3 must hold before a trigger counts.">Gate 3/3</th>
           <th data-sort="state">State</th>
           <th data-sort="event_ts" title="Trigger time, or the candle that got the stock ignored">Trigger / Ignore</th>
           <th data-sort="vs_mid_pct" title="Live price vs ORB mid">vs Mid %</th>
@@ -212,9 +212,10 @@
         <tbody id="mTape"></tbody>
       </table>
       <div class="m-note">
-        Funnel: ORB = first 15-min candle (09:15–09:30), mid = (H+L)/2 · candle #2 close outside the range → ignored ·
-        any candle open/close below mid → ignored (wicks tolerated) · ≥3 candles must hold above mid before the high breaks ·
-        trigger = live tick above ORB high (or a confirmed candle high/close). Levels from <b>first15_high / first15_low</b>,
+        Funnel: ORB = first 15-min candle (09:15–09:30), mid = (H+L)/2 shown as reference only · the 3 gate candles after the ORB
+        (09:45, 10:00, 10:15 closes) must NOT close outside the range — above high → PREMATURE_BREAK, below low → EARLY_BREAK ·
+        after 10:15 the track is pure LTP: a tick above the ORB high = TRIGGERED (no close condition).
+        Levels from <b>first15_high / first15_low</b>,
         fallback first element of <b>ws_15min_high / ws_15min_low</b>. No orders are placed from this page.
       </div>
     </div>

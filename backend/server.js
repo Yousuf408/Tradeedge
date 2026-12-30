@@ -65,6 +65,13 @@ import { registerAdminRoutes } from './admin.js';
 import { registerBtstRoutes } from './btstRoutes.js'; 
 import { registerWatchlistRoutes, markKotakLoginAttempt } from './watchlistRoutes.js'; // <-- ADD THIS
 import { registerIntradayRoutes } from './intradayRoutes.js'; // <-- ADD THIS (intraday ORB setup screener)
+/* QUOTE-GRADE 15-min boundary closes (q15_* columns in strategy_bs_snapshot).
+   Replaces the WS-bucketed closes for the ORB funnel: one getQuote snapshot at
+   every 15-min boundary, terminal stocks dropped from later rounds. */
+import {
+  ensureQ15Columns, loadQ15FromDB, getQ15,
+  startQ15Scheduler, registerQ15Routes
+} from './quote15.js';
 import { ensureTradeModeColumn, registerTradeModeRoutes, getTradeMode } from './tradeMode.js';
 import { generateAIPlan } from './aiAnalyzer.js';
 import { registerRealSectors } from './realSectors.js';   // REAL sector data (TV scan + broker-WS LTP)
@@ -933,6 +940,31 @@ function scheduleFirst15Fetch() {
 
 // engines/ORB read the authoritative first candle synchronously (same app.* pattern as isDynToken)
 app.getFirst15 = (t) => first15Cache.get(String(t)) ?? null;
+
+/* ============================================================
+   SECTION 4.66 — QUOTE-GRADE 15-MIN BOUNDARY CLOSES (q15_*)
+   ------------------------------------------------------------
+   One getQuote FULL snapshot at every 15-min boundary (09:45 … 15:30).
+   q15_close[i] = broker LTP at that boundary = that candle's TRUE close
+   (candle open = previous boundary LTP, per-candle volume = volume delta),
+   so the ORB funnel no longer depends on WS tick continuity.
+   A stock that closes outside the range / below mid / breaks the high is
+   terminal for the day (q15_flag) and leaves the fetch pool → the pool
+   shrinks every round instead of re-fetching all ~500 tokens 21x.
+   Same table, 5 new columns; ws_15min_* stays untouched as fallback.
+   ============================================================ */
+const Q15_DEPS = {
+  db,
+  STOCKS,
+  SYM_BY_TOKEN,
+  getIST,
+  isTradingDay,
+  fetchQuotesForTokens,
+  getFirst15: (t) => first15Cache.get(String(t)) ?? null,
+  auth,
+  adminOnly
+};
+app.getQ15 = getQ15;                                  // { c, v, a, f } arrays per token
 
 /* ============================================================
    SECTION 4.7 — MARGIN SERVICE INTEGRATION
@@ -2997,6 +3029,8 @@ registerWatchlistRoutes(app, { db, auth });// <-- ADD THIS related to watclist
 
 // 🕘 Intraday 15-min ORB setup screener — /api/intraday (scan + stock)
 registerIntradayRoutes(app, db, auth);
+// 🕘 q15 boundary-close admin routes: POST /api/admin/force-q15, GET /api/admin/q15-status
+registerQ15Routes(app, Q15_DEPS);
 
 // v9: ONE trade-mode system for the whole platform (LIVE toggle).
 ensureTradeModeColumn(db);
@@ -3039,6 +3073,8 @@ app.listen(PORT, async () => {
   await loadBSCacheFromDB();
   await loadBSMinuteArrays(getIST().toISOString().split('T')[0]);
   await loadFirst15FromDB(getIST().toISOString().split('T')[0]);
+  await ensureQ15Columns(Q15_DEPS);
+  await loadQ15FromDB(Q15_DEPS, getIST().toISOString().split('T')[0]);
 
   computeBuyersGroups();
   updateMarketBreadth();
@@ -3134,6 +3170,7 @@ app.listen(PORT, async () => {
 
   scheduleDailyHLC();
   scheduleFirst15Fetch();
+  startQ15Scheduler(Q15_DEPS);   // 🕘 q15: getQuote boundary closes @09:45…15:30 (shrinking pool)
   scheduleBSAutoFetch();
   scheduleMorningPreload();
   scheduleAIPostMarket();

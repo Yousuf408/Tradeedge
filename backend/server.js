@@ -367,10 +367,57 @@ const temp5MinOpen = new Map();
 const temp5MinHigh = new Map();
 const temp5MinLow = new Map();
 
-// NEW: Track 15-min Open, High, Low
-const temp15MinOpen = new Map();
-const temp15MinHigh = new Map();
-const temp15MinLow = new Map();
+/* FIX A (2026-12-30): 15-min candles are now bucketed by their 15-min block
+   start instead of "whatever ticks arrived since the last flush":
+     candle15:    token -> Map(bucketStartMin -> { o, h, l, c, vBase, vCum })
+     last15Close: token -> { min, close }   (last flushed block's close)
+   A block's OPEN is seeded from the last known price at the boundary
+   (previous block's close), NOT from the first tick that happens to arrive —
+   that was the source of wrong opens (a day-low/high print becoming "open").
+   Replaces temp15MinOpen/High/Low. */
+const candle15 = new Map();
+const last15Close = new Map();
+let last15FlushBucket = null;   // last block start (IST minutes) successfully flushed
+let last15FlushDate = null;
+
+/* current 15-min block start in IST minutes since midnight
+   (555 = 09:15 … 915 = 15:15), or null outside candle hours */
+function bucket15Start() {
+  const ist = getIST();
+  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  if (mins < 555 || mins >= 930) return null;
+  return 555 + Math.floor((mins - 555) / 15) * 15;
+}
+
+/* Restart / day-rollover alignment: largest ws_15min_ts already stored per
+   token. The 15-min flush never re-appends a block at or before this ts, so
+   a mid-day server restart cannot duplicate candles that are already in DB. */
+const last15StoredTs = new Map();
+let last15TsDate = null;
+let last15TsLoading = false;
+
+async function loadLast15TsFromDB(date) {
+  try {
+    const { rows } = await db.query(
+      `SELECT token, MAX(t) AS mx
+       FROM strategy_bs_snapshot, unnest(ws_15min_ts) AS t
+       WHERE date = $1 AND strategy_id = 'momentum' AND ws_15min_ts IS NOT NULL
+       GROUP BY token`,
+      [date]
+    );
+    last15StoredTs.clear();
+    for (const r of rows) {
+      const ms = new Date(r.mx).getTime();
+      if (Number.isFinite(ms)) last15StoredTs.set(String(r.token), ms);
+    }
+    last15TsDate = date;
+    console.log(`🕒 ws_15min alignment loaded: ${rows.length} tokens (${date})`);
+  } catch (e) {
+    console.error('ws_15min alignment load failed:', e.message);
+  } finally {
+    last15TsLoading = false;
+  }
+}
 
 // NEW: Quote-based first 15-min candle snapshot (09:15→09:30) — ORB source of truth
 const first15Cache = new Map(); // token -> { o, h, l, c, v, ts, fetchedAt }
@@ -457,7 +504,6 @@ const vwapV = new Map();
 let vwapDate = null;
 const prevCumVol = new Map();
 const prev5mCumVol = new Map(); // NEW: Tracks cumulative volume at the end of last 5m block
-const prev15mCumVol = new Map(); // FIX: own tracker for 15-min block volume (sharing the 5m one zeroed candle #1 volume at the 09:30 double-flush)
 let wsMinuteKey = null;
 
 async function flushWSMinuteClose(prevKey, prevTs, date) {
@@ -609,35 +655,82 @@ async function flushWSMinuteClose(prevKey, prevTs, date) {
   } catch (e) { console.error('WS minute-close flush failed:', e.message); }
 }
 
-// NEW: Independent 15-Minute Flush Function
-async function flush15MinClose(prevTs, date) {
+/* FIX A: Independent 15-Minute Flush — flushes EVERY completed block on each
+   minute roll, keyed by its own block start. The old version only ran when
+   the 1-second timer happened to observe a :14/:29/:44/:59 roll; a missed
+   roll (event-loop stall / WS hiccup) silently merged two blocks into one
+   candle and skipped a rule-check candle. Now a missed roll self-heals on
+   the next minute: each block gets its own correct ts, nothing merges,
+   nothing vanishes. Blocks with no ticks (true WS gap) emit a flat candle
+   at the last known price so the arrays stay aligned (25 blocks/day). */
+async function flush15MinClose(date) {
+  const ist = getIST();
+  const minsNow = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+
+  if (last15FlushDate !== date) {          // new trading day -> fresh state
+    last15FlushDate = date;
+    last15FlushBucket = null;
+    candle15.clear();
+    last15Close.clear();
+  }
+
+  // alignment guard (see last15StoredTs): skip until the DB map is loaded
+  if (last15TsDate !== date) {
+    if (last15TsLoading) return;
+    last15TsLoading = true;
+    loadLast15TsFromDB(date);
+    return;
+  }
+
+  const upTo = Math.min(915, minsNow - 15);            // last fully closed block
+  if (upTo < 555) return;
+  const from = last15FlushBucket == null ? 555 : last15FlushBucket + 15;
+  if (from > upTo) return;
+  const buckets = [];
+  for (let b = from; b <= upTo; b += 15) buckets.push(b);
+
+  // same "last minute of the block" ts convention as the old live flush
+  const tsOf = (b) => {
+    const d = new Date(ist);
+    d.setUTCHours(Math.floor((b + 14) / 60), (b + 14) % 60, 0, 0);
+    return d.toISOString().replace('Z', '+05:30');
+  };
+  const bMsOf = {};
+  for (const b of buckets) bMsOf[b] = new Date(tsOf(b)).getTime();
+
   const tokens = [], opens = [], highs = [], lows = [], closes = [], vols = [], tss = [];
-  
+  const done = [];   // [token, bucketStart, close] — cleared only after the DB write succeeds
+
   for (const s of STOCKS) {
-    const token = String(s.token);
-    const open = temp15MinOpen.get(token);
-    const high = temp15MinHigh.get(token);
-    const low = temp15MinLow.get(token);
-    const close = getCachedLTP(token);
-    
-    if (!open || !high || !low || !close) continue;
+    const tk = String(s.token);
+    const bm = candle15.get(tk);
+    let prevClose = last15Close.get(tk)?.close ?? null;
 
-    // Calculate volume for this 15m block using cumulative method
-    const cum = lastWsVolume.get(token) ?? bsCache.get(token)?.volume ?? null;
-    const prev = prev15mCumVol.get(token) || 0; // own tracker — no collision with 5-min flush at :29/:30
-    let vol = 0;
-    if (cum !== null && cum > 0) {
-      vol = Math.max(0, cum - prev);
-      prev15mCumVol.set(token, cum);
+    for (const b of buckets) {
+      if (bMsOf[b] <= (last15StoredTs.get(tk) ?? 0)) continue;   // already stored (restart guard)
+      const cd = bm && bm.get(b);
+      let o, h, l, c, vol;
+      if (cd) {
+        o = cd.o; h = cd.h; l = cd.l; c = cd.c;
+        vol = Math.max(0, (cd.vCum || cd.vBase) - cd.vBase);
+      } else {
+        // no ticks in this block (WS gap) -> flat candle at last known price
+        const ref = prevClose ?? getCachedLTP(tk) ?? bsCache.get(tk)?.ltp ?? null;
+        if (!(ref > 0)) continue;
+        o = h = l = c = ref; vol = 0;
+      }
+      if (!(o > 0) || !(c > 0)) continue;
+
+      tokens.push(tk);
+      opens.push(o);
+      highs.push(Math.max(o, h, l, c));
+      lows.push(Math.min(o, h, l, c));
+      closes.push(c);
+      vols.push(vol);
+      tss.push(tsOf(b));
+      done.push([tk, b, c, bMsOf[b]]);
+      prevClose = c;
     }
-
-    tokens.push(token);
-    opens.push(open);
-    highs.push(high);
-    lows.push(low);
-    closes.push(close);
-    vols.push(vol);
-    tss.push(prevTs);
   }
 
   if (!tokens.length) return;
@@ -657,13 +750,15 @@ async function flush15MinClose(prevTs, date) {
       [tokens, opens, highs, lows, closes, tss, vols, date]
     );
 
-    console.log(`🕒 WS 15-min close saved: ${tokens.length} tokens @ ${prevTs}`);
-    
-    // Clear the 15-min temp maps after saving
-    for (const tk of tokens) {
-      temp15MinOpen.delete(tk);
-      temp15MinHigh.delete(tk);
-      temp15MinLow.delete(tk);
+    console.log(`🕒 WS 15-min close saved: ${tokens.length} rows @ ${buckets.map(b => tsOf(b).slice(11, 16)).join(',')}`);
+
+    // advance + clear ONLY after a successful write (a DB failure retries next minute)
+    last15FlushBucket = upTo;
+    for (const [tk, b, c, ms] of done) {
+      const bm = candle15.get(tk);
+      if (bm) bm.delete(b);
+      last15Close.set(tk, { min: b, close: c });
+      if (ms > (last15StoredTs.get(tk) ?? 0)) last15StoredTs.set(tk, ms);
     }
   } catch (e) {
     console.error('WS 15-min flush failed:', e.message);
@@ -695,13 +790,10 @@ setInterval(() => {
 
   flushWSMinuteClose(prevKey, prevTs, date).catch(() => {});
 
-  // NEW: Independent 15-Min Flush Trigger
-  const prevMin = Number(prevKey.slice(3));
-  // Check if the previous minute was the end of a 15-minute block (14, 29, 44, 59)
-  const isFifteen = (prevMin % 15 === 14); 
-  if (isFifteen) {
-    flush15MinClose(prevTs, date).catch(() => {});
-  }
+  /* FIX A: flush on EVERY minute roll (not only when a :14/:29/:44/:59 roll
+     is observed). flush15MinClose writes only blocks that actually completed
+     since its last run, so a missed roll can no longer drop or merge a candle. */
+  flush15MinClose(date).catch(() => {});
 }, 1000);
 
 /* ============================================================
@@ -1029,10 +1121,34 @@ function handleTick(token, ltp, tickMs, extra) {
   if (!currentMinHighs.has(tk) || ltp > currentMinHighs.get(tk)) currentMinHighs.set(tk, ltp);
   if (!currentMinLows.has(tk) || ltp < currentMinLows.get(tk)) currentMinLows.set(tk, ltp);
 
-  // NEW: Track 15-min High/Low independently on every tick
-  if (!temp15MinHigh.has(tk) || ltp > temp15MinHigh.get(tk)) temp15MinHigh.set(tk, ltp);
-  if (!temp15MinLow.has(tk) || ltp < temp15MinLow.get(tk)) temp15MinLow.set(tk, ltp);
-  if (!temp15MinOpen.has(tk)) temp15MinOpen.set(tk, ltp);
+  /* FIX A: 15-min OHLC bucketed by the CURRENT 15-min block. The block OPEN
+     is seeded once from the last known price at the boundary (previous
+     block's close), never from this tick — first-tick-as-open was storing
+     day-low/day-high prints as "open". First block of the day (09:15) has
+     no previous close, so its open = first tick received there. */
+  const b15 = bucket15Start();
+  if (b15 != null) {
+    let bm = candle15.get(tk);
+    if (!bm) { bm = new Map(); candle15.set(tk, bm); }
+    let cd = bm.get(b15);
+    if (!cd) {
+      let seed = null;
+      if (b15 === 555) seed = ltp;
+      else {
+        let bestK = -1;
+        for (const [k, v] of bm) if (k < b15 && k > bestK) { bestK = k; seed = v.c; }
+        if (seed == null) seed = last15Close.get(tk)?.close ?? getCachedLTP(tk) ?? ltp;
+      }
+      const v0 = lastWsVolume.get(tk) ?? bsCache.get(tk)?.volume ?? 0;
+      const ev = extra && Number.isFinite(extra.volume) && extra.volume > 0 ? extra.volume : v0;
+      cd = { o: seed, h: Math.max(seed, ltp), l: Math.min(seed, ltp), c: ltp, vBase: v0, vCum: ev };
+      bm.set(b15, cd);
+    }
+    if (ltp > cd.h) cd.h = ltp;
+    if (ltp < cd.l) cd.l = ltp;
+    cd.c = ltp;
+    if (extra && Number.isFinite(extra.volume) && extra.volume > 0) cd.vCum = extra.volume;
+  }
    
   if (extra && Number.isFinite(extra.volume) && extra.volume > 0) {
     const today = getIST().toISOString().split('T')[0];

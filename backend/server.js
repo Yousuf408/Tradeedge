@@ -426,6 +426,50 @@ async function loadLast15TsFromDB(date) {
   }
 }
 
+/* 60-min OHLC — exact same FIX A pattern as candle15, bucketed by the hourly
+   block start (555=09:15, 615=10:15 … 855=14:15, 915=15:15 stub→15:30).
+   Stored in ws_60min_* arrays (7 slots/day), ts = last minute of the block,
+   same convention as ws_15min_ts. Columns are added by hand (SQL), not code. */
+const candle60 = new Map();
+const last60Close = new Map();
+let last60FlushBucket = null;
+let last60FlushDate = null;
+
+function bucket60Start() {
+  const ist = getIST();
+  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  if (mins < 555 || mins >= 930) return null;
+  return 555 + Math.floor((mins - 555) / 60) * 60;
+}
+
+/* restart guard: largest ws_60min_ts already stored per token */
+const last60StoredTs = new Map();
+let last60TsDate = null;
+let last60TsLoading = false;
+
+async function loadLast60TsFromDB(date) {
+  try {
+    const { rows } = await db.query(
+      `SELECT token, MAX(t) AS mx
+       FROM strategy_bs_snapshot, unnest(ws_60min_ts) AS t
+       WHERE date = $1 AND strategy_id = 'momentum' AND ws_60min_ts IS NOT NULL
+       GROUP BY token`,
+      [date]
+    );
+    last60StoredTs.clear();
+    for (const r of rows) {
+      const ms = new Date(r.mx).getTime();
+      if (Number.isFinite(ms)) last60StoredTs.set(String(r.token), ms);
+    }
+    last60TsDate = date;
+    console.log(`🕒 ws_60min alignment loaded: ${rows.length} tokens (${date})`);
+  } catch (e) {
+    console.error('ws_60min alignment load failed:', e.message);
+  } finally {
+    last60TsLoading = false;
+  }
+}
+
 // NEW: Quote-based first 15-min candle snapshot (09:15→09:30) — ORB source of truth
 const first15Cache = new Map(); // token -> { o, h, l, c, v, ts, fetchedAt }
 
@@ -772,6 +816,114 @@ async function flush15MinClose(date) {
   }
 }
 
+/* 60-min flush — exact mirror of flush15MinClose: writes only hourly blocks
+   that FULLY closed since its last run (missed rolls self-heal), flat-fills
+   WS-gap blocks at the last known price, restart-safe via last60StoredTs.
+   The last block (15:15→15:30) is a 15-min stub, flushed at/after 15:30. */
+async function flush60MinClose(date) {
+  const ist = getIST();
+  const minsNow = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+
+  if (last60FlushDate !== date) {          // new trading day -> fresh state
+    last60FlushDate = date;
+    last60FlushBucket = null;
+    candle60.clear();
+    last60Close.clear();
+  }
+
+  // alignment guard (see last60StoredTs): skip until the DB map is loaded
+  if (last60TsDate !== date) {
+    if (last60TsLoading) return;
+    last60TsLoading = true;
+    loadLast60TsFromDB(date);
+    return;
+  }
+
+  let upTo = Math.min(855, minsNow - 60);  // full hourly blocks: 555..855
+  if (minsNow >= 930) upTo = 915;          // 15:15→15:30 stub once the session is over
+  if (upTo < 555) return;
+  const from = last60FlushBucket == null ? 555 : last60FlushBucket + 60;
+  if (from > upTo) return;
+  const buckets = [];
+  for (let b = from; b <= upTo; b += 60) buckets.push(b);
+
+  // same "last minute of the block" ts convention as ws_15min (stub ends 15:29)
+  const tsOf = (b) => {
+    const d = new Date(ist);
+    const end = Math.min(b + 59, 929);
+    d.setUTCHours(Math.floor(end / 60), end % 60, 0, 0);
+    return d.toISOString().replace('Z', '+05:30');
+  };
+  const bMsOf = {};
+  for (const b of buckets) bMsOf[b] = new Date(tsOf(b)).getTime();
+
+  const tokens = [], opens = [], highs = [], lows = [], closes = [], vols = [], tss = [];
+  const done = [];   // [token, bucketStart, close, tsMs] — cleared only after the DB write succeeds
+
+  for (const s of STOCKS) {
+    const tk = String(s.token);
+    const bm = candle60.get(tk);
+    let prevClose = last60Close.get(tk)?.close ?? null;
+
+    for (const b of buckets) {
+      if (bMsOf[b] <= (last60StoredTs.get(tk) ?? 0)) continue;   // already stored (restart guard)
+      const cd = bm && bm.get(b);
+      let o, h, l, c, vol;
+      if (cd) {
+        o = cd.o; h = cd.h; l = cd.l; c = cd.c;
+        vol = Math.max(0, (cd.vCum || cd.vBase) - cd.vBase);
+      } else {
+        // no ticks in this block (WS gap) -> flat candle at last known price
+        const ref = prevClose ?? getCachedLTP(tk) ?? bsCache.get(tk)?.ltp ?? null;
+        if (!(ref > 0)) continue;
+        o = h = l = c = ref; vol = 0;
+      }
+      if (!(o > 0) || !(c > 0)) continue;
+
+      tokens.push(tk);
+      opens.push(o);
+      highs.push(Math.max(o, h, l, c));
+      lows.push(Math.min(o, h, l, c));
+      closes.push(c);
+      vols.push(vol);
+      tss.push(tsOf(b));
+      done.push([tk, b, c, bMsOf[b]]);
+      prevClose = c;
+    }
+  }
+
+  if (!tokens.length) return;
+
+  try {
+    await db.query(
+      `UPDATE strategy_bs_snapshot AS s
+       SET ws_60min_open   = COALESCE(s.ws_60min_open,   ARRAY[]::numeric[]) || v.o,
+           ws_60min_high   = COALESCE(s.ws_60min_high,   ARRAY[]::numeric[]) || v.h,
+           ws_60min_low    = COALESCE(s.ws_60min_low,    ARRAY[]::numeric[]) || v.l,
+           ws_60min_close  = COALESCE(s.ws_60min_close,  ARRAY[]::numeric[]) || v.c,
+           ws_60min_ts     = COALESCE(s.ws_60min_ts,     ARRAY[]::timestamptz[]) || v.t,
+           ws_60min_volume = COALESCE(s.ws_60min_volume, ARRAY[]::numeric[]) || v.vol
+       FROM unnest($1::text[], $2::numeric[], $3::numeric[], $4::numeric[], $5::numeric[], $6::timestamptz[], $7::numeric[])
+       AS v(token, o, h, l, c, t, vol)
+       WHERE s.date = $8 AND s.token = v.token AND s.strategy_id = 'momentum'`,
+      [tokens, opens, highs, lows, closes, tss, vols, date]
+    );
+
+    console.log(`🕒 WS 60-min close saved: ${tokens.length} rows @ ${buckets.map(b => tsOf(b).slice(11, 16)).join(',')}`);
+
+    // advance + clear ONLY after a successful write (a DB failure retries next minute)
+    last60FlushBucket = upTo;
+    for (const [tk, b, c, ms] of done) {
+      const bm = candle60.get(tk);
+      if (bm) bm.delete(b);
+      last60Close.set(tk, { min: b, close: c });
+      if (ms > (last60StoredTs.get(tk) ?? 0)) last60StoredTs.set(tk, ms);
+    }
+  } catch (e) {
+    console.error('WS 60-min flush failed:', e.message);
+  }
+}
+
 setInterval(() => {
    
   const ist = getIST();
@@ -801,6 +953,7 @@ setInterval(() => {
      is observed). flush15MinClose writes only blocks that actually completed
      since its last run, so a missed roll can no longer drop or merge a candle. */
   flush15MinClose(date).catch(() => {});
+  flush60MinClose(date).catch(() => {});
 }, 1000);
 
 /* ============================================================
@@ -940,6 +1093,142 @@ function scheduleFirst15Fetch() {
 
 // engines/ORB read the authoritative first candle synchronously (same app.* pattern as isDynToken)
 app.getFirst15 = (t) => first15Cache.get(String(t)) ?? null;
+
+/* ============================================================
+   SECTION 4.65b — FIRST 1-HOUR CANDLE VIA getQuote (09:15→10:15)
+   ------------------------------------------------------------
+   Same trick as first15: at 10:15 the FULL-mode quote's day-so-far
+   OHLC + cumulative volume IS the 09:15→10:15 candle, because it is
+   the first hour of the session — no WS ticks, no candle API.
+   Stored in dedicated first60_* columns so source is never ambiguous.
+   Window guard 10:15–10:18 refuses late runs: after that the quote
+   H/L/V spans more than the first hour and would poison the candle.
+   first60_ts = the candle's CLOSE boundary (10:15), matching the q15
+   slot labelling; first15_ts keeps its own start-time convention.
+   ============================================================ */
+
+const first60Cache = new Map(); // token -> { o, h, l, c, v, ts, fetchedAt }
+
+async function ensureFirst60Columns() {
+  try {
+    await db.query(`ALTER TABLE strategy_bs_snapshot
+      ADD COLUMN IF NOT EXISTS first60_open       numeric,
+      ADD COLUMN IF NOT EXISTS first60_high       numeric,
+      ADD COLUMN IF NOT EXISTS first60_low        numeric,
+      ADD COLUMN IF NOT EXISTS first60_close      numeric,
+      ADD COLUMN IF NOT EXISTS first60_volume     numeric,
+      ADD COLUMN IF NOT EXISTS first60_ts         timestamptz,
+      ADD COLUMN IF NOT EXISTS first60_fetched_at timestamptz`);
+    console.log('🧱 first60_* columns ready');
+  } catch (e) { console.error('first60 columns ensure failed:', e.message); }
+}
+
+async function fetchFirst60Candle({ silent = false, allowLate = false } = {}) {
+  const ist = getIST();
+  if (!isTradingDay(ist)) { if (!silent) console.log('🕘 first60: non-trading day — skip'); return 0; }
+
+  const p = getScreenerPhase();
+  if (p.phase !== 'ready') { if (!silent) console.log('🕘 first60: phase not ready — skip'); return 0; }
+
+  const secs = ist.getUTCHours() * 3600 + ist.getUTCMinutes() * 60 + ist.getUTCSeconds();
+  const winStart = 10 * 3600 + 15 * 60, winEnd = 10 * 3600 + 18 * 60;
+  if (!allowLate && (secs < winStart || secs > winEnd)) {
+    if (!silent) console.warn('🕘 first60: outside 10:15–10:18 window — refusing (quote H/L/V would span more than the first hour). Pass allowLate:true to force.');
+    return 0;
+  }
+
+  const date = p.date;
+  const candleTs = `${date}T10:15:00.000+05:30`;
+  const fetchedAt = new Date();
+
+  const quotes = await fetchQuotesForTokens(FIRST15_TOKENS); // same universe as first15
+  if (!quotes || !quotes.length) { console.error('🕘 first60: quote API returned 0 — nothing saved'); return 0; }
+
+  const tokens = [], syms = [], os = [], hs = [], ls = [], cs = [], vs = [];
+  for (const q of quotes) {
+    const tk = String(q.token);
+    const o = +q.open, h = +q.high, l = +q.low, c = +q.ltp, v = +q.volume || 0;
+    if (!(o > 0) || !(h > 0) || !(l > 0) || !(c > 0) || h < l) continue; // halted / no trades yet
+
+    first60Cache.set(tk, { o, h, l, c, v, ts: candleTs, fetchedAt });
+    tokens.push(tk);
+    syms.push(SYM_BY_TOKEN[tk] || INDEX_SYMS[tk] || '?');
+    os.push(o); hs.push(h); ls.push(l); cs.push(c); vs.push(v);
+  }
+  if (!tokens.length) { console.error('🕘 first60: no valid quotes — nothing saved'); return 0; }
+
+  try {
+    await db.query(
+      `INSERT INTO strategy_bs_snapshot AS s (
+           date, sym, token, strategy_id,
+           first60_open, first60_high, first60_low, first60_close, first60_volume,
+           first60_ts, first60_fetched_at
+         )
+       SELECT $1, v.sym, v.token, 'momentum',
+              v.o, v.h, v.l, v.c, v.vol, $9::timestamptz, $10::timestamptz
+       FROM unnest(
+         $2::text[], $3::text[], $4::numeric[], $5::numeric[],
+         $6::numeric[], $7::numeric[], $8::numeric[]
+       ) AS v(token, sym, o, h, l, c, vol)
+       ON CONFLICT (date, token, strategy_id) DO UPDATE SET
+         first60_open       = EXCLUDED.first60_open,
+         first60_high       = EXCLUDED.first60_high,
+         first60_low        = EXCLUDED.first60_low,
+         first60_close      = EXCLUDED.first60_close,
+         first60_volume     = EXCLUDED.first60_volume,
+         first60_ts         = EXCLUDED.first60_ts,
+         first60_fetched_at = EXCLUDED.first60_fetched_at`,
+      [date, tokens, syms, os, hs, ls, cs, vs, candleTs, fetchedAt]
+    );
+    const driftSec = Math.round((getIST().getTime() - Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate(), 10, 15, 0)) / 1000);
+    console.log(`🕘 first60 snapshot saved: ${tokens.length}/${FIRST15_TOKENS.length} tokens (${driftSec}s past 10:15 IST)`);
+  } catch (e) {
+    console.error('🕘 first60 DB save failed:', e.message);
+    return 0;
+  }
+  return tokens.length;
+}
+
+/* boot/restart recovery — restore today's snapshot from DB (quote values are
+   no longer the first hour after 10:18, so we NEVER re-fetch late) */
+async function loadFirst60FromDB(date) {
+  try {
+    const { rows } = await db.query(
+      `SELECT token, first60_open, first60_high, first60_low, first60_close,
+              first60_volume, first60_ts, first60_fetched_at
+       FROM strategy_bs_snapshot
+       WHERE date=$1 AND strategy_id='momentum' AND first60_close IS NOT NULL`,
+      [date]
+    );
+    first60Cache.clear();
+    for (const r of rows) {
+      first60Cache.set(String(r.token), {
+        o: +r.first60_open, h: +r.first60_high, l: +r.first60_low,
+        c: +r.first60_close, v: +r.first60_volume || 0,
+        ts: r.first60_ts, fetchedAt: r.first60_fetched_at, fromDb: true
+      });
+    }
+    if (rows.length) console.log(`🕘 first60 restored from DB: ${rows.length} tokens (${date})`);
+    return rows.length;
+  } catch (e) { console.error('first60 DB restore failed:', e.message); return 0; }
+}
+
+function scheduleFirst60Fetch() {
+  const ms = msUntil(10, 15) + 1500; // fire ~10:15:01.5 IST
+  console.log(`⏰ Next first-1-hour quote snapshot in ${Math.round(ms / 60000)} min`);
+  setTimeout(async () => {
+    let n = 0;
+    try { n = await fetchFirst60Candle(); } catch (e) { console.error('first60 snapshot failed:', e.message); }
+    if (!n && isTradingDay(getIST())) { // one retry for session/rate hiccups (stays inside 10:15–10:18 guard; refuses after it)
+      console.warn('🕘 first60: retrying in 60s…');
+      setTimeout(() => fetchFirst60Candle({ silent: true })
+        .catch(e => console.error('first60 retry failed:', e.message)), 60000);
+    }
+    scheduleFirst60Fetch();
+  }, ms);
+}
+
+app.getFirst60 = (t) => first60Cache.get(String(t)) ?? null;
 
 /* ============================================================
    SECTION 4.66 — QUOTE-GRADE 15-MIN BOUNDARY CLOSES (q15_*)
@@ -1175,6 +1464,33 @@ function handleTick(token, ltp, tickMs, extra) {
       const ev = extra && Number.isFinite(extra.volume) && extra.volume > 0 ? extra.volume : v0;
       cd = { o: seed, h: Math.max(seed, ltp), l: Math.min(seed, ltp), c: ltp, vBase: v0, vCum: ev };
       bm.set(b15, cd);
+    }
+    if (ltp > cd.h) cd.h = ltp;
+    if (ltp < cd.l) cd.l = ltp;
+    cd.c = ltp;
+    if (extra && Number.isFinite(extra.volume) && extra.volume > 0) cd.vCum = extra.volume;
+  }
+
+  /* 60-min OHLC — same bucketing/seed logic as the 15-min block above:
+     block OPEN seeded from the last known price at the hour boundary,
+     never from this tick; last block 15:15→15:30 is a 15-min stub. */
+  const b60 = bucket60Start();
+  if (b60 != null) {
+    let bm = candle60.get(tk);
+    if (!bm) { bm = new Map(); candle60.set(tk, bm); }
+    let cd = bm.get(b60);
+    if (!cd) {
+      let seed = null;
+      if (b60 === 555) seed = ltp;
+      else {
+        let bestK = -1;
+        for (const [k, v] of bm) if (k < b60 && k > bestK) { bestK = k; seed = v.c; }
+        if (seed == null) seed = last60Close.get(tk)?.close ?? getCachedLTP(tk) ?? ltp;
+      }
+      const v0 = lastWsVolume.get(tk) ?? bsCache.get(tk)?.volume ?? 0;
+      const ev = extra && Number.isFinite(extra.volume) && extra.volume > 0 ? extra.volume : v0;
+      cd = { o: seed, h: Math.max(seed, ltp), l: Math.min(seed, ltp), c: ltp, vBase: v0, vCum: ev };
+      bm.set(b60, cd);
     }
     if (ltp > cd.h) cd.h = ltp;
     if (ltp < cd.l) cd.l = ltp;
@@ -1788,6 +2104,14 @@ app.post('/api/admin/force-first15', auth, adminOnly, async (req, res) => {
     const saved = await fetchFirst15Candle({ allowLate: !!req.body?.allowLate });
     const p = getScreenerPhase();
     res.json({ ok: true, saved, cached: first15Cache.size, date: p.date });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/admin/force-first60', auth, adminOnly, async (req, res) => {
+  try {
+    const saved = await fetchFirst60Candle({ allowLate: !!req.body?.allowLate });
+    const p = getScreenerPhase();
+    res.json({ ok: true, saved, cached: first60Cache.size, date: p.date });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -3067,12 +3391,14 @@ app.listen(PORT, async () => {
 
   await loadHolidaysFromDB();
   await ensureFirst15Columns();
+  await ensureFirst60Columns();
   await loadPrevCloseFromDB();
   await loadAvgVolumeFromDB(); 
   await loadLastEodVolumeFromDB();
   await loadBSCacheFromDB();
   await loadBSMinuteArrays(getIST().toISOString().split('T')[0]);
   await loadFirst15FromDB(getIST().toISOString().split('T')[0]);
+  await loadFirst60FromDB(getIST().toISOString().split('T')[0]);
   await ensureQ15Columns(Q15_DEPS);
   await loadQ15FromDB(Q15_DEPS, getIST().toISOString().split('T')[0]);
 
@@ -3170,6 +3496,7 @@ app.listen(PORT, async () => {
 
   scheduleDailyHLC();
   scheduleFirst15Fetch();
+  scheduleFirst60Fetch();
   startQ15Scheduler(Q15_DEPS);   // 🕘 q15: getQuote boundary closes @09:45…15:30 (shrinking pool)
   scheduleBSAutoFetch();
   scheduleMorningPreload();

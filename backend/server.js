@@ -72,6 +72,7 @@ import {
   ensureQ15Columns, loadQ15FromDB, getQ15,
   startQ15Scheduler, registerQ15Routes
 } from './quote15.js';
+import { registerHourly60Routes } from './hourly60.js';  // 🕛 1-hour ws_60min_* REST backfill (own lock 7455)
 import { ensureTradeModeColumn, registerTradeModeRoutes, getTradeMode } from './tradeMode.js';
 import { generateAIPlan } from './aiAnalyzer.js';
 import { registerRealSectors } from './realSectors.js';   // REAL sector data (TV scan + broker-WS LTP)
@@ -3355,6 +3356,23 @@ registerWatchlistRoutes(app, { db, auth });// <-- ADD THIS related to watclist
 registerIntradayRoutes(app, db, auth);
 // 🕘 q15 boundary-close admin routes: POST /api/admin/force-q15, GET /api/admin/q15-status
 registerQ15Routes(app, Q15_DEPS);
+
+// 🕛 1-hour backfill admin routes: POST /api/admin/fetch-hist60, GET /api/admin/fetch-hist60-progress
+// (closures so hist15Running/historicalRunning are read fresh — never touches ws_15min_*, q15_* or first15_*)
+registerHourly60Routes(app, {
+  db,
+  STOCKS,
+  fetchAngelInterval,
+  isSessionError,
+  isRateError,
+  getSessionStatusREST,
+  loginREST,
+  forceRelogin: forceReloginREST,
+  getHistoricalRunning: () => historicalRunning,
+  getHist15Running: () => hist15Running,
+  auth,
+  adminOnly
+});
 
 // v9: ONE trade-mode system for the whole platform (LIVE toggle).
 ensureTradeModeColumn(db);

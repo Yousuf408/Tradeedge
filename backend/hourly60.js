@@ -19,16 +19,17 @@
      the stored arrays (existing ts wins) and written back in ts ASCENDING
      order — idempotent UPSERT per (date, token, strategy_id). Coexists
      with live flush60MinClose(): pre-15:35 today is left to WS untouched.
-   - Fetches true OHLCV: tries ONE_HOUR; if Angel refuses, merges
-     FIFTEEN_MINUTE 4→1 (exact); if the 15:15→15:30 stub is absent from
-     the ONE_HOUR reply, derives it from 15-min rows (5-min last resort).
+   - SOURCE = ONE_HOUR ONLY. No fallback to any other interval, no stub
+     derivation: if Angel refuses ONE_HOUR for a stock, that stock is marked
+     failed (retried once at run end) — 15-min/5-min data NEVER enters ws_60min_*.
+     A stored day counts complete when all 6 FULL hour blocks are present
+     (10:14…15:14); the 7th 15:15→15:30 stub slot is optional for backfill
+     (live WS appends it after 15:30) and is preserved if already stored.
    - Safety: session error → re-login → 30s → retry → 120s → last retry → stop;
      rate error → 60s → 1 retry → stop; leftovers resume next press
    - SPEED: every Angel call shares one global pacer (≥450ms gap ≈ 2.2 req/s,
      inside Angel's 3 req/s limit) instead of the old blind 1500ms/stock sleep
-     → full universe ~3-4× faster. Optional body { merge15:true } = skip
-     ONE_HOUR and use ONE FIFTEEN_MINUTE call per stock (exact 4→1 merge,
-     stub included) — fastest predictable path: exactly 1 call/stock.
+     → full universe ~3-4× faster; exactly ONE ONE_HOUR call per stock.
    - END-OF-RUN: re-checks stored MAX(ws_60min_ts)/coverage from the DB,
      retries ONLY failed/missing stocks (from their first missing day) once,
      then logs ok/skip/fail. Final cross-check: first60_close (getQuote
@@ -44,8 +45,7 @@ export const isHist60Running = () => hist60Running;
 
 /* ---- Angel REST pacer: Angel's historical-candle endpoint is capped at
    3 requests/sec per API key. Instead of a blind 1500ms sleep per stock
-   (old 15-min flow → ~0.5 req/s), EVERY fetch (main + stub + fallback)
-   shares this pacer: >= 450ms between call starts ≈ 2.2 req/s — fastest
+   (old 15-min flow → ~0.5 req/s), EVERY fetch shares this pacer: >= 450ms between call starts ≈ 2.2 req/s — fastest
    safe throughput. 429 safety handling is unchanged. ---- */
 let lastFetchAt60 = 0;
 const FETCH_SPACING_MS60 = 450;
@@ -56,10 +56,6 @@ async function fetch60(D, token, interval, daysBack) {
   return D.fetchAngelInterval(token, interval, daysBack);
 }
 
-/* body.merge15 = true → skip ONE_HOUR, always ONE FIFTEEN_MINUTE call per
-   stock (exact 4→1 merge, 15:15 stub included) — guaranteed 1 API call/stock. */
-let merge15Mode = false;
-
 /* ---------- ts = LAST minute of the block (same as flush60MinClose) ----------
    09:15 block → 10:14 … 14:15 block → 15:14, stub 15:15 block → 15:29.          */
 function tsEndOfBucket60(date, b) {
@@ -69,9 +65,8 @@ function tsEndOfBucket60(date, b) {
   return `${date}T${hh}:${mm}:00.000+05:30`;
 }
 
-/* ---------- group raw Angel candles into hourly buckets (IST, true OHLCV) ----------
-   Works for ONE_HOUR rows as-is, FIFTEEN_MINUTE rows (4 merge into 1) and even
-   FIVE_MINUTE rows (12 merge into 1). Angel stamps candles at their START time.   */
+/* ---------- group raw Angel ONE_HOUR candles into hourly buckets (IST, true OHLCV)
+   Angel stamps candles at their START time (09:15 … 14:15, +15:15 stub if sent). */
 function group60OHLCV(raw) {
   const byDate = {};
   for (const b of raw) {
@@ -93,35 +88,6 @@ function group60OHLCV(raw) {
     out[date] = Object.keys(byDate[date]).map(Number).sort((a, b) => a - b).map(k => {
       const x = byDate[date][k];
       return { o: x.o, h: x.h, l: x.l, c: x.c, v: x.v, mins: k, ts: tsEndOfBucket60(date, k) };
-    });
-  }
-  return out;
-}
-
-/* ---------- group raw Angel candles into 15-min buckets (from fifteen.js) ----------
-   Used ONLY to derive the 15:15→15:30 stub when the ONE_HOUR reply lacks it.
-   Works for FIFTEEN_MINUTE rows as-is AND FIVE_MINUTE rows (3 merge into 1).     */
-function group15OHLCV60(raw) {
-  const byDate = {};
-  for (const b of raw) {
-    const ms = typeof b[0] === 'number' ? b[0] : new Date(b[0]).getTime();
-    if (!Number.isFinite(ms)) continue;
-    const d = new Date(ms + 5.5 * 3600 * 1000);
-    const date = d.toISOString().slice(0, 10);
-    const mins = d.getUTCHours() * 60 + d.getUTCMinutes();
-    if (mins < 555 || mins > 929) continue;                 // market window only
-    const bucket = mins - ((mins - 555) % 15);              // 9:15, 9:30, 9:45 ...
-    byDate[date] = byDate[date] || {};
-    const cur = byDate[date][bucket];
-    const o = +b[1], h = +b[2], l = +b[3], c = +b[4], v = +b[5] || 0;
-    if (!cur) byDate[date][bucket] = { o, h, l, c, v };
-    else { cur.h = Math.max(cur.h, h); cur.l = Math.min(cur.l, l); cur.c = c; cur.v += v; }
-  }
-  const out = {};
-  for (const date of Object.keys(byDate)) {
-    out[date] = Object.keys(byDate[date]).map(Number).sort((a, b) => a - b).map(k => {
-      const x = byDate[date][k];
-      return { o: x.o, h: x.h, l: x.l, c: x.c, v: x.v, mins: k };
     });
   }
   return out;
@@ -149,8 +115,10 @@ async function expectedDays60(D, rangeStart, todayStr, istMins) {
 
 const isSess60 = (D, e) => D.isSessionError(e) || /invalid token/i.test(e?.message || '');
 
-/* ---------- DB truth per token: dates whose ws_60min_* holds ALL 7 slots
-   (7 distinct block-end minutes AND max ts >= that date's 15:29 IST) ---------- */
+/* ---------- DB truth per token: dates whose ws_60min_* holds ALL 6 FULL hour
+   blocks (10:14, 11:14, 12:14, 13:14, 14:14, 15:14 IST). The 7th 15:29 stub
+   slot is optional for backfill completeness (live WS appends it after 15:30)
+   and is preserved if already stored. ---------- */
 async function completeDates60(D, rangeStart) {
   const { rows } = await D.db.query(
     `SELECT token, array_agg(d ORDER BY d) AS dates FROM (
@@ -158,16 +126,17 @@ async function completeDates60(D, rangeStart) {
        FROM strategy_bs_snapshot, unnest(ws_60min_ts) AS t
        WHERE strategy_id='momentum' AND date >= $1 AND ws_60min_close IS NOT NULL
        GROUP BY token, date
-       HAVING count(DISTINCT to_char(t AT TIME ZONE 'Asia/Kolkata','HH24:MI')) >= 7
-          AND max(t) >= (date::timestamp AT TIME ZONE 'Asia/Kolkata') + interval '15 hours 29 minutes'
+       HAVING count(DISTINCT CASE WHEN to_char(t AT TIME ZONE 'Asia/Kolkata','HH24:MI')
+                IN ('10:14','11:14','12:14','13:14','14:14','15:14')
+                THEN to_char(t AT TIME ZONE 'Asia/Kolkata','HH24:MI') END) = 6
      ) q GROUP BY token`,
     [rangeStart]
   );
   return new Map(rows.map(r => [String(r.token), new Set(r.dates)]));
 }
 
-/* ---------- one stock: ONE_HOUR → 15-min merge fallback; derive missing stub;
-   merge into stored arrays per date (existing ts wins — NEVER overwritten) ---------- */
+/* ---------- one stock: ONE_HOUR ONLY (no fallback); merge into stored arrays
+   per date (existing good ts wins — NEVER overwritten) ---------- */
 async function backfill60OneStock(D, stock, daysKeep, missingFrom) {
   const token = String(stock.token);
   const ist = getIST60();
@@ -176,44 +145,16 @@ async function backfill60OneStock(D, stock, daysKeep, missingFrom) {
   const fromMs = new Date(missingFrom + 'T00:00:00Z').getTime() - 5.5 * 3600 * 1000;
   const calDays = Math.max(1, Math.ceil((ist.getTime() - fromMs) / 86400000));
 
-  let raw, raw15 = null;
-  if (merge15Mode) {
-    raw15 = await fetch60(D, token, 'FIFTEEN_MINUTE', calDays); // one call/stock: exact 4→1, stub included
-    raw = raw15;
-  } else {
-    try {
-      raw = await fetch60(D, token, 'ONE_HOUR', calDays);
-    } catch (e) {
-      if (D.isRateError(e) || isSess60(D, e)) throw e;         // never mask safety/session errors
-      console.log(`🕛 ${stock.sym}: ONE_HOUR unavailable → merging FIFTEEN_MINUTE 4→1 (exact OHLCV)`);
-      raw15 = await fetch60(D, token, 'FIFTEEN_MINUTE', calDays);
-      raw = raw15;
-    }
+  let raw;
+  try {
+    raw = await fetch60(D, token, 'ONE_HOUR', calDays);        // ONE_HOUR ONLY — no fallback by design
+  } catch (e) {
+    if (D.isRateError(e) || isSess60(D, e)) throw e;           // never mask safety/session errors
+    throw new Error(`ONE_HOUR refused (${e.message}) — no fallback, stock stays failed`);
   }
 
   const by60 = group60OHLCV(raw);
-
-  /* ---- derive the 15:15→15:30 stub when the reply has no 915 bucket ---- */
   const dates = Object.keys(by60).sort().filter(dt => dt >= missingFrom && dt <= todayStr);
-  const noStub = dates.filter(dt => (dt !== todayStr || nowMins >= 15 * 60 + 30) && !by60[dt].some(x => x.mins === 915));
-  if (noStub.length) {
-    if (!raw15) {
-      try {
-        raw15 = await fetch60(D, token, 'FIFTEEN_MINUTE', calDays);
-      } catch (e) {
-        if (D.isRateError(e) || isSess60(D, e)) throw e;
-        raw15 = await fetch60(D, token, 'FIVE_MINUTE', calDays); // exact 3→1 into 15-min
-      }
-    }
-    const by15 = group15OHLCV60(raw15);
-    for (const date of noStub) {
-      const s = (by15[date] || []).find(x => x.mins === 915);
-      if (s) {                                                 // stub = the 15:15 fifteen-min candle
-        by60[date] = [...by60[date], { o: s.o, h: s.h, l: s.l, c: s.c, v: s.v, mins: 915, ts: tsEndOfBucket60(date, 915) }];
-        by60[date].sort((a, b) => a.mins - b.mins);            // ts ASCENDING
-      }
-    }
-  }
 
   /* ---- merge + write, dates ASCENDING ---- */
   let saved = 0;
@@ -380,7 +321,6 @@ async function process60Fetch(D, body) {
   }
 
   const daysKeep = Math.min(Math.max(+body?.days || 22, 1), 60);
-  merge15Mode = body?.merge15 === true;
   const ist0 = getIST60();
   const todayStr = ist0.toISOString().slice(0, 10);
   const mins0 = ist0.getUTCHours() * 60 + ist0.getUTCMinutes();
@@ -410,7 +350,7 @@ async function process60Fetch(D, body) {
     hist60Progress.done = 0; hist60Progress.total = queue.length;
     hist60Progress.ok = 0; hist60Progress.skip = complete; hist60Progress.fail = 0;
     hist60Progress.current = '';
-    console.log(`🕛 60-min start: source=${merge15Mode ? 'FIFTEEN_MINUTE 4→1 merge (1 call/stock)' : 'ONE_HOUR (+15-min stub fallback)'} | pacer ≥450ms between calls (~2.2 req/s of Angel's 3/s limit)`);
+    console.log(`🕛 60-min start: source=ONE_HOUR ONLY (no fallback) | pacer ≥450ms between calls (~2.2 req/s of Angel's 3/s limit)`);
     console.log(`🕛 60-min resume check: ${complete} stocks already COMPLETE (0 API calls) | ${queue.length} to fetch (each from its first missing day, expected ${expected.length} days × 7 slots)`);
     if (!queue.length) {
       console.log('✅ 60-min: nothing to fetch — all stocks complete');

@@ -38,7 +38,7 @@
 
 let hist60Running = false;
 const hist60Failed = new Set();
-const hist60Progress = { running: false, done: 0, total: 0, current: '', ok: 0, skip: 0, fail: 0 };
+const hist60Progress = { running: false, done: 0, total: 0, current: '', ok: 0, skip: 0, fail: 0, lastError: '' };
 const sleep60 = ms => new Promise(r => setTimeout(r, ms));
 const getIST60 = () => new Date(Date.now() + 5.5 * 60 * 60 * 1000);
 export const isHist60Running = () => hist60Running;
@@ -307,16 +307,39 @@ async function process60Fetch(D, body) {
   let lockClient = null;
   try {
     lockClient = await D.db.connect();
-    const lk = await lockClient.query('SELECT pg_try_advisory_lock(7455) AS got');
+    let lk = await lockClient.query('SELECT pg_try_advisory_lock(7455) AS got');
     if (!lk.rows[0]?.got) {
-      lockClient.release(); lockClient = null;
-      hist60Running = false; hist60Progress.running = false;
-      console.log('🕛 60-min: another 60-min run holds the lock — skipping');
-      return;
+      let reason = 'advisory lock 7455 held by another session';
+      try {
+        const h = await lockClient.query(
+          `SELECT l.pid, a.state, EXTRACT(EPOCH FROM (now() - a.state_change))::int AS idle_s
+           FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+           WHERE l.locktype='advisory' AND l.classid=0 AND l.objid=7455
+             AND l.granted AND l.pid <> pg_backend_pid()`);
+        if (h.rows[0]) {
+          reason += ` (pid ${h.rows[0].pid}, ${h.rows[0].state}, idle ${h.rows[0].idle_s}s)`;
+          if (h.rows[0].idle_s > 600) {   // a live run queries the DB every few seconds; 10-min idle = dead holder
+            console.warn(`🕛 60-min: stale lock holder pid ${h.rows[0].pid} idle ${h.rows[0].idle_s}s — terminating`);
+            await lockClient.query('SELECT pg_terminate_backend($1)', [h.rows[0].pid]);
+            await sleep60(1000);
+            lk = await lockClient.query('SELECT pg_try_advisory_lock(7455) AS got');
+            if (lk.rows[0]?.got) reason = '';
+          }
+        }
+      } catch (e2) { reason += `; holder probe failed: ${e2.message}`; }
+      if (reason) {
+        lockClient.release(); lockClient = null;
+        hist60Running = false; hist60Progress.running = false;
+        hist60Progress.lastError = reason + ' — run skipped';
+        console.log('🕛 60-min: ' + hist60Progress.lastError);
+        return;
+      }
     }
   } catch (e) {
     try { if (lockClient) lockClient.release(); } catch {}
     hist60Running = false; hist60Progress.running = false;
+    hist60Progress.lastError = 'DB connect/lock failed: ' + e.message;
+    console.error('🕛 60-min DB connect/lock failed:', e.message);
     return;
   }
 
@@ -327,6 +350,7 @@ async function process60Fetch(D, body) {
   const rangeStart = new Date(ist0.getTime() - 66 * 86400000).toISOString().slice(0, 10);
 
   try {
+    hist60Progress.lastError = '';
     /* ---- DB cross-check: which stocks are complete, which day is each missing from
        (completeness is judged over the LAST daysKeep trading days only) ---- */
     const expected = (await expectedDays60(D, rangeStart, todayStr, mins0)).slice(-daysKeep);
@@ -397,6 +421,7 @@ async function process60Fetch(D, body) {
 
     await crossCheckFirst60(D, expected[0] || rangeStart);
   } catch (e) {
+    hist60Progress.lastError = 'fetch error: ' + e.message;
     console.error('60-min fetch error:', e);
   } finally {
     hist60Running = false;
@@ -423,6 +448,7 @@ export function registerHourly60Routes(app, D) {
       console.error('🛑 60-min background error:', e.message);
       hist60Running = false;
       hist60Progress.running = false;
+      hist60Progress.lastError = 'background error: ' + e.message;
     });
   });
 

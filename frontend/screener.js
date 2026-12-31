@@ -813,11 +813,15 @@ async function startHist60Fetch() {
         btn.textContent = `⏳ ${pr.current || ''} (${pr.done}/${pr.total})`;
       } else {
         clearInterval(poll);
-        const endedEarly = !pr.total && !pr.done && (Date.now() - startedAt < 120000);
+        const nothingToDo = !pr.total && !pr.done && (pr.skip > 0);
+        const endedEarly = !pr.total && !pr.done && !pr.skip && (Date.now() - startedAt < 120000);
         resetBtn(false);
-        if (endedEarly) {
+        if (nothingToDo) {
+          updateProgress(pr.skip, pr.skip);
+          showToast('✅ Already complete', `nothing to fetch — ${pr.skip} stocks DB-verified complete (ws_60min_*)`);
+        } else if (endedEarly) {
           updateProgress(0, 0);
-          showToast('⚠️ Ended immediately', 'ok=0 skip=0 fail=0 — backend aborted early (pm2 logs: "60-min fetch error"), e.g. missing ws_60min_* columns or DB/lock issue.');
+          showToast('⚠️ Ended immediately', pr.lastError || 'backend aborted early — pm2 logs: grep "60-min"');
         } else {
           updateProgress(pr.total || 1, pr.total || 1);
           showToast('🎉 1-hour History Done', `ok=${pr.ok ?? 0} · skip=${pr.skip ?? 0} · fail=${pr.fail ?? 0} — ws_60min_* updated`);

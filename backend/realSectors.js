@@ -8,11 +8,21 @@
 
    New source of truth:
      PRIMARY   : TradingView India scanner (same realtime feed tradingview.com
-                 shows). One scan returns EVERY liquid NSE stock with
-                 LTP, open, change% (vs prev close), change-from-open%,
-                 volume and RVOL(10d). Stocks are bucketed into YOUR 16
-                 sector names via their industry classification (table below,
-                 editable).
+                 shows). One scan returns EVERY NSE stock (close > 5, NO
+                 volume gate) with LTP, open, change% (vs prev close),
+                 change-from-open%, volume and RVOL(10d). Stocks are bucketed
+                 into YOUR 16 sector names via their industry classification
+                 (table below, editable).
+     MEMBERSHIP: frozen on the FIRST scan of every IST trading day and stored
+                 in .realSectors_membership.json. All later scans of the same
+                 day refresh PRICE/VOLUME ONLY for those symbols — nothing is
+                 added or dropped mid-day, so sector stock-counts stay flat
+                 from 9:15 to close (fixes IT 74 -> 125 creeping growth).
+                 Liquidity gate = 10-day AVERAGE volume (static, intraday-stable),
+                 not today's cumulative volume.
+     PERF      : sector headline % = official NSE sector index (CNXMEDIA, CNXIT,
+                 ...) from Yahoo, same number TradingView's index chart shows.
+                 sectors[] is sorted by it, so sectors[0] = today's best sector.
      FALLBACK  : last good snapshot on disk (.realSectors_snapshot.json) if
                  network/TV is down — page never shows stale/wrong mix.
      ENRICH    : "CANDLE SIZE <=9:30" (first 15-min candle) from Yahoo Finance
@@ -43,6 +53,12 @@ const TV_URL = 'https://scanner.tradingview.com/india/scan';
 const CACHE_TTL_LIVE = 7_000;      // market hours: refetch every 7s
 const CACHE_TTL_OFF  = 60_000;    // closed market: 1 min is plenty
 const SNAP_FILE = join(__dir, '.realSectors_snapshot.json');
+const MEMBER_FILE = join(__dir, '.realSectors_membership.json');
+const TV_PAGE = 2500;            // TV accepts 5000, 2500 keeps one request <1s
+const TV_MAX_ROWS = 20000;       // unfiltered NSE+MCX-equity scan is ~8.2k rows
+const MIN_FREEZE_ROWS = 1000;    // never freeze membership off a partial scan
+                                 // (gated liquid universe is ~1.8k, so keep this well below it;
+                                 //  real truncation is already caught by scanTV's completeness check)
 const UA = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', 'Content-Type': 'application/json' };
 
 /* TV industry -> YOUR sector names (keys of Angel_nifty500.json). Edit freely. */
@@ -131,10 +147,13 @@ async function tvPage(start) {
     columns: ['name', 'close', 'open', 'change', 'change_from_open', 'volume', 'relative_volume_10d_calc', 'industry'],
     filter: [
       { left: 'close', operation: 'greater', right: 5 },          // penny junk out
-      { left: 'volume', operation: 'greater', right: 50000 },     // liquid only
+      // STATIC liquidity gate: 10-day AVERAGE volume, not today's cumulative.
+      // Cumulative 'volume' grows all session (IT 74 -> 125 bug); the 10d avg
+      // is identical at 9:16 and 15:29, so membership never drifts intraday.
+      { left: 'average_volume_10d_calc', operation: 'greater', right: 50000 },
     ],
     sort: { sortBy: 'name', sortOrder: 'asc' },   // stable across pages (volume sort shifts mid-scan -> dupes)
-    range: [start, start + 1000],
+    range: [start, start + TV_PAGE],
     markets: ['india'],
   };
   const r = await fetch(TV_URL, { method: 'POST', headers: UA, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
@@ -144,11 +163,15 @@ async function tvPage(start) {
 
 async function scanTV() {
   const rows = [];
-  for (let start = 0; start < 8000; start += 1000) {
+  let complete = false;
+  for (let start = 0; start < TV_MAX_ROWS; start += TV_PAGE) {
     const page = await tvPage(start);
     rows.push(...page);
-    if (page.length < 1000) break;
+    if (page.length < TV_PAGE) { complete = true; break; }   // short page = end of universe
   }
+  // A truncated scan must NEVER become the day's frozen roster: it would silently
+  // drop the tail of the universe (TV sorts by name -> whole letter ranges lost).
+  if (!complete) throw new Error('TV scan truncated at ' + TV_MAX_ROWS + ' rows');
   if (!rows.length) throw new Error('TV empty scan');
   const seen = new Map();                     // safety dedupe: keep highest-volume row per symbol
   for (const r of rows) {
@@ -159,6 +182,69 @@ async function scanTV() {
     if (!prev || (r.d[5] || 0) > (prev.d[5] || 0)) seen.set(key, r);
   }
   return [...seen.values()];
+}
+
+/* ------------------------------------------------ DAILY MEMBERSHIP FREEZE
+   Option B (2026-12-31). TV's "volume" column is the day's cumulative running
+   total, so membership derived from a live scan used to creep up through the
+   session (IT 74 -> 125, ENERGY 18 -> 25). The roster is now captured ONCE on
+   the first scan of an IST trading day and persisted; every later scan only
+   refreshes the numbers for those same symbols. New listings, re-classified
+   industries and transient TV gaps take effect the NEXT trading day, so the
+   sector counts stay flat 9:15 -> 15:30 and survive a mid-day restart.
+   Delete .realSectors_membership.json to force a re-freeze today. */
+let FROZEN = null;                       // { date, at, rows: Map<key, row> }
+let FROZEN_STAT = { added: 0, carried: 0 };
+
+const istDay = () => getIST().toISOString().slice(0, 10);
+const symKey = sym => String(sym).replace(/_/g, '&');
+const admissible = r => !!(r && r.d && r.d[0] && r.d[1] != null && r.d[7] && !SKIP_INDUSTRIES.has(r.d[7]));
+
+function saveFreeze() {
+  try {
+    writeFileSync(MEMBER_FILE + '.tmp', JSON.stringify({ date: FROZEN.date, at: FROZEN.at, rows: [...FROZEN.rows.values()] }));
+    renameSync(MEMBER_FILE + '.tmp', MEMBER_FILE);
+  } catch (e) { console.error('[realSectors] membership save fail:', e.message); }
+}
+
+function loadFreeze(day) {
+  try {
+    if (!existsSync(MEMBER_FILE)) return null;
+    const s = JSON.parse(readFileSync(MEMBER_FILE, 'utf8'));
+    if (s.date !== day || !Array.isArray(s.rows) || s.rows.length < MIN_FREEZE_ROWS) return null;
+    const rows = new Map();
+    for (const r of s.rows) { const k = symKey(r.d && r.d[0]); if (k) rows.set(k, r); }
+    return { date: s.date, at: s.at || null, rows };
+  } catch { return null; }
+}
+
+function freezeRoster(liveRows) {
+  const day = istDay();
+  if (!FROZEN || FROZEN.date !== day) {
+    FROZEN = loadFreeze(day);
+    if (!FROZEN) {
+      const rows = new Map();
+      for (const r of liveRows) { const k = symKey(r.d && r.d[0]); if (k && admissible(r)) rows.set(k, r); }
+      if (rows.size < MIN_FREEZE_ROWS) throw new Error('TV scan too small to freeze (' + rows.size + ' rows)');
+      FROZEN = { date: day, at: new Date().toISOString(), rows };
+      FROZEN_STAT = { added: 0, carried: 0 };
+      saveFreeze();
+      STATUS.membershipDate = day; STATUS.membershipAt = FROZEN.at; STATUS.membershipSize = rows.size;
+      console.log(`[realSectors] membership FROZEN for ${day}: ${rows.size} symbols`);
+      return [...rows.values()];
+    }
+  }
+  // Roster is locked: update the known symbols, ignore newcomers, carry absent ones.
+  let seen = 0, added = 0;
+  for (const r of liveRows) {
+    const k = symKey(r.d && r.d[0]);
+    if (!FROZEN.rows.has(k)) { if (admissible(r)) added++; continue; }
+    if (admissible(r)) { FROZEN.rows.set(k, r); seen++; }   // bad row -> keep yesterday's snapshot
+  }
+  FROZEN_STAT = { added, carried: FROZEN.rows.size - seen };
+  STATUS.membershipDate = FROZEN.date; STATUS.membershipAt = FROZEN.at; STATUS.membershipSize = FROZEN.rows.size;
+  STATUS.membershipNew = added; STATUS.membershipCarried = FROZEN_STAT.carried;
+  return [...FROZEN.rows.values()];
 }
 
 function buildSectors(rows) {
@@ -197,7 +283,9 @@ function buildSectors(rows) {
 
 /* --------------------------------------------------- cache + snapshot I/O */
 let CACHE = { ts: 0, sectors: null, source: null };
-let STATUS = { tvOk: null, tvErr: null, snapDate: null, orbSyms: 0, lastBuild: null };
+let STATUS = { tvOk: null, tvErr: null, snapDate: null, orbSyms: 0, lastBuild: null,
+               membershipDate: null, membershipAt: null, membershipSize: 0, membershipNew: 0, membershipCarried: 0,
+               idxOk: 0, idxErr: 0 };
 
 function saveSnap(sectors) {
   try {
@@ -222,7 +310,8 @@ async function getSectors() {
   const ttl = marketOpen() ? CACHE_TTL_LIVE : CACHE_TTL_OFF;
   if (CACHE.sectors && Date.now() - CACHE.ts < ttl) return CACHE;
   try {
-    const sectors = buildSectors(await scanTV());
+    const [rows, idx] = await Promise.all([scanTV(), fetchSectorIndices()]);
+    const sectors = applyIndices(buildSectors(freezeRoster(rows)), idx);
     CACHE = { ts: Date.now(), sectors, source: 'tradingview-live' };
     STATUS.tvOk = new Date().toISOString(); STATUS.tvErr = null; STATUS.lastBuild = STATUS.tvOk;
     saveSnap(sectors);
@@ -230,7 +319,7 @@ async function getSectors() {
   } catch (e) {
     STATUS.tvErr = e.message;
     const snap = loadSnap();
-    if (snap) CACHE = { ts: Date.now(), sectors: snap, source: 'snapshot:' + (STATUS.snapDate || '?') };
+    if (snap) CACHE = { ts: Date.now(), sectors: applyIndices(snap, IDX_CACHE.map), source: 'snapshot:' + (STATUS.snapDate || '?') };
     else if (!CACHE.sectors) throw e;
   }
   return CACHE;
@@ -271,6 +360,66 @@ function queueOrbWarm(sectors) {
 }
 const ORB_TS = {};
 
+/* ------------------------- official NSE sector indices (Yahoo Finance) ----
+   Sector ka headline performance NSE ke OFFICIAL sector index se aata hai
+   (CNXMEDIA, CNXIT, ...) — bilkul wahi number jo TradingView ka index chart
+   dikhata hai. Constituents ka equal-weight average headline NAHI ban sakta:
+   wo illiquid small-caps se distort hota hai (31-Dec: MEDIA avg +1.22% vs
+   official +0.23%; PHARMA me sign tak ulta, avg +1.14% vs official -1.05%).
+   Sirf MISC ka koi official index nahi — uska indexPct = null aur ranking
+   computed avgPrevPct se hoti hai. */
+const SECTOR_INDEX = {
+  BANK: '^NSEBANK', FINANCIAL: '^CNXFIN', IT: '^CNXIT', PHARMA: '^CNXPHARMA',
+  AUTO: '^CNXAUTO', FMCG: '^CNXFMCG', METAL: '^CNXMETAL', ENERGY: '^CNXENERGY',
+  REALTY: '^CNXREALTY', INFRA: '^CNXINFRA', MEDIA: '^CNXMEDIA', SERVICES: '^CNXSERVICE',
+  // NSE ke naye indices Yahoo pe naye .NS ticker me hain; CAPITAL_GOODS/POWER ke
+  // liye NSE ticker Yahoo pe nahi milta, isliye wahan BSE ka official index use
+  // hota hai (S&P BSE Capital Goods / S&P BSE Power). Sirf MISC index-less hai.
+  CHEMICAL: 'NIFTY_CHEMICALS.NS', CAPITAL_GOODS: 'BSE-CG.BO', POWER: 'BSE-POWER.BO',
+};
+const IDX_TTL = 30_000;
+let IDX_CACHE = { ts: 0, map: {} };
+const rankKey = s => (s.indexPct ?? s.avgPrevPct ?? -999);   // official index first, else computed
+
+async function fetchIndex(sym) {
+  // NOTE: meta.chartPreviousClose is RANGE-DEPENDENT (with range=5d it returns the
+  // close *before the window*, e.g. METAL showed -0.99% instead of +2.15%). So the
+  // daily change is computed from the candle closes: last bar vs previous bar.
+  // A few index symbols return a single bar; for those chartPreviousClose IS the
+  // true prior close, so it is the fallback (verified: MEDIA +0.23% = TV chart).
+  const u = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=1mo`;
+  const r = await fetch(u, { headers: { 'User-Agent': UA['User-Agent'] }, signal: AbortSignal.timeout(10000) });
+  if (!r.ok) throw new Error('yahoo ' + r.status);
+  const res = (await r.json()).chart?.result?.[0];
+  const m = res?.meta, closes = (res?.indicators?.quote?.[0]?.close || []).filter(c => c != null);
+  const ltp = m?.regularMarketPrice ?? closes[closes.length - 1];
+  const prev = closes.length > 1 ? closes[closes.length - 2] : m?.chartPreviousClose;
+  if (ltp == null || !prev) throw new Error('yahoo meta');
+  return { name: m.shortName || m.longName || sym, ltp: +ltp,
+           pct: +(((ltp / prev) - 1) * 100).toFixed(2) };
+}
+async function fetchSectorIndices() {
+  if (Object.keys(IDX_CACHE.map).length && Date.now() - IDX_CACHE.ts < IDX_TTL) return IDX_CACHE.map;
+  const out = {};
+  await Promise.all(Object.entries(SECTOR_INDEX).map(async ([sector, sym]) => {
+    try { out[sector] = await fetchIndex(sym); } catch { /* indexPct null rahega */ }
+  }));
+  if (Object.keys(out).length) IDX_CACHE = { ts: Date.now(), map: out };
+  STATUS.idxOk = Object.keys(out).length;
+  STATUS.idxErr = Object.keys(SECTOR_INDEX).length - Object.keys(out).length;
+  return Object.keys(out).length ? out : IDX_CACHE.map;
+}
+function applyIndices(sectors, idx) {
+  for (const s of sectors) {
+    const i = idx[s.sector];
+    s.indexName = i ? i.name : null;
+    s.indexLtp  = i ? i.ltp  : null;
+    s.indexPct  = i ? i.pct  : null;
+  }
+  sectors.sort((a, b) => rankKey(b) - rankKey(a));   // sectors[0] = aaj ka best performer
+  return sectors;
+}
+
 /* --------------------------------------------------------------------------
    LIVE LTP OVERLAY — TradingView ka NSE cash feed 15-min delayed hota hai,
    isliye price (LTP) aapke apne broker WebSocket (Angel) ke tick se overlay
@@ -301,7 +450,7 @@ function overlayLive(sectors, hooks) {
     s.avgPrevPct = np ? +(sp / np).toFixed(2) : null;
     s.stocks.sort((a, b) => (b.openPct ?? -999) - (a.openPct ?? -999));
   }
-  sectors.sort((a, b) => (b.avgOpenPct ?? -999) - (a.avgOpenPct ?? -999));
+  sectors.sort((a, b) => rankKey(b) - rankKey(a));
   return { sectors, priceSource: hit ? 'broker-ws realtime (' + hit + ' live ticks)' : 'tradingview (15-min delayed, broker WS off)' };
 }
 
@@ -324,7 +473,7 @@ async function realSectorsHandler(req, res) {
         ok: true, source: c.source, marketOpen: marketOpen(),
         priceSource: HOOKS ? 'broker-ws overlay active' : 'tradingview only (15-min delayed)',
         cacheAgeMs: c.ts ? Date.now() - c.ts : null,
-        sectors: (c.sectors || []).map(s => ({ sector: s.sector, stocks: s.stocks.length, avgOpenPct: s.avgOpenPct, avgPrevPct: s.avgPrevPct })),
+        sectors: (c.sectors || []).map(s => ({ sector: s.sector, stocks: s.stocks.length, avgOpenPct: s.avgOpenPct, avgPrevPct: s.avgPrevPct, indexPct: s.indexPct, indexName: s.indexName })),
         status: STATUS,
       });
     }

@@ -369,12 +369,14 @@ const ORB_TS = {};
    Sirf MISC ka koi official index nahi — uska indexPct = null aur ranking
    computed avgPrevPct se hoti hai. */
 const SECTOR_INDEX = {
-  BANK: '^NSEBANK', FINANCIAL: '^CNXFIN', IT: '^CNXIT', PHARMA: '^CNXPHARMA',
+  BANK: '^NSEBANK', FINANCIAL: 'NIFTY_FIN_SERVICE.NS', IT: '^CNXIT', PHARMA: '^CNXPHARMA',
   AUTO: '^CNXAUTO', FMCG: '^CNXFMCG', METAL: '^CNXMETAL', ENERGY: '^CNXENERGY',
   REALTY: '^CNXREALTY', INFRA: '^CNXINFRA', MEDIA: '^CNXMEDIA', SERVICES: '^CNXSERVICE',
   // NSE ke naye indices Yahoo pe naye .NS ticker me hain; CAPITAL_GOODS/POWER ke
   // liye NSE ticker Yahoo pe nahi milta, isliye wahan BSE ka official index use
   // hota hai (S&P BSE Capital Goods / S&P BSE Power). Sirf MISC index-less hai.
+  // FINANCIAL = Nifty Financial Services (TV: CNXFINANCE). ^CNXFIN MAT use karna —
+  // wo FINSRV 25/50 variant hai (2-Jan: -0.24% vs asli index ka -0.17%).
   CHEMICAL: 'NIFTY_CHEMICALS.NS', CAPITAL_GOODS: 'BSE-CG.BO', POWER: 'BSE-POWER.BO',
 };
 const IDX_TTL = 30_000;
@@ -382,14 +384,15 @@ let IDX_CACHE = { ts: 0, map: {} };
 const rankKey = s => (s.indexPct ?? s.avgPrevPct ?? -999);   // official index first, else computed
 
 async function fetchIndex(sym) {
-  // Daily change = Yahoo's own meta.regularMarketChangePercent (it is measured against
-  // the TRUE previous official close). Never derive it from candle closes: Yahoo adds a
-  // bar for the current session whose close is null before the first tick / on holidays,
-  // and once nulls are filtered "last bar vs previous bar" silently shifts a session
-  // back — the headline then reports a 2-DAY change (seen 1-Jan pre-open: NIFTY METAL
-  // -0.14% instead of the real 31-Dec +2.15%, BANK +0.17% instead of +0.49%).
-  // chartPreviousClose is range-dependent (with range=5d it is the close before the
-  // window), so it stays a last-resort fallback only, never the primary source.
+  // Daily change is computed from the candle bars, which reproduces TradingView's index
+  // header to the last bp (Yahoo's own regularMarketChangePercent can round 1bp off,
+  // e.g. NIFTY ENERGY -0.52 vs TV -0.51). The bar walk is null-tail safe: Yahoo keeps a
+  // bar with a NULL close for the session that regularMarketPrice belongs to (pre-open,
+  // holidays, weekends), so "last non-null bar" is the true previous close whenever its
+  // date is older than the quote date; when the series already contains today's bar
+  // (intraday), the previous bar is the prior session. Single-bar feeds (some .NS/.BO
+  // indices) have no prior bar at all, so chartPreviousClose is their fallback — it is
+  // never used otherwise because it is range-dependent.
   const u = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=1mo`;
   const r = await fetch(u, { headers: { 'User-Agent': UA['User-Agent'] }, signal: AbortSignal.timeout(10000) });
   if (!r.ok) throw new Error('yahoo ' + r.status);
@@ -404,25 +407,41 @@ async function fetchIndex(sym) {
   if (ltp == null) throw new Error('yahoo ltp');
   const qDay = m.regularMarketTime ? new Date(m.regularMarketTime * 1000).toISOString().slice(0, 10) : null;
   let prev = null;
-  if (bars.length && qDay && bars[bars.length - 1][0] < qDay) prev = bars[bars.length - 1][1];   // today's bar not closed yet
-  else if (bars.length > 1) prev = bars[bars.length - 2][1];                                    // intraday: last bar IS today
-  else if (bars.length === 1 && qDay && bars[0][0] >= qDay) prev = m.chartPreviousClose;         // single-bar feed
-  else prev = bars.length ? bars[0][1] : m.chartPreviousClose;
-  let pct = Number.isFinite(+m.regularMarketChangePercent) ? +m.regularMarketChangePercent : null;
-  if (pct == null && prev) pct = ((ltp / prev) - 1) * 100;
+  if (bars.length && qDay && bars[bars.length - 1][0] < qDay) prev = bars[bars.length - 1][1];   // quote session's bar not closed in series yet
+  else if (bars.length > 1) prev = bars[bars.length - 2][1];                                     // series includes the quote session
+  else prev = m.chartPreviousClose;                                                              // single-bar feed
+  let pct = prev ? ((ltp / prev) - 1) * 100 : null;
+  if (pct == null) pct = Number.isFinite(+m.regularMarketChangePercent) ? +m.regularMarketChangePercent : null;
   if (pct == null) throw new Error('yahoo pct');
-  return { name: m.shortName || m.longName || sym, ltp: +ltp, pct: +pct.toFixed(2), prev: prev != null ? +(+prev).toFixed(2) : null };
+  return { name: m.shortName || m.longName || sym, ltp: +ltp, pct: +pct.toFixed(2),
+           prev: prev != null ? +(+prev).toFixed(2) : null, fetchedAt: Date.now() };
 }
+const IDX_STALE_MS = 4 * 24 * 3600 * 1000;   // weekend + 1 din buffer; isse purana entry drop
 async function fetchSectorIndices() {
   if (Object.keys(IDX_CACHE.map).length && Date.now() - IDX_CACHE.ts < IDX_TTL) return IDX_CACHE.map;
+  const entries = Object.entries(SECTOR_INDEX);
   const out = {};
-  await Promise.all(Object.entries(SECTOR_INDEX).map(async ([sector, sym]) => {
-    try { out[sector] = await fetchIndex(sym); } catch { /* indexPct null rahega */ }
-  }));
-  if (Object.keys(out).length) IDX_CACHE = { ts: Date.now(), map: out };
-  STATUS.idxOk = Object.keys(out).length;
-  STATUS.idxErr = Object.keys(SECTOR_INDEX).length - Object.keys(out).length;
-  return Object.keys(out).length ? out : IDX_CACHE.map;
+  for (let i = 0; i < entries.length; i += 4) {      // 4 ke batches: Yahoo 15-request burst ko throttle karta hai
+    await Promise.all(entries.slice(i, i + 4).map(async ([sector, sym]) => {
+      for (let a = 0; a < 3; a++) {
+        try { out[sector] = await fetchIndex(sym); break; }
+        catch (e) {
+          if (a === 2) console.error(`[realSectors] idx ${sector} (${sym}) fail: ${e.message}`);
+          else await new Promise(r => setTimeout(r, 350 * (a + 1)));
+        }
+      }
+    }));
+  }
+  // MERGE, replace nahi: poll me ek symbol fail ho to uska last-good value bana rahe.
+  // Purana code partial map se cache overwrite karta tha — isi se transient Yahoo error pe
+  // POWER/CHEMICAL computed fallback pe gir gaye the (2-Jan: +0.91/+0.90 instead of -0.12/+0.15).
+  const now = Date.now();
+  const kept = {};
+  for (const [k, v] of Object.entries(IDX_CACHE.map)) if (v && now - (v.fetchedAt || 0) < IDX_STALE_MS) kept[k] = v;
+  IDX_CACHE = { ts: now, map: { ...kept, ...out } };
+  STATUS.idxOk = Object.keys(IDX_CACHE.map).filter(k => SECTOR_INDEX[k]).length;
+  STATUS.idxErr = entries.length - Object.keys(out).length;
+  return IDX_CACHE.map;
 }
 function applyIndices(sectors, idx) {
   for (const s of sectors) {

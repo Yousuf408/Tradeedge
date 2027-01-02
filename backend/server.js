@@ -550,6 +550,8 @@ function computeVWAP(token) {
    ============================================================ */
 const lastLtpAt = new Map();
 const lastWsVolume = new Map();
+const tickMeta = new Map();      // token -> { open, prev } from first WS quote packet of the IST day
+let tickMetaDate = null;
 const lastWsAvg = new Map();
 const vwapPV = new Map();
 const vwapV = new Map();
@@ -1513,6 +1515,17 @@ function handleTick(token, ltp, tickMs, extra) {
     }
   }
 
+  // Capture today's open + prev close from the Angel quote packet (first tick wins).
+  // realSectors' local builder reads these instead of the TradingView scan.
+  if (extra) {
+    const day = getIST().toISOString().slice(0, 10);
+    if (tickMetaDate !== day) { tickMeta.clear(); tickMetaDate = day; }
+    if (!tickMeta.has(tk)) {
+      const o = Number(extra.open), c = Number(extra.close);
+      if (o > 0 || c > 0) tickMeta.set(tk, { open: o > 0 ? o : null, prev: c > 0 ? c : null });
+    }
+  }
+
   if (INDEX_TOKENS.includes(String(token))) {
     setCachedLTP(token, ltp);
     broadcastLTP(token, ltp);
@@ -1759,6 +1772,17 @@ app.get('/api/screener/status', auth, (req, res) => {
    Response shape purane jaisa hi -> frontend/sectors.html me koi change nahi. */
 registerRealSectors(app, auth, {
   ltp: (t) => getCachedLTP(String(t)) ?? bsCache.get(String(t))?.ltp ?? null,
+  // local sector builder: open/prev/volume/avgVol from broker WS + strategy_bs_snapshot caches
+  tick: (t) => {
+    const k = String(t), m = tickMeta.get(k), b = bsCache.get(k);
+    return {
+      ltp: getCachedLTP(k) ?? b?.ltp ?? null,
+      open: m?.open ?? b?.dayOpen ?? null,
+      prev: m?.prev ?? prevCloseCache.get(k) ?? null,
+      volume: lastWsVolume.get(k) ?? b?.volume ?? null,
+      avgVol: avgVolume5D.get(k) ?? 0,
+    };
+  },
 });
 
 app.get('/api/screener/chips', auth, (req, res) => {

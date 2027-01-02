@@ -1754,10 +1754,15 @@ app.get('/api/screener/status', auth, (req, res) => {
 });
 
 /* REAL sector data — realSectors.js
-   membership/open/prev/volume/RVOL = TradingView scan (poori market, ~1600 stocks)
-   LTP = aapke broker WebSocket (Angel) ka realtime tick overlay (TV 15-min delayed hai)
-   Response shape purane jaisa hi -> frontend/sectors.html me koi change nahi. */
+   v9: table ki har value AAPKE source se aati hai —
+     prev_close / open / RVOL(5d) / CANDLE SIZE <=9:30  -> strategy_bs_snapshot (Postgres)
+     LTP + breadth + averages                           -> broker WebSocket (Angel) tick
+     sector name + market cap                           -> TradingView, 1 scan / DIN (disk-cached)
+     sector headline %                                  -> Yahoo official NSE indices (as before)
+   TradingView ka 7-second scan ab sirf FALLBACK hai (DB down / 9:15-9:30 window).
+   Response shape bilkul purana jaisa -> frontend/sectors.html me koi change nahi. */
 registerRealSectors(app, auth, {
+  db,   // existing pg.Pool (line ~113) — iske bina file v8 jaisa TV scan use karegi
   ltp: (t) => getCachedLTP(String(t)) ?? bsCache.get(String(t))?.ltp ?? null,
 });
 

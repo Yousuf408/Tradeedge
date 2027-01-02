@@ -334,10 +334,15 @@ const SQL_DB_STATIC = `
          COALESCE(first15_open, day_open) AS open_px,
          first15_high, first15_low, day_close
   FROM strategy_bs_snapshot WHERE date = $1`;
+/* RVOL baseline = the LAST 5 SESSIONS only, not the symbol's whole history.
+   (Whole-history averaging badly inflates RVOL for names that had one quiet
+   week: JBMA on 01-Jan -> 14.0x instead of 3.6x.) */
 const SQL_DB_AVG5 = `
+  WITH d AS (SELECT date FROM strategy_bs_snapshot
+             WHERE date < $1 GROUP BY date ORDER BY date DESC LIMIT 5)
   SELECT sym, AVG(volume)::numeric(18,0) AS a5, COUNT(*) AS nd
   FROM strategy_bs_snapshot
-  WHERE date < $1 AND volume IS NOT NULL AND volume > 0
+  WHERE date IN (SELECT date FROM d) AND volume IS NOT NULL AND volume > 0
   GROUP BY sym HAVING COUNT(*) >= 3`;
 const SQL_DB_DYN = `
   SELECT sym, ltp AS snap_ltp, volume,

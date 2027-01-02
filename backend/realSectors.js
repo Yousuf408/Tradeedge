@@ -382,21 +382,36 @@ let IDX_CACHE = { ts: 0, map: {} };
 const rankKey = s => (s.indexPct ?? s.avgPrevPct ?? -999);   // official index first, else computed
 
 async function fetchIndex(sym) {
-  // NOTE: meta.chartPreviousClose is RANGE-DEPENDENT (with range=5d it returns the
-  // close *before the window*, e.g. METAL showed -0.99% instead of +2.15%). So the
-  // daily change is computed from the candle closes: last bar vs previous bar.
-  // A few index symbols return a single bar; for those chartPreviousClose IS the
-  // true prior close, so it is the fallback (verified: MEDIA +0.23% = TV chart).
+  // Daily change = Yahoo's own meta.regularMarketChangePercent (it is measured against
+  // the TRUE previous official close). Never derive it from candle closes: Yahoo adds a
+  // bar for the current session whose close is null before the first tick / on holidays,
+  // and once nulls are filtered "last bar vs previous bar" silently shifts a session
+  // back — the headline then reports a 2-DAY change (seen 1-Jan pre-open: NIFTY METAL
+  // -0.14% instead of the real 31-Dec +2.15%, BANK +0.17% instead of +0.49%).
+  // chartPreviousClose is range-dependent (with range=5d it is the close before the
+  // window), so it stays a last-resort fallback only, never the primary source.
   const u = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=1mo`;
   const r = await fetch(u, { headers: { 'User-Agent': UA['User-Agent'] }, signal: AbortSignal.timeout(10000) });
   if (!r.ok) throw new Error('yahoo ' + r.status);
   const res = (await r.json()).chart?.result?.[0];
-  const m = res?.meta, closes = (res?.indicators?.quote?.[0]?.close || []).filter(c => c != null);
-  const ltp = m?.regularMarketPrice ?? closes[closes.length - 1];
-  const prev = closes.length > 1 ? closes[closes.length - 2] : m?.chartPreviousClose;
-  if (ltp == null || !prev) throw new Error('yahoo meta');
-  return { name: m.shortName || m.longName || sym, ltp: +ltp,
-           pct: +(((ltp / prev) - 1) * 100).toFixed(2) };
+  const m = res?.meta;
+  if (!m) throw new Error('yahoo meta');
+  const ts = res?.timestamp || [];
+  const raw = res?.indicators?.quote?.[0]?.close || [];
+  const bars = [];                          // only sessions that actually produced a close
+  for (let i = 0; i < ts.length; i++) if (raw[i] != null) bars.push([new Date(ts[i] * 1000).toISOString().slice(0, 10), raw[i]]);
+  const ltp = m.regularMarketPrice ?? (bars.length ? bars[bars.length - 1][1] : null);
+  if (ltp == null) throw new Error('yahoo ltp');
+  const qDay = m.regularMarketTime ? new Date(m.regularMarketTime * 1000).toISOString().slice(0, 10) : null;
+  let prev = null;
+  if (bars.length && qDay && bars[bars.length - 1][0] < qDay) prev = bars[bars.length - 1][1];   // today's bar not closed yet
+  else if (bars.length > 1) prev = bars[bars.length - 2][1];                                    // intraday: last bar IS today
+  else if (bars.length === 1 && qDay && bars[0][0] >= qDay) prev = m.chartPreviousClose;         // single-bar feed
+  else prev = bars.length ? bars[0][1] : m.chartPreviousClose;
+  let pct = Number.isFinite(+m.regularMarketChangePercent) ? +m.regularMarketChangePercent : null;
+  if (pct == null && prev) pct = ((ltp / prev) - 1) * 100;
+  if (pct == null) throw new Error('yahoo pct');
+  return { name: m.shortName || m.longName || sym, ltp: +ltp, pct: +pct.toFixed(2), prev: prev != null ? +(+prev).toFixed(2) : null };
 }
 async function fetchSectorIndices() {
   if (Object.keys(IDX_CACHE.map).length && Date.now() - IDX_CACHE.ts < IDX_TTL) return IDX_CACHE.map;
@@ -415,6 +430,7 @@ function applyIndices(sectors, idx) {
     s.indexName = i ? i.name : null;
     s.indexLtp  = i ? i.ltp  : null;
     s.indexPct  = i ? i.pct  : null;
+    s.indexPrev = i ? i.prev : null;   // official prior close — frontend can show "1,542.00 / 1,538.40"
   }
   sectors.sort((a, b) => rankKey(b) - rankKey(a));   // sectors[0] = aaj ka best performer
   return sectors;

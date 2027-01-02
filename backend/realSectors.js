@@ -1,5 +1,12 @@
 /* ============================================================================
    realSectors.js — REAL sector data for /api/sectors  (TradeEdge)
+   ---------------------------------------------------------------------------
+   v9 (03-Jan-2027): the 7-second TradingView scan is NO LONGER the primary
+   source. Rows now come from strategy_bs_snapshot (Postgres) + your broker
+   WebSocket; TradingView is used ONCE per day for market cap + industry and
+   remains the automatic fallback whenever the DB is unavailable. The public
+   JSON shape is unchanged, so frontend/sectors.html needs no edit. See
+   scanDB() below and /api/sectors/meta -> { db, dailyRef }.
    ----------------------------------------------------------------------------
    Problem it solves:
      Old /api/sectors was built from YOUR curated Angel_nifty500.json subset
@@ -84,6 +91,10 @@ const TV_URL = 'https://scanner.tradingview.com/india/scan';
 const CACHE_TTL_LIVE = 7_000;      // market hours: refetch every 7s
 const CACHE_TTL_OFF  = 60_000;    // closed market: 1 min is plenty
 const SNAP_FILE = join(__dir, '.realSectors_snapshot.json');
+const REF_FILE  = join(__dir, '.realSectors_daily.json');  // market cap + industry, 1 TV scan / day
+const DB_TTL_STATIC = 600_000;      // prev_close / open / first15 / 5-day avg  -> 10 min
+const DB_TTL_DYN    = 15_000;       // intraday volume + last 1-min close       -> 15 s
+const DB_MIN_ROWS   = Number(process.env.SECTORS_DB_MIN_ROWS || 300);
 const MEMBER_FILE = join(__dir, '.realSectors_membership.json');
 const TV_PAGE = 2500;            // TV accepts 5000; one mcap-desc page covers the whole roster
 const TV_MAX_ROWS = 20000;       // hard stop only — scanTV breaks earlier once the roster is covered
@@ -284,6 +295,150 @@ function restrictToRoster(rows) {
   return out;
 }
 
+/* ==========================================================================
+   PRIMARY ROW SOURCE (v9, 03-Jan-2027) — YOUR DB + BROKER WS, NOT THE SCAN
+   --------------------------------------------------------------------------
+   scanDB() returns EXACTLY the row shape scanTV() returns:
+       { d: [name, close, open, change, change_from_open, volume,
+             relative_volume_10d_calc, industry, market_cap_basic] }
+   so restrictToRoster / freezeRoster / buildSectors / recomputeAgg / overlayLive
+   / snapshot / index code below is untouched — only where the numbers come from
+   changes. Old behaviour stays reachable: if the DB is down or today's rows are
+   not written yet, scanTV() runs and the source string says 'tradingview-live'.
+
+   Field map (verified against the live Neon DB on 03-Jan-2027):
+     close (LTP)  broker-WS tick -> DB ws_1min array -> 15:31 snapshot ltp
+     open         COALESCE(first15_open, day_open)          [owner decision 03-Jan]
+     prev close   prev_close column — NOT last day's day_close (TCS 2515 vs the
+                  real 2518.9 on 01-Jan: 0.15%-0.56% error would poison change%)
+     volume       sum(ws_1min_volume) — median 0.995 of TV's total on 411 symbols
+     RVOL         last 5 completed sessions (v8 used TV's 10d) -> label RVOL(5d)
+     industry     ONE TV scan per IST day (also carries market_cap_basic),
+                  cached in .realSectors_daily.json so a TV outage keeps sectors
+                  identical instead of dumping everything into MISC.
+   Calls: TV 1/day (was ~510/hr) · Yahoo ORB 0/cycle (was ~60) · Yahoo indices
+   unchanged · Postgres 3 queries/day + 1 light query / 15 s.
+   ========================================================================== */
+let DBQ = null;                    // hooks.db  ->  async (sql, params) => rows
+let DB_ON = false;                 // set after the first successful DB build
+let STATIC_DB = new Map();         // normSym -> { prev, open, oh, ol, a5, last_close }
+let STATIC_BASE = null, STATIC_AT = 0;
+let DYN_DB = new Map(), DYN_AT = 0;
+let REF_MCAP = new Map(), REF_IND = new Map(), REF_DAY = null;
+
+const dbNum = v => (v != null && Number.isFinite(+v)) ? +v : null;
+
+const SQL_DB_BASE = `SELECT max(date)::text AS d FROM strategy_bs_snapshot WHERE date <= $1`;
+const SQL_DB_STATIC = `
+  SELECT sym, prev_close,
+         COALESCE(first15_open, day_open) AS open_px,
+         first15_high, first15_low, day_close
+  FROM strategy_bs_snapshot WHERE date = $1`;
+const SQL_DB_AVG5 = `
+  SELECT sym, AVG(volume)::numeric(18,0) AS a5, COUNT(*) AS nd
+  FROM strategy_bs_snapshot
+  WHERE date < $1 AND volume IS NOT NULL AND volume > 0
+  GROUP BY sym HAVING COUNT(*) >= 3`;
+const SQL_DB_DYN = `
+  SELECT sym, ltp AS snap_ltp, volume,
+         (SELECT coalesce(sum(v), 0) FROM unnest(ws_1min_volume) v) AS ws_vol,
+         ws_1min_close[array_length(ws_1min_close, 1)]              AS last_1m
+  FROM strategy_bs_snapshot WHERE date = $1`;
+
+async function loadStaticsDb(base) {
+  const [a, b] = await Promise.all([DBQ(SQL_DB_STATIC, [base]), DBQ(SQL_DB_AVG5, [base])]);
+  const avg5 = new Map(b.map(r => [normSym(r.sym), dbNum(r.a5)]));
+  const m = new Map();
+  for (const r of a) {
+    const k = normSym(r.sym);
+    if (!k || !ROSTER.has(k)) continue;                     // the roster IS the universe
+    m.set(k, { prev: dbNum(r.prev_close), open: dbNum(r.open_px),
+               oh: dbNum(r.first15_high), ol: dbNum(r.first15_low),
+               last_close: dbNum(r.day_close), a5: avg5.get(k) ?? null });
+  }
+  STATIC_DB = m; STATIC_BASE = base; STATIC_AT = Date.now(); DYN_AT = 0;
+  STATUS.dbBase = base; STATUS.dbStaticRows = m.size;
+}
+
+async function scanDB() {
+  const day = istDay();
+  const br = await DBQ(SQL_DB_BASE, [day]);
+  const base = br[0] && br[0].d;
+  if (!base) throw new Error('strategy_bs_snapshot empty');
+  /* Today's rows are created by the 09:30:01 job. Before that the DB can only
+     describe the PREVIOUS session — pairing those statics with live ticks would
+     print a fake gap, so during market hours that window still uses scanTV(). */
+  if (base < day && marketOpen()) throw new Error('today rows not written yet (base ' + base + ')');
+  if (base !== STATIC_BASE || Date.now() - STATIC_AT > DB_TTL_STATIC) await loadStaticsDb(base);
+  if (Date.now() - DYN_AT > DB_TTL_DYN) {
+    const rows = await DBQ(SQL_DB_DYN, [STATIC_BASE]);
+    const m = new Map();
+    for (const r of rows) { const k = normSym(r.sym); if (ROSTER.has(k)) m.set(k, { c1: dbNum(r.last_1m), snap: dbNum(r.snap_ltp), vol: dbNum(r.ws_vol) || dbNum(r.volume) }); }
+    DYN_DB = m; DYN_AT = Date.now(); STATUS.dbDynRows = m.size;
+  }
+  await refreshDailyRef();
+
+  const out = [];
+  for (const [k, st] of STATIC_DB) {
+    const r = ROSTER.get(k);
+    const dq = DYN_DB.get(k);
+    const live = HOOKS && HOOKS.ltp ? +HOOKS.ltp(r.token) : NaN;
+    const ltp = (Number.isFinite(live) && live > 0) ? live : (dq?.c1 ?? dq?.snap ?? st.last_close);
+    if (!(ltp > 0) || ltp <= 5) continue;                   // same penny gate the TV scan applies
+    const vol = dq?.vol ?? null;
+    const chg = st.prev > 0 ? (ltp / st.prev - 1) * 100 : null;        // full precision: buildSectors reconstructs prev from this
+    const chgOpen = st.open > 0 ? (ltp / st.open - 1) * 100 : null;
+    const rvol = (vol && st.a5 > 0) ? +(vol / st.a5).toFixed(2) : null;
+    if (st.oh && st.ol && st.open > 0) {                     // CANDLE SIZE <=9:30 from your own 9:15 candle
+      ORB_CACHE[r.sym] = +(((st.oh - st.ol) / st.open) * 100).toFixed(2);
+      ORB_TS[r.sym] = Date.now();
+    }
+    out.push({ d: [r.sym, +ltp, st.open, chg, chgOpen, vol, rvol,
+                   REF_IND.get(k) || r.sector, REF_MCAP.get(k) ?? null] });
+  }
+  if (out.length < DB_MIN_ROWS) throw new Error('db rows too small: ' + out.length);
+  DB_ON = true; STATUS.dbErr = null; STATUS.dbRows = out.length; STATUS.dbOk = new Date().toISOString();
+  return out;
+}
+
+/* ---------------- daily reference: market cap + industry (ONE TV call/day) -- */
+async function refreshDailyRef() {
+  const day = istDay();
+  if (REF_DAY === day) return;
+  try {
+    const r = await fetch(TV_URL, {
+      method: 'POST', headers: UA, signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({
+        columns: ['name', 'market_cap_basic', 'industry'],
+        filter: [{ left: 'close', operation: 'greater', right: 5 }],
+        sort: { sortBy: 'market_cap_basic', sortOrder: 'desc' },
+        range: [0, 5000], markets: ['india'],
+      }),
+    });
+    if (!r.ok) throw new Error('TV http ' + r.status);
+    const data = (await r.json()).data || [];
+    const mc = new Map(), ind = new Map();
+    for (const x of data) {
+      const k = normSym(x.d && x.d[0]); if (!k) continue;
+      const v = dbNum(x.d[1]); if (v > 0) mc.set(k, v);
+      if (x.d[2]) ind.set(k, String(x.d[2]));
+    }
+    if (!mc.size) throw new Error('TV ref scan empty');
+    REF_MCAP = mc; REF_IND = ind; REF_DAY = day;
+    STATUS.refAt = new Date().toISOString(); STATUS.refMcap = mc.size; STATUS.refInd = ind.size; STATUS.refErr = null;
+    try { writeFileSync(REF_FILE + '.tmp', JSON.stringify({ day, mcap: [...mc], industry: [...ind] })); renameSync(REF_FILE + '.tmp', REF_FILE); } catch {}
+    console.log(`[realSectors] daily ref: ${mc.size} mcap / ${ind.size} industry`);
+  } catch (e) {
+    STATUS.refErr = e.message;
+    if (REF_MCAP.size) return;                                  // keep the in-memory day-earlier maps
+    try {                                                        // or the disk copy (survives restarts)
+      const d = JSON.parse(readFileSync(REF_FILE, 'utf8'));
+      REF_MCAP = new Map(d.mcap || []); REF_IND = new Map(d.industry || []);
+      console.log(`[realSectors] daily ref from disk (${d.day}): ${REF_MCAP.size} mcap / ${REF_IND.size} industry`);
+    } catch { console.error('[realSectors] daily ref unavailable:', e.message); }
+  }
+}
+
 /* ------------------------------------------------ DAILY MEMBERSHIP FREEZE
    Option B (2026-12-31). TV's "volume" column is the day's cumulative running
    total, so membership derived from a live scan used to creep up through the
@@ -380,7 +535,10 @@ function buildSectors(rows) {
     const [sym, ltp, open, chg, chgOpen, vol, rvol, industry, mcapRaw] = r.d;
     if (!sym || ltp == null || !industry) continue;
     if (SKIP_INDUSTRIES.has(industry) && !rostered(sym)) continue;   // roster overrides the scheme skip (GROWW)
-    const sector = INDUSTRY_TO_SECTOR[industry] || 'MISC';
+    // ROSTER_GROUP fallback only bites for DB rows whose TV industry is not cached yet.
+    const sector = INDUSTRY_TO_SECTOR[industry]
+      || (ROSTER.get(normSym(sym))?.sector === 'NEW_Missing_STOCKS' ? 'MISC' : ROSTER.get(normSym(sym))?.sector)
+      || 'MISC';
     const fin = v => (v != null && Number.isFinite(+v)) ? +(+v).toFixed(2) : null;   // NaN-proof: a missing 'change' must not poison a sector sum
     const prevPct = fin(chg);
     const openPct = fin(chgOpen);
@@ -424,7 +582,9 @@ let CACHE = { ts: 0, sectors: null, source: null };
 let STATUS = { tvOk: null, tvErr: null, snapDate: null, orbSyms: 0, lastBuild: null,
                membershipDate: null, membershipAt: null, membershipSize: 0, membershipNew: 0, membershipCarried: 0,
                idxOk: 0, idxErr: 0,
-               scanRows: 0, scanUnique: 0, rosterOn: false, rosterSize: 0, rosterMatched: 0,
+               dbOk: null, dbErr: null, dbBase: null, dbStaticRows: 0, dbDynRows: 0, dbRows: 0,
+  refAt: null, refMcap: 0, refInd: 0, refErr: null,
+  scanRows: 0, scanUnique: 0, rosterOn: false, rosterSize: 0, rosterMatched: 0,
                rosterCovered: 0, rosterMissing: [] };
 
 function saveSnap(sectors) {
@@ -476,12 +636,16 @@ async function getSectors() {
   const ttl = marketOpen() ? CACHE_TTL_LIVE : CACHE_TTL_OFF;
   if (CACHE.sectors && Date.now() - CACHE.ts < ttl) return CACHE;
   try {
-    const [rows, idx] = await Promise.all([scanTV(), fetchSectorIndices()]);
+    // v9: DB + broker-WS first, TradingView scan only as the fallback.
+    let rows = null, src = null;
+    if (DBQ) { try { rows = await scanDB(); src = 'db+ws-live'; } catch (e) { STATUS.dbErr = e.message; } }
+    if (!rows) { rows = await scanTV(); src = 'tradingview-live'; DB_ON = false; }
+    const idx = await fetchSectorIndices();
     // restrictToRoster runs BEFORE the freeze, so the day's frozen map can only ever
     // contain Nifty-500 symbols; the freeze then carries rows across transient TV gaps.
     const sectors = applyIndices(buildSectors(freezeRoster(restrictToRoster(rows))), idx);
     STATUS.rosterOn = USE_ROSTER;
-    CACHE = { ts: Date.now(), sectors, source: 'tradingview-live' };
+    CACHE = { ts: Date.now(), sectors, source: src };
     STATUS.tvOk = new Date().toISOString(); STATUS.tvErr = null; STATUS.lastBuild = STATUS.tvOk;
     saveSnap(sectors);
     queueOrbWarm(sectors);
@@ -509,6 +673,7 @@ async function fetchOrb(sym) {
   return +(((h - l) / o) * 100).toFixed(2);
 }
 function queueOrbWarm(sectors) {
+  if (DB_ON) return;   // CANDLE SIZE comes from first15_high/low in the DB -> no Yahoo calls
   if (orbBusy) return;
   orbBusy = true;
   const ttl = marketOpen() ? 15 * 60000 : 12 * 3600000;
@@ -696,6 +861,9 @@ async function realSectorsHandler(req, res) {
         ok: true, live: !!(c && c.sectors), source: c.source, marketOpen: marketOpen(),
         lastError: STATUS.tvErr,
         priceSource: HOOKS ? 'broker-ws overlay active' : 'tradingview only (15-min delayed)',
+        rows: c.source, db: { ok: DB_ON, base: STATUS.dbBase, staticRows: STATUS.dbStaticRows,
+                              dynRows: STATUS.dbDynRows, built: STATUS.dbRows, err: STATUS.dbErr },
+        dailyRef: { at: STATUS.refAt, mcap: STATUS.refMcap, industry: STATUS.refInd, err: STATUS.refErr },
         cacheAgeMs: c.ts ? Date.now() - c.ts : null,
         roster: { on: USE_ROSTER, size: ROSTER.size, matched: STATUS.rosterMatched,
                   missingToday: STATUS.rosterMissing, scanUnique: STATUS.scanUnique },
@@ -724,15 +892,28 @@ async function realSectorsHandler(req, res) {
    hooks = { ltp: angelToken => number|null }  -> broker-WS realtime price overlay */
 export function registerRealSectors(app, auth, hooks) {
   if (hooks && typeof hooks.ltp === 'function') HOOKS = hooks;
+  /* hooks.db = the existing pg.Pool from server.js. Without it this file behaves
+     exactly like v8 (TradingView scan), so mounting it wrongly can never break
+     the page. */
+  if (hooks?.db && typeof hooks.db.query === 'function') {
+    DBQ = (sql, params) => hooks.db.query(sql, params).then(r => r.rows);
+    console.log('[realSectors] DB source ON (strategy_bs_snapshot + broker WS; TV as fallback)');
+  } else console.log('[realSectors] DB source OFF — hooks.db missing, using the TradingView scan');
   const h = (req, res) => realSectorsHandler(req, res);
   app.get('/api/sectors', ...(auth ? [auth, h] : [h]));
   app.get('/api/sectors/meta', h);
-  console.log('[realSectors] mounted /api/sectors (real-time TV source)');
+  console.log(`[realSectors] mounted /api/sectors (${DBQ ? 'DB + broker-WS source, TV fallback' : 'real-time TV source'})`);
 }
 export { realSectorsHandler };
 
 /* standalone: node realSectors.js */
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop())) {
+  // standalone: same DB source when DATABASE_URL is set, TV scan when it is not
+  if (process.env.DATABASE_URL) {
+    const { default: pg } = await import('pg');
+    const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 2 });
+    registerRealSectors({ get: () => {} }, null, { db: pool });
+  }
   http.createServer((req, res) => realSectorsHandler(req, res)).listen(PORT, '0.0.0.0', () =>
     console.log(`[realSectors] standalone on http://0.0.0.0:${PORT}/api/sectors`));
   // warm once at boot

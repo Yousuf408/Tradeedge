@@ -8,21 +8,48 @@
 
    New source of truth:
      PRIMARY   : TradingView India scanner (same realtime feed tradingview.com
-                 shows). One scan returns EVERY NSE stock (close > 5, NO
-                 volume gate) with LTP, open, change% (vs prev close),
-                 change-from-open%, volume and RVOL(10d). Stocks are bucketed
-                 into YOUR 16 sector names via their industry classification
-                 (table below, editable).
-     MEMBERSHIP: frozen on the FIRST scan of every IST trading day and stored
-                 in .realSectors_membership.json. All later scans of the same
-                 day refresh PRICE/VOLUME ONLY for those symbols — nothing is
-                 added or dropped mid-day, so sector stock-counts stay flat
-                 from 9:15 to close (fixes IT 74 -> 125 creeping growth).
-                 Liquidity gate = 10-day AVERAGE volume (static, intraday-stable),
-                 not today's cumulative volume.
+                 shows), NSE only, sorted by market cap descending. One page of
+                 2500 rows reaches down to ~₹137cr market cap, so it is a
+                 guaranteed superset of the Nifty 500. Fields: LTP, open,
+                 change% (vs prev close), change-from-open%, volume, RVOL(10d),
+                 market cap. Stocks are bucketed into YOUR 16 sector names via
+                 TradingView's industry classification (table below, editable).
+     MEMBERSHIP (v8, 2027-01-02): THE ROSTER IS THE FILE, NOT THE SCAN.
+                 brokers/angelone/Angel_nifty500.json (~524 symbols) is the
+                 day's universe; every scanned row whose symbol is not in it is
+                 dropped. Consequences, all intentional:
+                   - Counts are flat 9:15 -> 15:30 by construction (the old
+                     daily-freeze creep fix is no longer load-bearing; it is
+                     kept only to carry rows through a transient TV gap).
+                   - Every row now has a REAL Angel token, so overlayLive()
+                     ticks ~100% of the table instead of the ~25% it ticked when
+                     ~1,300 junk names were carried with fake "NSE:<SYM>" tokens
+                     and served 15-min-delayed prices forever.
+                   - Payload shrinks ~3.7x (1,944 -> ~522 rows per 7s poll).
+                 Symbol matching is normalized (see normSym): TradingView sends
+                 BAJAJ_AUTO / NAM_INDIA, the file says BAJAJ-AUTO / NAM-INDIA.
+                 Un-normalized keys silently dropped 2 Nifty-500 names AND
+                 produced tokens the broker does not know. Matched rows are
+                 renamed to the FILE symbol so Yahoo's "<SYM>.NS" ORB fetch works
+                 too (Yahoo has BAJAJ-AUTO.NS, never BAJAJ_AUTO.NS).
+     NO SHARE GATE: the old filter average_volume_10d_calc > 50000 counted
+                 SHARES, not rupees, so it deleted exactly the expensive blue
+                 chips: MRF (3,241 sh/d but ₹44cr/day), BAJAJHLDNG, SHREECEM,
+                 ABBOTINDIA, CRISIL, PFIZER, HONAUT, BLUEDART, TIMKEN — 25 of
+                 the 524 roster names, ₹8.71 lakh crore of market cap, and it is
+                 why MEDIA showed only 5 stocks. Membership comes from the
+                 roster now, so the gate had no job left and was removed.
      PERF      : sector headline % = official NSE sector index (CNXMEDIA, CNXIT,
                  ...) from Yahoo, same number TradingView's index chart shows.
                  sectors[] is sorted by it, so sectors[0] = today's best sector.
+     AGGREGATES: avgPrevPct/avgOpenPct  = EQUAL-weight mean of the sector's
+                 Nifty-500 rows (breadth). capPrevPct/capOpenPct = same rows
+                 MARKET-CAP weighted. On 01-Jan over the 15 indexed sectors the
+                 mean absolute distance to the official index was 0.40pp for
+                 equal-weight and 0.23pp for cap-weighted. NEITHER is the
+                 headline and neither can be: the official index uses ~10-15
+                 members with FREE-FLOAT weights, this uses ~20-70 members with
+                 full market cap. All three are shown, separately labelled.
      NO-FALLBACK: DATA POLICY — the API only ever returns values from the CURRENT
                  live build. If TV / the index feed fails, the request errors out
                  and the page shows "—". A previous poll's or a previous DAY's
@@ -58,11 +85,15 @@ const CACHE_TTL_LIVE = 7_000;      // market hours: refetch every 7s
 const CACHE_TTL_OFF  = 60_000;    // closed market: 1 min is plenty
 const SNAP_FILE = join(__dir, '.realSectors_snapshot.json');
 const MEMBER_FILE = join(__dir, '.realSectors_membership.json');
-const TV_PAGE = 2500;            // TV accepts 5000, 2500 keeps one request <1s
-const TV_MAX_ROWS = 20000;       // unfiltered NSE+MCX-equity scan is ~8.2k rows
-const MIN_FREEZE_ROWS = 1000;    // never freeze membership off a partial scan
-                                 // (gated liquid universe is ~1.8k, so keep this well below it;
-                                 //  real truncation is already caught by scanTV's completeness check)
+const TV_PAGE = 2500;            // TV accepts 5000; one mcap-desc page covers the whole roster
+const TV_MAX_ROWS = 20000;       // hard stop only — scanTV breaks earlier once the roster is covered
+/* Membership is the Angel_nifty500.json roster (~524), not a scan-derived set,
+   so these floors are "the scan obviously failed" guards, not liquidity gates.
+   522 of 524 matched on 2027-01-02; anything far below that means a partial/empty TV reply. */
+const MIN_FREEZE_ROWS = 400;     // never freeze a roster from a partial scan
+const ROSTER_MIN_MATCH = 400;    // below this many roster hits -> treat the scan as broken
+const ROSTER_REQUIRED = 300;     // fewer than this and Angel_nifty500.json is missing/stale:
+                                 // roster filtering disables itself so /api/sectors still serves
 const UA = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', 'Content-Type': 'application/json' };
 
 /* TV industry -> YOUR sector names (keys of Angel_nifty500.json). Edit freely. */
@@ -123,18 +154,44 @@ const INDUSTRY_TO_SECTOR = {
   'Internet Retail': 'SERVICES', 'Discount Stores': 'SERVICES',
   'Major Telecommunications': 'SERVICES', 'Wireless Telecommunications': 'SERVICES',
   'Specialty Telecommunications': 'SERVICES',
+  'Electronics Distributors': 'SERVICES',        // v8: was unmapped -> REDINGTON fell into MISC
+  // v8 additions. These TV industries were unmapped, so their Nifty 500 names landed in
+  // MISC, which has NO official index: TITAN ₹4.22L cr, THANGAMAYL ₹10,587cr, GROWW ₹1.56L cr.
+  // TITAN under FMCG is a judgement call (NSE books it as Consumer Durables) — move it to
+  // SERVICES if you prefer it beside the retail names.
+  'Other Consumer Specialties': 'FMCG',
+  'Investment Trusts/Mutual Funds': 'FINANCIAL',  // GROWW; SKIP_INDUSTRIES below still hides MF schemes
 };
 const SKIP_INDUSTRIES = new Set(['Investment Trusts/Mutual Funds']); // MF schemes, not stocks
 
-/* ----------------------------------------- angel token map (SSE/VC ticks) */
+/* -------------------------------- angel roster + token map (SSE/VC ticks)
+   normSym is the single canonical symbol key for this whole module: TradingView
+   writes BAJAJ_AUTO / NAM_INDIA, the broker file writes BAJAJ-AUTO / NAM-INDIA,
+   and BSE legacy listings write J_KBANK for J&KBANK. Folding - _ / space . / to
+   '&' makes all three agree. Every map below (tokens, roster, freeze keys) is
+   keyed by normSym, so a name can never match its own row under one key and
+   miss under another. */
+const normSym = s => String(s == null ? '' : s).toUpperCase()
+  .replace(/[\s_\-/.]+/g, '&').replace(/&+/g, '&').replace(/^&|&$/g, '');
+
 let TOKEN_BY_SYM = {};
+let ROSTER = new Map();          // normSym -> { sym (broker/NSE name), token, sector (file group) }
 try {
   const raw = JSON.parse(readFileSync(join(__dir, 'brokers/angelone/Angel_nifty500.json'), 'utf8'));
-  const flat = Array.isArray(raw) ? raw : Object.values(raw).flat();
-  for (const s of flat) if (s && s.sym && s.token) TOKEN_BY_SYM[String(s.sym).toUpperCase()] = String(s.token);
-  console.log(`[realSectors] angel token map: ${Object.keys(TOKEN_BY_SYM).length} symbols`);
-} catch { console.log('[realSectors] Angel_nifty500.json not found — tokens fallback to NSE:<SYM>'); }
-const tokenOf = sym => TOKEN_BY_SYM[sym] || ('NSE:' + sym);
+  const groups = Array.isArray(raw) ? [['ALL', raw]] : Object.entries(raw);
+  for (const [sector, arr] of groups) {
+    for (const s of (Array.isArray(arr) ? arr : [])) {
+      if (!s || !s.sym || !s.token) continue;
+      const k = normSym(s.sym);
+      if (!k) continue;
+      if (!ROSTER.has(k)) ROSTER.set(k, { sym: String(s.sym), token: String(s.token), sector });
+      TOKEN_BY_SYM[k] = String(s.token);
+    }
+  }
+  console.log(`[realSectors] Nifty-500 roster: ${ROSTER.size} symbols, angel token map: ${Object.keys(TOKEN_BY_SYM).length}`);
+} catch { console.log('[realSectors] Angel_nifty500.json not found — roster filter OFF, tokens fallback to NSE:<SYM>'); }
+const USE_ROSTER = ROSTER.size >= ROSTER_REQUIRED;   // file missing -> behave like the old scan-wide universe
+const tokenOf = sym => TOKEN_BY_SYM[normSym(sym)] || ('NSE:' + sym);
 
 /* ------------------------------------------------------------ market clock */
 const getIST = () => new Date(Date.now() + 5.5 * 3600 * 1000);
@@ -148,15 +205,21 @@ function marketOpen() {
 /* ------------------------------------------------------- TradingView scan */
 async function tvPage(start) {
   const body = {
-    columns: ['name', 'close', 'open', 'change', 'change_from_open', 'volume', 'relative_volume_10d_calc', 'industry'],
+    columns: ['name', 'close', 'open', 'change', 'change_from_open', 'volume', 'relative_volume_10d_calc', 'industry', 'market_cap_basic'],
     filter: [
-      { left: 'close', operation: 'greater', right: 5 },          // penny junk out
-      // STATIC liquidity gate: 10-day AVERAGE volume, not today's cumulative.
-      // Cumulative 'volume' grows all session (IT 74 -> 125 bug); the 10d avg
-      // is identical at 9:16 and 15:29, so membership never drifts intraday.
-      { left: 'average_volume_10d_calc', operation: 'greater', right: 50000 },
+      { left: 'close', operation: 'greater', right: 5 },           // harmless: no Nifty 500 name is under ₹5
+      // NSE ONLY. The 'india' market is NSE+BSE mixed: 152 of 1,944 rows were BSE last session
+      // (e.g. ASMS, a top-5 mover on 01-Jan) and got a bogus 'NSE:ASMS' token that the broker
+      // does not know, so they sat on delayed prices and polluted the NSE sector buckets.
+      { left: 'exchange', operation: 'equal', right: 'NSE' },
+      // NO volume/liquidity gate on purpose — see the MEMBERSHIP note in the header.
+      // 'average_volume_10d_calc' is SHARES, and it deleted MRF / CRISIL / PFIZER / BAJAJHLDNG.
     ],
-    sort: { sortBy: 'name', sortOrder: 'asc' },   // stable across pages (volume sort shifts mid-scan -> dupes)
+    // Market-cap descending: the roster is ~520 of the largest names, so page 1 of 2500 is a
+    // guaranteed superset (its tail was ₹137cr on 2027-01-02) and scanTV stops after it instead
+    // of walking all ~8,200 NSE rows every 7s. scanTV still dedupes, so a row that shifts
+    // between pages can only ever be seen twice, never lost.
+    sort: { sortBy: 'market_cap_basic', sortOrder: 'desc' },
     range: [start, start + TV_PAGE],
     markets: ['india'],
   };
@@ -168,24 +231,57 @@ async function tvPage(start) {
 async function scanTV() {
   const rows = [];
   let complete = false;
+  const covered = new Set();                 // roster symbols seen so far
   for (let start = 0; start < TV_MAX_ROWS; start += TV_PAGE) {
     const page = await tvPage(start);
     rows.push(...page);
-    if (page.length < TV_PAGE) { complete = true; break; }   // short page = end of universe
+    if (USE_ROSTER) for (const r of page) { const k = normSym(r.d && r.d[0]); if (ROSTER.has(k)) covered.add(k); }
+    if (page.length < TV_PAGE) { complete = true; break; }        // short page = end of universe
+    // The roster is the point of this scan; once it is in hand, stop paying for pages.
+    // Tolerance 12 = names that legitimately have no TV row today (HEG, ICICIPRULI ...).
+    if (USE_ROSTER && covered.size >= ROSTER.size - 12) { complete = true; break; }
   }
-  // A truncated scan must NEVER become the day's frozen roster: it would silently
-  // drop the tail of the universe (TV sorts by name -> whole letter ranges lost).
+  // A truncated scan must NEVER become the day's roster: it would silently drop the tail.
   if (!complete) throw new Error('TV scan truncated at ' + TV_MAX_ROWS + ' rows');
   if (!rows.length) throw new Error('TV empty scan');
+  if (USE_ROSTER && covered.size < ROSTER_MIN_MATCH) {
+    throw new Error('TV scan matched only ' + covered.size + '/' + ROSTER.size + ' roster symbols (need ' + ROSTER_MIN_MATCH + ')');
+  }
   const seen = new Map();                     // safety dedupe: keep highest-volume row per symbol
   for (const r of rows) {
     const sym = r.d && r.d[0];
     if (!sym) continue;
-    const key = sym.replace(/_/g, '&');       // BSE listing names use _ for & (J_KBANK = J&KBANK)
+    const key = normSym(sym);
     const prev = seen.get(key);
     if (!prev || (r.d[5] || 0) > (prev.d[5] || 0)) seen.set(key, r);
   }
+  STATUS.scanRows = rows.length; STATUS.scanUnique = seen.size; STATUS.rosterCovered = covered.size;
   return [...seen.values()];
+}
+
+/* ---------------------------- RESTRICT SCAN TO THE NIFTY-500 ROSTER (v8)
+   Drops every non-roster stock, and renames rows to the broker/NSE symbol so
+   the token, the on-screen label and Yahoo's "<SYM>.NS" ORB URL all agree.
+   If Angel_nifty500.json cannot be read (USE_ROSTER false) this is a no-op and
+   the endpoint keeps serving the old scan-wide universe — a missing file must
+   never blank the page. */
+function restrictToRoster(rows) {
+  if (!USE_ROSTER) return rows;
+  const out = [];
+  const hit = new Set();
+  for (const r of rows) {
+    const k = normSym(r.d && r.d[0]);
+    const e = ROSTER.get(k);
+    if (!e) continue;
+    hit.add(k);
+    if (r.d[0] !== e.sym) r.d[0] = e.sym;    // BAJAJ_AUTO -> BAJAJ-AUTO
+    out.push(r);
+  }
+  const missing = [...ROSTER.keys()].filter(k => !hit.has(k)).map(k => ROSTER.get(k).sym);
+  STATUS.rosterSize = ROSTER.size; STATUS.rosterMatched = out.length;
+  STATUS.rosterMissing = missing;
+  if (missing.length && missing.length <= 25) console.log('[realSectors] roster names with no TV row today:', missing.join(', '));
+  return out;
 }
 
 /* ------------------------------------------------ DAILY MEMBERSHIP FREEZE
@@ -196,13 +292,25 @@ async function scanTV() {
    refreshes the numbers for those same symbols. New listings, re-classified
    industries and transient TV gaps take effect the NEXT trading day, so the
    sector counts stay flat 9:15 -> 15:30 and survive a mid-day restart.
-   Delete .realSectors_membership.json to force a re-freeze today. */
+   Delete .realSectors_membership.json to force a re-freeze today.
+   v8 (2027-01-02): membership itself now comes from the Nifty-500 roster file
+   (restrictToRoster runs first), so this freeze is no longer what DECIDES the
+   universe — it only carries a symbol through a transient TV gap inside the
+   session. Counts are flat 9:15 -> 15:30 by construction now, and re-classified
+   industries / new listings land when the roster file is updated (NSE
+   reconstitutes the index end of March and end of September). */
 let FROZEN = null;                       // { date, at, rows: Map<key, row> }
 let FROZEN_STAT = { added: 0, carried: 0 };
 
 const istDay = () => getIST().toISOString().slice(0, 10);
-const symKey = sym => String(sym).replace(/_/g, '&');
-const admissible = r => !!(r && r.d && r.d[0] && r.d[1] != null && r.d[7] && !SKIP_INDUSTRIES.has(r.d[7]));
+const symKey = sym => normSym(sym);          // same canonical key everywhere (was '_'-only, missed BAJAJ-AUTO)
+/* SKIP_INDUSTRIES hides mutual-fund SCHEMES that used to be mixed in with stocks. But a
+   symbol that IS in the Nifty 500 roster is a genuine listed equity by definition, so the
+   roster overrides the skip — that is how GROWW (TV industry 'Investment Trusts/Mutual
+   Funds', ₹1.56L cr) stopped being silently deleted. */
+const rostered = sym => USE_ROSTER && ROSTER.has(normSym(sym));
+const admissible = r => !!(r && r.d && r.d[0] && r.d[1] != null && r.d[7]
+  && (!SKIP_INDUSTRIES.has(r.d[7]) || rostered(r.d[0])));
 
 function saveFreeze() {
   try {
@@ -217,7 +325,14 @@ function loadFreeze(day) {
     const s = JSON.parse(readFileSync(MEMBER_FILE, 'utf8'));
     if (s.date !== day || !Array.isArray(s.rows) || s.rows.length < MIN_FREEZE_ROWS) return null;
     const rows = new Map();
-    for (const r of s.rows) { const k = symKey(r.d && r.d[0]); if (k) rows.set(k, r); }
+    for (const r of s.rows) {
+      const k = symKey(r.d && r.d[0]);
+      // v8 DEPLOY GUARD: a membership file written by the OLD code holds ~1,940 scan-wide
+      // symbols. Without this filter they would all be carried straight back into the table
+      // for the rest of the trading day, silently undoing the Nifty-500 restriction.
+      if (k && (!USE_ROSTER || ROSTER.has(k))) rows.set(k, r);
+    }
+    if (rows.size < MIN_FREEZE_ROWS) return null;      // filtered away -> re-freeze from the live scan
     return { date: s.date, at: s.at || null, rows };
   } catch { return null; }
 }
@@ -242,8 +357,16 @@ function freezeRoster(liveRows) {
   let seen = 0, added = 0;
   for (const r of liveRows) {
     const k = symKey(r.d && r.d[0]);
-    if (!FROZEN.rows.has(k)) { if (admissible(r)) added++; continue; }
-    if (admissible(r)) { FROZEN.rows.set(k, r); seen++; }   // bad row -> keep yesterday's snapshot
+    if (!FROZEN.rows.has(k)) {
+      /* v8 self-heal: a Nifty-500 symbol must never be locked out by an earlier freeze taken
+         before a fix or restart (GROWW was inadmissible in the very first freeze of the day and
+         would have stayed missing until 15:30). Roster names are re-admitted; non-roster
+         newcomers are still ignored, which is what keeps counts flat through the session. */
+      if (admissible(r) && rostered(r.d[0])) { FROZEN.rows.set(k, r); seen++; continue; }
+      if (admissible(r)) added++;
+      continue;
+    }
+    if (admissible(r)) { FROZEN.rows.set(k, r); seen++; }   // bad row -> keep today's earlier snapshot
   }
   FROZEN_STAT = { added, carried: FROZEN.rows.size - seen };
   STATUS.membershipDate = FROZEN.date; STATUS.membershipAt = FROZEN.at; STATUS.membershipSize = FROZEN.rows.size;
@@ -254,22 +377,28 @@ function freezeRoster(liveRows) {
 function buildSectors(rows) {
   const by = {};
   for (const r of rows) {
-    const [sym, ltp, open, chg, chgOpen, vol, rvol, industry] = r.d;
-    if (!sym || ltp == null || !industry || SKIP_INDUSTRIES.has(industry)) continue;
+    const [sym, ltp, open, chg, chgOpen, vol, rvol, industry, mcapRaw] = r.d;
+    if (!sym || ltp == null || !industry) continue;
+    if (SKIP_INDUSTRIES.has(industry) && !rostered(sym)) continue;   // roster overrides the scheme skip (GROWW)
     const sector = INDUSTRY_TO_SECTOR[industry] || 'MISC';
-    const prevPct = +(+chg).toFixed(2);
-    const openPct = chgOpen == null ? null : +(+chgOpen).toFixed(2);
+    const fin = v => (v != null && Number.isFinite(+v)) ? +(+v).toFixed(2) : null;   // NaN-proof: a missing 'change' must not poison a sector sum
+    const prevPct = fin(chg);
+    const openPct = fin(chgOpen);
+    const mcap = (mcapRaw != null && +mcapRaw > 0) ? +mcapRaw : null;   // full market cap in ₹
     const prev = chg != null && +chg !== -100 ? +(ltp / (1 + (+chg) / 100)).toFixed(2) : null;
-    (by[sector] ||= { sector, up: 0, down: 0, flat: 0, noData: 0, so: 0, no: 0, sp: 0, np: 0, stocks: [] });
+    (by[sector] ||= { sector, up: 0, down: 0, flat: 0, noData: 0, so: 0, no: 0, sp: 0, np: 0,
+                      cwo: 0, cwoW: 0, cwp: 0, cwpW: 0, stocks: [] });
     const e = by[sector];
     if (openPct != null) {
       if (ltp > open) e.up++; else if (ltp < open) e.down++; else e.flat++;
       e.so += openPct; e.no++;
+      if (mcap) { e.cwo += openPct * mcap; e.cwoW += mcap; }
     } else e.noData++;
-    if (prevPct != null) { e.sp += prevPct; e.np++; }
+    if (prevPct != null) { e.sp += prevPct; e.np++; if (mcap) { e.cwp += prevPct * mcap; e.cwpW += mcap; } }
     e.stocks.push({
       sym, token: tokenOf(sym), ltp, open: open ?? null, prev,
       openPct, prevPct,
+      mcap: mcap ? Math.round(mcap / 1e7) : null,          // ₹ crore, for the frontend tooltip/weighting
       volume: vol > 0 ? vol : null,
       rvol: rvol != null ? +(+rvol).toFixed(1) : null,
       orbSize: orbOf(sym),
@@ -279,6 +408,11 @@ function buildSectors(rows) {
     sector: e.sector, up: e.up, down: e.down, flat: e.flat, noData: e.noData,
     avgOpenPct: e.no ? +(e.so / e.no).toFixed(2) : null,
     avgPrevPct: e.np ? +(e.sp / e.np).toFixed(2) : null,
+    // Market-cap weighted mean of the SAME rows. Closer to the official index than
+    // equal-weight (0.23pp vs 0.40pp mean error on 2027-01-02) but deliberately NOT
+    // the headline: index weights are free-float and the member list is NSE's, not ours.
+    capOpenPct: e.cwoW ? +(e.cwo / e.cwoW).toFixed(2) : null,
+    capPrevPct: e.cwpW ? +(e.cwp / e.cwpW).toFixed(2) : null,
     stocks: e.stocks.sort((a, b) => (b.openPct ?? -999) - (a.openPct ?? -999)),
   })).sort((a, b) => (b.avgOpenPct ?? -999) - (a.avgOpenPct ?? -999));
   if (!sectors.length) throw new Error('no sectors built');
@@ -289,13 +423,34 @@ function buildSectors(rows) {
 let CACHE = { ts: 0, sectors: null, source: null };
 let STATUS = { tvOk: null, tvErr: null, snapDate: null, orbSyms: 0, lastBuild: null,
                membershipDate: null, membershipAt: null, membershipSize: 0, membershipNew: 0, membershipCarried: 0,
-               idxOk: 0, idxErr: 0 };
+               idxOk: 0, idxErr: 0,
+               scanRows: 0, scanUnique: 0, rosterOn: false, rosterSize: 0, rosterMatched: 0,
+               rosterCovered: 0, rosterMissing: [] };
 
 function saveSnap(sectors) {
   try {
     writeFileSync(SNAP_FILE + '.tmp', JSON.stringify({ ts: Date.now(), sectors, orb: ORB_CACHE, orbTs: ORB_TS }));
     renameSync(SNAP_FILE + '.tmp', SNAP_FILE);
   } catch (e) { console.error('[realSectors] snap save fail:', e.message); }
+}
+
+/* Recompute a sector's breadth/average fields from its own rows. Used by the disk
+   fallback, where the stored aggregates belong to a wider (pre-Nifty-500) universe. */
+function recomputeAgg(s) {
+  let up = 0, down = 0, flat = 0, noData = 0, so = 0, no = 0, sp = 0, np = 0, cwo = 0, cwoW = 0, cwp = 0, cwpW = 0;
+  for (const st of (s.stocks || [])) {
+    if (st.openPct != null) {
+      if (st.ltp > st.open) up++; else if (st.ltp < st.open) down++; else flat++;
+      so += st.openPct; no++;
+      if (st.mcap) { cwo += st.openPct * st.mcap; cwoW += st.mcap; }
+    } else noData++;
+    if (st.prevPct != null) { sp += st.prevPct; np++; if (st.mcap) { cwp += st.prevPct * st.mcap; cwpW += st.mcap; } }
+  }
+  s.up = up; s.down = down; s.flat = flat; s.noData = noData;
+  s.avgOpenPct = no ? +(so / no).toFixed(2) : null;
+  s.avgPrevPct = np ? +(sp / np).toFixed(2) : null;
+  s.capOpenPct = cwoW ? +(cwo / cwoW).toFixed(2) : null;
+  s.capPrevPct = cwpW ? +(cwp / cwpW).toFixed(2) : null;
 }
 
 function loadSnap() {
@@ -306,7 +461,14 @@ function loadSnap() {
     if (s.orb) Object.assign(ORB_CACHE, s.orb);
     if (s.orbTs) Object.assign(ORB_TS, s.orbTs);
     STATUS.orbSyms = Object.keys(ORB_TS).length;
-    return s.sectors;
+    /* DEPLOY GUARD: the snapshot on disk was written by whichever version ran last. An old
+       one carries the full ~1,940-symbol scan-wide universe; if TV fails right after deploy
+       that is exactly what would be served. Filter to the roster and redo the aggregates. */
+    if (!USE_ROSTER || !Array.isArray(s.sectors)) return s.sectors;
+    return s.sectors
+      .map(x => ({ ...x, stocks: (x.stocks || []).filter(st => ROSTER.has(normSym(st.sym))) }))
+      .filter(x => x.stocks.length)
+      .map(x => { recomputeAgg(x); return x; });
   } catch { return null; }
 }
 
@@ -315,7 +477,10 @@ async function getSectors() {
   if (CACHE.sectors && Date.now() - CACHE.ts < ttl) return CACHE;
   try {
     const [rows, idx] = await Promise.all([scanTV(), fetchSectorIndices()]);
-    const sectors = applyIndices(buildSectors(freezeRoster(rows)), idx);
+    // restrictToRoster runs BEFORE the freeze, so the day's frozen map can only ever
+    // contain Nifty-500 symbols; the freeze then carries rows across transient TV gaps.
+    const sectors = applyIndices(buildSectors(freezeRoster(restrictToRoster(rows))), idx);
+    STATUS.rosterOn = USE_ROSTER;
     CACHE = { ts: Date.now(), sectors, source: 'tradingview-live' };
     STATUS.tvOk = new Date().toISOString(); STATUS.tvErr = null; STATUS.lastBuild = STATUS.tvOk;
     saveSnap(sectors);
@@ -488,7 +653,7 @@ function overlayLive(sectors, hooks) {
   if (!hooks || typeof hooks.ltp !== 'function') return { sectors, priceSource: 'tradingview (15-min delayed)' };
   let hit = 0;
   for (const s of sectors) {
-    let up = 0, down = 0, flat = 0, noData = 0, so = 0, no = 0, sp = 0, np = 0;
+    let up = 0, down = 0, flat = 0, noData = 0, so = 0, no = 0, sp = 0, np = 0, cwo = 0, cwoW = 0, cwp = 0, cwpW = 0;
     for (const st of s.stocks) {
       if (st.token && !String(st.token).startsWith('NSE:')) {
         const live = hooks.ltp(st.token);
@@ -496,13 +661,16 @@ function overlayLive(sectors, hooks) {
       }
       st.openPct = (st.ltp != null && st.open > 0) ? +(((st.ltp - st.open) / st.open) * 100).toFixed(2) : st.openPct;
       st.prevPct = (st.ltp != null && st.prev > 0) ? +(((st.ltp - st.prev) / st.prev) * 100).toFixed(2) : st.prevPct;
-      if (st.openPct != null) { if (st.ltp > st.open) up++; else if (st.ltp < st.open) down++; else flat++; so += st.openPct; no++; }
+      if (st.openPct != null) { if (st.ltp > st.open) up++; else if (st.ltp < st.open) down++; else flat++; so += st.openPct; no++;
+        if (st.mcap) { cwo += st.openPct * st.mcap; cwoW += st.mcap; } }
       else noData++;
-      if (st.prevPct != null) { sp += st.prevPct; np++; }
+      if (st.prevPct != null) { sp += st.prevPct; np++; if (st.mcap) { cwp += st.prevPct * st.mcap; cwpW += st.mcap; } }
     }
     s.up = up; s.down = down; s.flat = flat; s.noData = noData;
     s.avgOpenPct = no ? +(so / no).toFixed(2) : null;
     s.avgPrevPct = np ? +(sp / np).toFixed(2) : null;
+    s.capOpenPct = cwoW ? +(cwo / cwoW).toFixed(2) : null;   // mirror of buildSectors, recomputed on live ticks
+    s.capPrevPct = cwpW ? +(cwp / cwpW).toFixed(2) : null;
     s.stocks.sort((a, b) => (b.openPct ?? -999) - (a.openPct ?? -999));
   }
   sectors.sort((a, b) => rankKey(b) - rankKey(a));
@@ -529,7 +697,9 @@ async function realSectorsHandler(req, res) {
         lastError: STATUS.tvErr,
         priceSource: HOOKS ? 'broker-ws overlay active' : 'tradingview only (15-min delayed)',
         cacheAgeMs: c.ts ? Date.now() - c.ts : null,
-        sectors: (c.sectors || []).map(s => ({ sector: s.sector, stocks: s.stocks.length, avgOpenPct: s.avgOpenPct, avgPrevPct: s.avgPrevPct, indexPct: s.indexPct, indexName: s.indexName })),
+        roster: { on: USE_ROSTER, size: ROSTER.size, matched: STATUS.rosterMatched,
+                  missingToday: STATUS.rosterMissing, scanUnique: STATUS.scanUnique },
+        sectors: (c.sectors || []).map(s => ({ sector: s.sector, stocks: s.stocks.length, avgOpenPct: s.avgOpenPct, avgPrevPct: s.avgPrevPct, capOpenPct: s.capOpenPct, capPrevPct: s.capPrevPct, indexPct: s.indexPct, indexName: s.indexName })),
         status: STATUS,
       });
     }

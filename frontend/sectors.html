@@ -70,6 +70,9 @@
   tbody tr:hover { background:rgba(108,92,231,.07); }
   td.sym { font-weight:700; }
   tr.flash { animation:flash 1.2s ease; }
+  tr.hl td { background:rgba(108,92,231,.16); }
+  tr.hl td:first-child { box-shadow:inset 3px 0 0 #6C5CE7; }
+  .sp-head h2 em.cnt { font-style:normal; color:var(--muted); font-size:11px; margin-left:7px; letter-spacing:.4px; }
   /* v7: VC watchlist tick */
   .vc-tick { color:#a78bfa; font-weight:700; margin-left:5px; font-size:12px; cursor:help; text-shadow:0 0 6px rgba(167,139,250,.45); }
   @keyframes flash { 0%{background:rgba(108,92,231,.35)} 100%{background:transparent} }
@@ -106,6 +109,7 @@ const API = window.location.origin;
 const getToken = () => localStorage.getItem('ta_token');
 const EMO = { BANK:'🏦', FINANCIAL:'💰', IT:'💻', PHARMA:'💊', AUTO:'🚗', FMCG:'🛒', METAL:'⚙️', ENERGY:'🛢️', POWER:'⚡', REALTY:'🏗️', INFRA:'🚧', CAPITAL_GOODS:'🏭', CHEMICAL:'🧪', MEDIA:'📺', SERVICES:'🛫', MISC:'📦' };
 let SECTORS = [], ACTIVE = null, SORT_KEY = 'prevPct';
+let HL_TOKEN = '';       // stock row highlighted by search-jump; survives re-renders
 let BY = {};            // token -> stock object ref
 let ROWS = {};          // token -> {ltp, prev, open, orb} cell refs
 
@@ -171,18 +175,37 @@ function renderSectors() {
   window.scrollTo(0, keepY);
 }
 
+/* Signed descending on the active column, nulls last. The old comparator sorted by
+   Math.abs() ("biggest mover first"), so +5.71 / -4.97 / +4.88 looked unordered even
+   though the ▼ arrow promised a high→low CHANGE% list. */
+function sortedStocks(s) {
+  return [...s.stocks].sort((a, b) => (b[SORT_KEY] ?? -Infinity) - (a[SORT_KEY] ?? -Infinity));
+}
+/* Live ticks change prevPct/openPct after the table was built; re-order the existing
+   <tr> nodes in place (no innerHTML rebuild, no scroll jump, ROWS refs stay valid). */
+function resortStocks() {
+  const s = SECTORS.find(x => x.sector === ACTIVE);
+  const tb = document.querySelector('#stockPanel tbody');
+  if (!s || !tb) return;
+  const want = sortedStocks(s).map(st => st.token);
+  const kids = [...tb.children];
+  if (want.join('|') === kids.map(tr => tr.dataset.tk).join('|')) return;
+  const byTk = {};
+  for (const tr of kids) byTk[tr.dataset.tk] = tr;
+  for (const tk of want) if (byTk[tk]) tb.appendChild(byTk[tk]);
+}
 function renderStocks() {
   const el = document.getElementById('stockPanel');
   const s = SECTORS.find(x => x.sector === ACTIVE);
   if (!s) { el.innerHTML = '<div class="empty">👈 Select a sector</div>'; ROWS = {}; return; }
-  const stocks = [...s.stocks].sort((a, b) => Math.abs(b[SORT_KEY] ?? 0) - Math.abs(a[SORT_KEY] ?? 0));
+  const stocks = sortedStocks(s);
   el.innerHTML = `
     <div class="sp-head">
-      <h2>${EMO[s.sector] || '📦'} ${s.sector}</h2>
+      <h2>${EMO[s.sector] || '📦'} ${s.sector}<em class="cnt">${s.stocks.length} stocks</em></h2>
       <span class="avg mono" data-h="idx" title="official exchange index"></span>
       <span class="avg mono ${cls(s.avgOpenPct)}" style="font-size:10.5px" data-h="open"></span>
       <span class="avg mono ${cls(s.avgPrevPct)}" style="font-size:10.5px" data-h="prev"></span>
-      <span class="sub mono">biggest mover first · ${SORT_KEY === 'prevPct' ? 'CHANGE%' : 'OPEN%'}</span>
+      <span class="sub mono">${SORT_KEY === 'prevPct' ? 'CHANGE%' : 'OPEN%'} high → low</span>
     </div>
     <div class="sp-body">
       <table>
@@ -196,7 +219,7 @@ function renderStocks() {
         </tr></thead>
         <tbody>
           ${stocks.map(st => `
-                       <tr data-tk="${st.token}">
+                       <tr data-tk="${st.token}"${st.token === HL_TOKEN ? ' class="hl"' : ''}>
               <td class="sym">${st.sym}</td>
               <td class="mono c-ltp"></td>
               <td class="mono c-vol"></td>
@@ -310,7 +333,7 @@ function startSSE() {
         dirty.add(st.sectorRef);
       }
       for (const s of SECTORS) if (dirty.has(s)) recomputeSector(s);
-      paintCards(); paintRows(); paintHead();
+      paintCards(); paintRows(); paintHead(); resortStocks();
     } catch {}
   };
   sse.onerror = () => {};   // auto-reconnects
@@ -320,7 +343,7 @@ function startSSE() {
 /* When the backend has no current build, nothing is shown. Values from the last successful
    render are dropped instead of being kept on screen and read as live. */
 function clearLive() {
-  SECTORS = []; BY = {}; ROWS = {}; CARDS = {}; orderSig = '';
+  SECTORS = []; BY = {}; ROWS = {}; CARDS = {}; orderSig = ''; HL_TOKEN = '';
   document.getElementById('sectorList').innerHTML = '';
   document.getElementById('stockPanel').innerHTML = '<div class="empty">—</div>';
   document.getElementById('wrap').style.display = 'none';
@@ -352,7 +375,7 @@ async function load() {
     if (ACTIVE && !SECTORS.find(x => x.sector === ACTIVE)) ACTIVE = null;
     if (!ACTIVE && SECTORS.length) ACTIVE = SECTORS[0].sector;
     if (sig !== orderSig) { orderSig = sig; renderSectors(); renderStocks(); }
-    else { paintCards(); paintRows(); paintHead(); }
+    else { paintCards(); paintRows(); paintHead(); resortStocks(); }
   } catch (e) {
     console.error('sector load failed:', e);
     clearLive();
@@ -392,6 +415,7 @@ document.addEventListener('keydown', e => {
 function jump(sec, token) {
   drop.style.display = 'none';
   q.value = '';
+  HL_TOKEN = token;
   pick(sec);
   setTimeout(() => {
     const tr = document.querySelector(`tr[data-tk="${token}"]`);

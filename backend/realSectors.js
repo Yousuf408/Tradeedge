@@ -23,8 +23,12 @@
      PERF      : sector headline % = official NSE sector index (CNXMEDIA, CNXIT,
                  ...) from Yahoo, same number TradingView's index chart shows.
                  sectors[] is sorted by it, so sectors[0] = today's best sector.
-     FALLBACK  : last good snapshot on disk (.realSectors_snapshot.json) if
-                 network/TV is down — page never shows stale/wrong mix.
+     NO-FALLBACK: DATA POLICY — the API only ever returns values from the CURRENT
+                 live build. If TV / the index feed fails, the request errors out
+                 and the page shows "—". A previous poll's or a previous DAY's
+                 number is never substituted for the current one. The on-disk
+                 snapshot (.realSectors_snapshot.json) is kept purely to warm the
+                 ORB cache after a restart; its sectors[] are never served.
      ENRICH    : "CANDLE SIZE <=9:30" (first 15-min candle) from Yahoo Finance
                  15m chart, background-cached for top movers of each sector.
 
@@ -268,7 +272,7 @@ function buildSectors(rows) {
       openPct, prevPct,
       volume: vol > 0 ? vol : null,
       rvol: rvol != null ? +(+rvol).toFixed(1) : null,
-      orbSize: ORB_CACHE[sym] ?? null,
+      orbSize: orbOf(sym),
     });
   }
   const sectors = Object.values(by).map(e => ({
@@ -318,9 +322,9 @@ async function getSectors() {
     queueOrbWarm(sectors);
   } catch (e) {
     STATUS.tvErr = e.message;
-    const snap = loadSnap();
-    if (snap) CACHE = { ts: Date.now(), sectors: applyIndices(snap, IDX_CACHE.map), source: 'snapshot:' + (STATUS.snapDate || '?') };
-    else if (!CACHE.sectors) throw e;
+    // No snapshot fallback: an older build must never be returned as if it were live.
+    CACHE = { ts: 0, sectors: null, source: null };
+    throw e;
   }
   return CACHE;
 }
@@ -346,7 +350,7 @@ function queueOrbWarm(sectors) {
   const need = [];
   for (const s of sectors) for (const st of s.stocks.slice(0, 10)) {   // top movers per sector
     const sym = st.sym;
-    if (ORB_CACHE[sym] == null || Date.now() - (ORB_TS[sym] || 0) > ttl) need.push(sym);
+    if (orbOf(sym) == null || Date.now() - (ORB_TS[sym] || 0) > ttl) need.push(sym);
   }
   const batch = need.slice(0, 60);   // rate-limit friendly: 60 per cycle, rest next cycle
   (async () => {
@@ -359,6 +363,15 @@ function queueOrbWarm(sectors) {
   })();
 }
 const ORB_TS = {};
+const istDayOf = ms => new Date(ms + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+/* CANDLE SIZE <=9:30 is a TODAY-only number. The snapshot on disk carries the previous
+   session's ORB values to warm the cache after a restart — showing those as today's candle
+   would be exactly the wrong-day leak this file forbids, so an entry is only usable when it
+   was captured in the current IST session. */
+const orbOf = sym => {
+  const t = ORB_TS[sym];
+  return (t && istDayOf(t) === istDay()) ? (ORB_CACHE[sym] ?? null) : null;
+};
 
 /* ------------------------- official NSE sector indices (Yahoo Finance) ----
    Sector ka headline performance NSE ke OFFICIAL sector index se aata hai
@@ -414,9 +427,10 @@ async function fetchIndex(sym) {
   if (pct == null) pct = Number.isFinite(+m.regularMarketChangePercent) ? +m.regularMarketChangePercent : null;
   if (pct == null) throw new Error('yahoo pct');
   return { name: m.shortName || m.longName || sym, ltp: +ltp, pct: +pct.toFixed(2),
-           prev: prev != null ? +(+prev).toFixed(2) : null, fetchedAt: Date.now() };
+           prev: prev != null ? +(+prev).toFixed(2) : null,
+           qDay,                                // session the quote belongs to
+           day: istDay(), fetchedAt: Date.now() };
 }
-const IDX_STALE_MS = 4 * 24 * 3600 * 1000;   // weekend + 1 din buffer; isse purana entry drop
 async function fetchSectorIndices() {
   if (Object.keys(IDX_CACHE.map).length && Date.now() - IDX_CACHE.ts < IDX_TTL) return IDX_CACHE.map;
   const entries = Object.entries(SECTOR_INDEX);
@@ -432,20 +446,26 @@ async function fetchSectorIndices() {
       }
     }));
   }
-  // MERGE, replace nahi: poll me ek symbol fail ho to uska last-good value bana rahe.
-  // Purana code partial map se cache overwrite karta tha — isi se transient Yahoo error pe
-  // POWER/CHEMICAL computed fallback pe gir gaye the (2-Jan: +0.91/+0.90 instead of -0.12/+0.15).
-  const now = Date.now();
-  const kept = {};
-  for (const [k, v] of Object.entries(IDX_CACHE.map)) if (v && now - (v.fetchedAt || 0) < IDX_STALE_MS) kept[k] = v;
-  IDX_CACHE = { ts: now, map: { ...kept, ...out } };
-  STATUS.idxOk = Object.keys(IDX_CACHE.map).filter(k => SECTOR_INDEX[k]).length;
+  // FRESH-ONLY, no last-good merge: a sector whose index fetch failed this poll
+  // returns nothing, so its headline is "—". Carrying an older value forward (the
+  // old 4-day buffer) is what made a failed POWER fetch print Friday's +0.91 as if
+  // it were today's. Cache lifetime is now a single poll (IDX_TTL), never a day.
+  IDX_CACHE = { ts: Date.now(), map: out };
+  STATUS.idxOk = Object.keys(out).filter(k => SECTOR_INDEX[k]).length;
   STATUS.idxErr = entries.length - Object.keys(out).length;
   return IDX_CACHE.map;
 }
+/* A cached entry is only usable if it belongs to the current session: fetched today,
+   and (while the market is open) actually ticking today. Anything else is "no data". */
+function liveIndex(i) {
+  if (!i) return null;
+  if (i.day !== istDay()) return null;
+  if (marketOpen() && i.qDay && i.qDay !== istDay()) return null;
+  return i;
+}
 function applyIndices(sectors, idx) {
   for (const s of sectors) {
-    const i = idx[s.sector];
+    const i = liveIndex(idx[s.sector]);
     s.indexName = i ? i.name : null;
     s.indexLtp  = i ? i.ltp  : null;
     s.indexPct  = i ? i.pct  : null;
@@ -505,7 +525,8 @@ async function realSectorsHandler(req, res) {
     if (url.includes('/api/sectors/meta')) {
       const c = await getSectors().catch(() => CACHE);
       return send(200, {
-        ok: true, source: c.source, marketOpen: marketOpen(),
+        ok: true, live: !!(c && c.sectors), source: c.source, marketOpen: marketOpen(),
+        lastError: STATUS.tvErr,
         priceSource: HOOKS ? 'broker-ws overlay active' : 'tradingview only (15-min delayed)',
         cacheAgeMs: c.ts ? Date.now() - c.ts : null,
         sectors: (c.sectors || []).map(s => ({ sector: s.sector, stocks: s.stocks.length, avgOpenPct: s.avgOpenPct, avgPrevPct: s.avgPrevPct, indexPct: s.indexPct, indexName: s.indexName })),
@@ -525,7 +546,7 @@ async function realSectorsHandler(req, res) {
     }
     return send(404, { ok: false, error: 'not found' });
   } catch (e) {
-    return send(502, { ok: false, error: e.message, status: STATUS });
+    return send(502, { ok: false, dataUnavailable: true, error: e.message, status: STATUS });
   }
 }
 

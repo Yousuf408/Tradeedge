@@ -83,6 +83,7 @@
   <div id="loginWarn" class="loginwarn" style="display:none">
     🔐 Not logged in. <a href="/index.html" target="_top">Open TradeAlgo Pro & sign in</a>, then return here.
   </div>
+  <div id="dataWarn" class="loginwarn" style="display:none"></div>
   <div class="wrap" id="wrap" style="display:none">
     <div class="sector-list" id="sectorList"></div>
     <div class="stock-col">
@@ -140,10 +141,11 @@ const fmtL = v => v == null ? '—' : '₹' + (+v).toLocaleString('en-IN', { min
 const cls = v => v == null ? 'flatc' : (v > 0 ? 'up' : v < 0 ? 'down' : 'flatc');
 const sgn = v => v == null ? '—' : (v > 0 ? '+' : '') + v.toFixed(2) + '%';
 const pct = (ltp, base) => (ltp && base && base > 0) ? +(((ltp - base) / base) * 100).toFixed(2) : null;
-// Headline % = official exchange index (TradingView/NSE wala number). avgPrevPct sirf fallback
-// (MISC jahan koi index nahi). avgOpenPct ab sirf reference ke liye header me dikhta hai.
-const headPct = s => s.indexPct ?? s.avgPrevPct ?? 0;
-const headTag = s => s.indexPct != null ? (s.indexName || 'index') : 'computed avg (no index)';
+// Headline % = the OFFICIAL exchange index, current session only. No substitute value ever:
+// if the index fetch failed the backend returns null and we render "—" (never the constituents'
+// average, never 0, never the previous day's number). avgPrevPct/avgOpenPct stay as separate,
+// explicitly labelled reference lines — they are computed, not the sector's official % .
+const headPct = s => s.indexPct ?? null;
 
 function indexBy() {
   BY = {};
@@ -153,19 +155,14 @@ function indexBy() {
 /* ---------- structural renders ---------- */
 function renderSectors() {
   const keepY = window.scrollY;
-  const maxAbs = Math.max(0.3, ...SECTORS.map(s => Math.abs(headPct(s))));
-  document.getElementById('sectorList').innerHTML = SECTORS.map(s => {
-    const v = headPct(s);
-    const w = Math.max(2, Math.abs(v) / maxAbs * 100);
-    return `
+  document.getElementById('sectorList').innerHTML = SECTORS.map(s => `
     <div class="row ${ACTIVE === s.sector ? 'active' : ''}" data-sec="${s.sector}" onclick="pick('${s.sector}')"
-         title="${s.sector} · ${headTag(s)} ${sgn(s.indexPct ?? s.avgPrevPct)} · vs open: ${sgn(s.avgOpenPct)} · vs prev(avg): ${sgn(s.avgPrevPct)}">
+         title="${s.sector} · ${s.indexPct != null ? (s.indexName || 'index') + ' ' + sgn(s.indexPct) : 'official index unavailable'} · vs open(avg): ${sgn(s.avgOpenPct)} · vs prev(avg): ${sgn(s.avgPrevPct)}">
       <span class="nm">${EMO[s.sector] || '📦'} ${s.sector}<em>${s.stocks.length}</em></span>
       <span class="ud mono"></span>
       <span class="pc mono"></span>
       <span class="barzone"><i class="bar"></i></span>
-    </div>`;
-  }).join('');
+    </div>`).join('');
   CARDS = {};
   document.querySelectorAll('#sectorList .row').forEach(el => {
     CARDS[el.dataset.sec] = { ud: el.querySelector('.ud'), pc: el.querySelector('.pc'), bar: el.querySelector('.bar') };
@@ -233,12 +230,12 @@ function paintCards() {
     const c = CARDS[s.sector];
     if (!c) continue;
     const v = headPct(s);
-    const maxAbs = Math.max(0.3, ...SECTORS.map(x => Math.abs(headPct(x))));
-    c.pc.textContent = sgn(headPct(s));
-    c.pc.className = 'pc mono ' + cls(headPct(s));
+    const maxAbs = Math.max(0.3, ...SECTORS.map(x => Math.abs(headPct(x) ?? 0)));
+    c.pc.textContent = sgn(v);
+    c.pc.className = 'pc mono ' + cls(v);
     c.ud.innerHTML = `${s.up}<span class="up">↑</span> ${s.down}<span class="down">↓</span>${s.flat ? ` ${s.flat}<span class="flatc">=</span>` : ''}${s.noData ? ` ${s.noData}<span class="flatc">nd</span>` : ''}`;
-    c.bar.className = 'bar ' + (v >= 0 ? 'pos' : 'neg');
-    c.bar.style.width = Math.max(2, Math.abs(v) / maxAbs * 100) + '%';
+    c.bar.className = 'bar' + (v == null ? '' : v >= 0 ? ' pos' : ' neg');
+    c.bar.style.width = v == null ? '0%' : Math.max(2, Math.abs(v) / maxAbs * 100) + '%';
   }
 }
 
@@ -269,7 +266,12 @@ function paintHead() {
   if (!s) return;
   const el = document.getElementById('stockPanel');
   const hi = el.querySelector('[data-h="idx"]'), ho = el.querySelector('[data-h="open"]'), hp = el.querySelector('[data-h="prev"]');
-  if (hi) { hi.textContent = sgn(headPct(s)) + ' ' + headTag(s); hi.className = 'avg mono ' + cls(headPct(s)); }
+  if (hi) {
+    const iv = headPct(s);
+    hi.textContent = iv == null ? '— no live index' : sgn(iv) + ' ' + (s.indexName || 'index');
+    hi.title = 'official exchange index · vs open(avg): ' + sgn(s.avgOpenPct) + ' · vs prev(avg): ' + sgn(s.avgPrevPct);
+    hi.className = 'avg mono ' + cls(iv);
+  }
   if (ho) { ho.textContent = sgn(s.avgOpenPct) + ' vs open'; ho.className = 'avg mono ' + cls(s.avgOpenPct); }
   if (hp) { hp.textContent = sgn(s.avgPrevPct) + ' vs prev'; hp.className = 'avg mono ' + cls(s.avgPrevPct); }
 }
@@ -315,14 +317,32 @@ function startSSE() {
 }
 
 /* ---------- 5s poll: refresh orb sizes/counts; re-render only if structure changed ---------- */
+/* When the backend has no current build, nothing is shown. Values from the last successful
+   render are dropped instead of being kept on screen and read as live. */
+function clearLive() {
+  SECTORS = []; BY = {}; ROWS = {}; CARDS = {}; orderSig = '';
+  document.getElementById('sectorList').innerHTML = '';
+  document.getElementById('stockPanel').innerHTML = '<div class="empty">—</div>';
+  document.getElementById('wrap').style.display = 'none';
+}
+function failLive(msg) {
+  const w = document.getElementById('dataWarn');
+  w.style.display = 'block';
+  w.textContent = '\u26a0\ufe0f ' + msg + ' — live sector values cleared (no previous-day fallback), retrying every 5s\u2026';
+}
 async function load() {
   const tk = getToken();
   if (!tk) { document.getElementById('loginWarn').style.display = 'block'; return; }
   try {
     const r = await fetch(API + '/api/sectors', { headers: { Authorization: 'Bearer ' + tk } });
     if (r.status === 401) { document.getElementById('loginWarn').style.display = 'block'; return; }
-    const d = await r.json();
-    if (!d || !d.sectors) return;
+    const d = await r.json().catch(() => null);
+    if (!r.ok || !d || !Array.isArray(d.sectors) || !d.sectors.length) {
+      clearLive();
+      failLive(d && d.error ? 'Live data unavailable: ' + d.error : 'Live data unavailable (HTTP ' + r.status + ')');
+      return;
+    }
+    document.getElementById('dataWarn').style.display = 'none';
     document.getElementById('wrap').style.display = 'grid';
     document.getElementById('loginWarn').style.display = 'none';
     const sig = d.sectors.map(s => s.sector).join(',');
@@ -333,7 +353,11 @@ async function load() {
     if (!ACTIVE && SECTORS.length) ACTIVE = SECTORS[0].sector;
     if (sig !== orderSig) { orderSig = sig; renderSectors(); renderStocks(); }
     else { paintCards(); paintRows(); paintHead(); }
-  } catch (e) { console.error('sector load failed:', e); }
+  } catch (e) {
+    console.error('sector load failed:', e);
+    clearLive();
+    failLive('Network error — no live response from /api/sectors');
+  }
 }
 
 function pick(sec) { ACTIVE = sec; renderSectors(); renderStocks(); }

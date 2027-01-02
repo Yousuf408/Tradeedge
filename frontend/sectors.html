@@ -105,6 +105,7 @@
   </div>
 
 <script>
+console.log('[sectors.html] build v3 — signed sort, # column, persistent jump highlight');
 const API = window.location.origin;
 const getToken = () => localStorage.getItem('ta_token');
 const EMO = { BANK:'🏦', FINANCIAL:'💰', IT:'💻', PHARMA:'💊', AUTO:'🚗', FMCG:'🛒', METAL:'⚙️', ENERGY:'🛢️', POWER:'⚡', REALTY:'🏗️', INFRA:'🚧', CAPITAL_GOODS:'🏭', CHEMICAL:'🧪', MEDIA:'📺', SERVICES:'🛫', MISC:'📦' };
@@ -193,6 +194,13 @@ function resortStocks() {
   const byTk = {};
   for (const tr of kids) byTk[tr.dataset.tk] = tr;
   for (const tk of want) if (byTk[tk]) tb.appendChild(byTk[tk]);
+  numberRows();
+}
+/* Serial 1,2,3… follows the on-screen order, so it stays correct after live re-sorts. */
+function numberRows() {
+  const tb = document.querySelector('#stockPanel tbody');
+  if (!tb) return;
+  [...tb.children].forEach((tr, i) => { const c = tr.querySelector('.c-idx'); if (c) c.textContent = i + 1; });
 }
 function renderStocks() {
   const el = document.getElementById('stockPanel');
@@ -205,11 +213,12 @@ function renderStocks() {
       <span class="avg mono" data-h="idx" title="official exchange index"></span>
       <span class="avg mono ${cls(s.avgOpenPct)}" style="font-size:10.5px" data-h="open"></span>
       <span class="avg mono ${cls(s.avgPrevPct)}" style="font-size:10.5px" data-h="prev"></span>
-      <span class="sub mono">${SORT_KEY === 'prevPct' ? 'CHANGE%' : 'OPEN%'} high → low</span>
+      <span class="sub mono">${SORT_KEY === 'prevPct' ? 'CHANGE%' : 'OPEN%'} high → low · v3</span>
     </div>
     <div class="sp-body">
       <table>
                <thead><tr>
+          <th>#</th>
           <th>STOCK</th><th>LTP</th>
           <th>VOLUME</th>
           <th>RVOL</th>
@@ -218,8 +227,9 @@ function renderStocks() {
           <th>CANDLE SIZE ≤9:30</th>
         </tr></thead>
         <tbody>
-          ${stocks.map(st => `
+          ${stocks.map((st, i) => `
                        <tr data-tk="${st.token}"${st.token === HL_TOKEN ? ' class="hl"' : ''}>
+              <td class="mono c-idx">${i + 1}</td>
               <td class="sym">${st.sym}</td>
               <td class="mono c-ltp"></td>
               <td class="mono c-vol"></td>

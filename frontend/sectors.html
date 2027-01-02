@@ -7,6 +7,9 @@
 <title>Sector Analysis — TradeAlgo Pro</title>
 <!-- v6 (2026-10-27): search box stock-section me table ke upar; Shift+S shortcut; top header strip removed -->
 <!-- v7 (2026-11-02): VC watchlist tick (✓ purple) stock ke naam ke aage; /api/screener/vc se; 15-min refresh -->
+<!-- v8 (2027-01-02): table = Nifty 500 roster only (backend se); headline % abhi bhi OFFICIAL
+     exchange index (TradingView-match). Naya "+x.xx% cap-wtd" line: inhi Nifty 500 stocks ka
+     market-cap weighted average. Search-jump highlight 1s -> 10s, re-render/re-sort safe. -->
 <style>
   :root {
     --bg:#0d1021; --panel:#151a2e; --panel2:#1b2140; --border:#262d4a;
@@ -70,8 +73,12 @@
   tbody tr:hover { background:rgba(108,92,231,.07); }
   td.sym { font-weight:700; }
   tr.flash { animation:flash 1.2s ease; }
-  tr.hl td { background:rgba(108,92,231,.16); }
+  tr.hl td { background:rgba(108,92,231,.20); }
   tr.hl td:first-child { box-shadow:inset 3px 0 0 #6C5CE7; }
+  /* v8: highlight 10s tak dikhe — right edge marker + naam ka color, warna row
+     re-sort ke baad nazar se gir jaati thi (flash animation sirf 1.2s chalti thi). */
+  tr.hl td:last-child { box-shadow:inset -3px 0 0 #6C5CE7; }
+  tr.hl .sym { color:#c4b5fd; }
   .sp-head h2 em.cnt { font-style:normal; color:var(--muted); font-size:11px; margin-left:7px; letter-spacing:.4px; }
   /* v7: VC watchlist tick */
   .vc-tick { color:#a78bfa; font-weight:700; margin-left:5px; font-size:12px; cursor:help; text-shadow:0 0 6px rgba(167,139,250,.45); }
@@ -105,12 +112,18 @@
   </div>
 
 <script>
-console.log('[sectors.html] build v3 — signed sort, # column, persistent jump highlight');
+console.log('[sectors.html] build v8 — Nifty 500 table, official index headline, cap-wtd line, 10s jump highlight');
 const API = window.location.origin;
 const getToken = () => localStorage.getItem('ta_token');
 const EMO = { BANK:'🏦', FINANCIAL:'💰', IT:'💻', PHARMA:'💊', AUTO:'🚗', FMCG:'🛒', METAL:'⚙️', ENERGY:'🛢️', POWER:'⚡', REALTY:'🏗️', INFRA:'🚧', CAPITAL_GOODS:'🏭', CHEMICAL:'🧪', MEDIA:'📺', SERVICES:'🛫', MISC:'📦' };
 let SECTORS = [], ACTIVE = null, SORT_KEY = 'prevPct';
-let HL_TOKEN = '';       // stock row highlighted by search-jump; survives re-renders
+/* v8 (2027-01-02): the search-jump highlight used to last ~1s. Two things caused it:
+   the `flash` animation is 1.2-1.3s, and `hl` was only applied by the innerHTML template —
+   so any re-render/re-sort that did not rebuild the table simply never re-asserted it, and
+   live re-sorts move the row away from where you were looking. The class is now driven by an
+   explicit deadline and re-asserted after every render, sort and tick. */
+const HL_MS = 10000;
+let HL_TOKEN = '', HL_UNTIL = 0;
 let BY = {};            // token -> stock object ref
 let ROWS = {};          // token -> {ltp, prev, open, orb} cell refs
 
@@ -157,12 +170,28 @@ function indexBy() {
   for (const s of SECTORS) for (const st of s.stocks) BY[st.token] = st;
 }
 
+/* ---------- v8: search-jump highlight with a real deadline ---------- */
+const hlActive = () => !!HL_TOKEN && Date.now() < HL_UNTIL;
+/* Idempotent: safe to call after every render, re-sort and tick. Clears stale marks
+   (a row that stopped being the target, or whose deadline expired) and re-applies the
+   live one, so the highlight survives both innerHTML rebuilds and node re-ordering. */
+function applyHighlight(scroll) {
+  document.querySelectorAll('tbody tr.hl').forEach(tr => { if (!hlActive() || tr.dataset.tk !== HL_TOKEN) tr.classList.remove('hl'); });
+  if (!hlActive()) return null;
+  const tr = document.querySelector(`tbody tr[data-tk="${CSS.escape(HL_TOKEN)}"]`);
+  if (!tr) return null;
+  tr.classList.add('hl');
+  if (scroll) tr.scrollIntoView({ block: 'center' });
+  return tr;
+}
+function clearHighlight() { HL_TOKEN = ''; HL_UNTIL = 0; applyHighlight(false); }
+
 /* ---------- structural renders ---------- */
 function renderSectors() {
   const keepY = window.scrollY;
   document.getElementById('sectorList').innerHTML = SECTORS.map(s => `
     <div class="row ${ACTIVE === s.sector ? 'active' : ''}" data-sec="${s.sector}" onclick="pick('${s.sector}')"
-         title="${s.sector} · ${s.indexPct != null ? (s.indexName || 'index') + ' ' + sgn(s.indexPct) : 'official index unavailable'} · vs open(avg): ${sgn(s.avgOpenPct)} · vs prev(avg): ${sgn(s.avgPrevPct)}">
+         title="${s.sector} · OFFICIAL ${s.indexPct != null ? (s.indexName || 'index') + ' ' + sgn(s.indexPct) : 'index unavailable'} · cap-wtd(${s.stocks.length} Nifty 500 stocks): ${sgn(s.capPrevPct)} · equal-avg: ${sgn(s.avgPrevPct)} · vs open(avg): ${sgn(s.avgOpenPct)}">
       <span class="nm">${EMO[s.sector] || '📦'} ${s.sector}<em>${s.stocks.length}</em></span>
       <span class="ud mono"></span>
       <span class="pc mono"></span>
@@ -195,6 +224,7 @@ function resortStocks() {
   for (const tr of kids) byTk[tr.dataset.tk] = tr;
   for (const tk of want) if (byTk[tk]) tb.appendChild(byTk[tk]);
   numberRows();
+  applyHighlight(false);   // v8: re-sort ke baad bhi target row marked rahe
 }
 /* Serial 1,2,3… follows the on-screen order, so it stays correct after live re-sorts. */
 function numberRows() {
@@ -209,11 +239,12 @@ function renderStocks() {
   const stocks = sortedStocks(s);
   el.innerHTML = `
     <div class="sp-head">
-      <h2>${EMO[s.sector] || '📦'} ${s.sector}<em class="cnt">${s.stocks.length} stocks</em></h2>
+      <h2>${EMO[s.sector] || '📦'} ${s.sector}<em class="cnt">${s.stocks.length} Nifty 500 stocks</em></h2>
       <span class="avg mono" data-h="idx" title="official exchange index"></span>
+      <span class="avg mono ${cls(s.capPrevPct)}" style="font-size:10.5px" data-h="cap"></span>
       <span class="avg mono ${cls(s.avgOpenPct)}" style="font-size:10.5px" data-h="open"></span>
       <span class="avg mono ${cls(s.avgPrevPct)}" style="font-size:10.5px" data-h="prev"></span>
-      <span class="sub mono">${SORT_KEY === 'prevPct' ? 'CHANGE%' : 'OPEN%'} high → low · v3</span>
+      <span class="sub mono">${SORT_KEY === 'prevPct' ? 'CHANGE%' : 'OPEN%'} high → low · v8</span>
     </div>
     <div class="sp-body">
       <table>
@@ -228,7 +259,7 @@ function renderStocks() {
         </tr></thead>
         <tbody>
           ${stocks.map((st, i) => `
-                       <tr data-tk="${st.token}"${st.token === HL_TOKEN ? ' class="hl"' : ''}>
+                       <tr data-tk="${st.token}"${st.token === HL_TOKEN && hlActive() ? ' class="hl"' : ''}>
               <td class="mono c-idx">${i + 1}</td>
               <td class="sym">${st.sym}</td>
               <td class="mono c-ltp"></td>
@@ -255,6 +286,7 @@ function renderStocks() {
   paintRows();
   paintHead();
   applyVCTicks();   // v7: re-render ke baad ticks wapas lagao
+  applyHighlight(false);   // v8: rebuild ke baad highlight dobara (10s deadline tak)
 }
 
 /* ---------- targeted paints (no re-render, no scroll jump) ---------- */
@@ -298,30 +330,37 @@ function paintHead() {
   const s = SECTORS.find(x => x.sector === ACTIVE);
   if (!s) return;
   const el = document.getElementById('stockPanel');
-  const hi = el.querySelector('[data-h="idx"]'), ho = el.querySelector('[data-h="open"]'), hp = el.querySelector('[data-h="prev"]');
+  const hi = el.querySelector('[data-h="idx"]'), hc = el.querySelector('[data-h="cap"]'), ho = el.querySelector('[data-h="open"]'), hp = el.querySelector('[data-h="prev"]');
   if (hi) {
     const iv = headPct(s);
     hi.textContent = iv == null ? '— no live index' : sgn(iv) + ' ' + (s.indexName || 'index');
-    hi.title = 'official exchange index · vs open(avg): ' + sgn(s.avgOpenPct) + ' · vs prev(avg): ' + sgn(s.avgPrevPct);
+    hi.title = 'OFFICIAL exchange index — same number as TradingView. Not computed from this table.';
     hi.className = 'avg mono ' + cls(iv);
   }
-  if (ho) { ho.textContent = sgn(s.avgOpenPct) + ' vs open'; ho.className = 'avg mono ' + cls(s.avgOpenPct); }
-  if (hp) { hp.textContent = sgn(s.avgPrevPct) + ' vs prev'; hp.className = 'avg mono ' + cls(s.avgPrevPct); }
+  if (hc) { hc.textContent = sgn(s.capPrevPct) + ' cap-wtd'; hc.className = 'avg mono ' + cls(s.capPrevPct);
+    hc.title = 'market-cap weighted mean of the Nifty 500 stocks listed below (vs prev close). Closer to the official index than the plain average, but still NOT it: index members and free-float weights differ.'; }
+  if (ho) { ho.textContent = sgn(s.avgOpenPct) + ' vs open'; ho.className = 'avg mono ' + cls(s.avgOpenPct);
+    ho.title = 'equal-weight average of the stocks below, vs today\'s open'; }
+  if (hp) { hp.textContent = sgn(s.avgPrevPct) + ' vs prev'; hp.className = 'avg mono ' + cls(s.avgPrevPct);
+    hp.title = 'equal-weight average of the stocks below, vs prev close (breadth, not index performance)'; }
 }
 
 function recomputeSector(s) {
-  let up = 0, down = 0, flat = 0, noData = 0, so = 0, no = 0, sp = 0, np = 0;
+  let up = 0, down = 0, flat = 0, noData = 0, so = 0, no = 0, sp = 0, np = 0, cwo = 0, cwoW = 0, cwp = 0, cwpW = 0;
   for (const st of s.stocks) {
     if (st.ltp == null || st.ltp <= 0) { noData++; continue; }
     if (st.openPct != null) {
       if (st.ltp > st.open) up++; else if (st.ltp < st.open) down++; else flat++;
       so += st.openPct; no++;
+      if (st.mcap) { cwo += st.openPct * st.mcap; cwoW += st.mcap; }
     } else noData++;
-    if (st.prevPct != null) { sp += st.prevPct; np++; }
+    if (st.prevPct != null) { sp += st.prevPct; np++; if (st.mcap) { cwp += st.prevPct * st.mcap; cwpW += st.mcap; } }
   }
   s.up = up; s.down = down; s.flat = flat; s.noData = noData;
   s.avgOpenPct = no ? +(so / no).toFixed(2) : null;
   s.avgPrevPct = np ? +(sp / np).toFixed(2) : null;
+  s.capOpenPct = cwoW ? +(cwo / cwoW).toFixed(2) : null;
+  s.capPrevPct = cwpW ? +(cwp / cwpW).toFixed(2) : null;
 }
 
 /* ---------- realtime via SSE (WebSocket-fed ticks) ---------- */
@@ -353,7 +392,7 @@ function startSSE() {
 /* When the backend has no current build, nothing is shown. Values from the last successful
    render are dropped instead of being kept on screen and read as live. */
 function clearLive() {
-  SECTORS = []; BY = {}; ROWS = {}; CARDS = {}; orderSig = ''; HL_TOKEN = '';
+  SECTORS = []; BY = {}; ROWS = {}; CARDS = {}; orderSig = ''; HL_TOKEN = ''; HL_UNTIL = 0;
   document.getElementById('sectorList').innerHTML = '';
   document.getElementById('stockPanel').innerHTML = '<div class="empty">—</div>';
   document.getElementById('wrap').style.display = 'none';
@@ -403,7 +442,13 @@ q.addEventListener('input', () => {
   const v = q.value.trim().toUpperCase();
   if (!v) { drop.style.display = 'none'; return; }
   const hits = Object.values(BY).filter(st => st.sym.includes(v)).slice(0, 8);
-  if (!hits.length) { drop.style.display = 'none'; return; }
+  if (!hits.length) {
+    /* v8: the table is the Nifty 500 universe now, so "no match" usually means
+       "that stock is not in the universe", not "the search is broken". Say which. */
+    drop.innerHTML = `<div style="cursor:default;color:var(--muted)">— ${v} · Nifty 500 me nahi<span class="sec">—</span></div>`;
+    drop.style.display = 'block';
+    return;
+  }
   drop.innerHTML = hits.map(st => {
     const sec = SECTORS.find(s => s.stocks.includes(st))?.sector || st.sectorRef || '?';
     return `<div onclick="jump('${sec}','${st.token}')"><b>${st.sym}</b><span class="mono">${fmtL(st.ltp)}</span><span class="sec">${sec}</span></div>`;
@@ -425,16 +470,16 @@ document.addEventListener('keydown', e => {
 function jump(sec, token) {
   drop.style.display = 'none';
   q.value = '';
-  HL_TOKEN = token;
-  pick(sec);
-  setTimeout(() => {
-    const tr = document.querySelector(`tr[data-tk="${token}"]`);
-    if (tr) { tr.scrollIntoView({ block: 'center' }); tr.classList.add('flash'); setTimeout(() => tr.classList.remove('flash'), 1300); }
-  }, 60);
+  HL_TOKEN = token; HL_UNTIL = Date.now() + HL_MS;   // v8: 10 second ka deadline
+  pick(sec);                                          // renderStocks() -> applyHighlight() class laga deta hai
+  setTimeout(() => applyHighlight(true), 60);         // ek hi baar center me scroll
+  const tr0 = document.querySelector(`tr[data-tk="${CSS.escape(token)}"]`);
+  if (tr0) { tr0.classList.add('flash'); setTimeout(() => tr0.classList.remove('flash'), 1300); }
 }
 
 setInterval(() => {
   document.getElementById('clock').textContent = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(11, 19) + ' IST';
+  if (HL_TOKEN && !hlActive()) { HL_TOKEN = ''; applyHighlight(false); }   // v8: deadline khatam -> highlight hatao
 }, 1000);
 
 load();

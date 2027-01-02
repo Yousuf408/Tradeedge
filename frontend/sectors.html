@@ -140,6 +140,10 @@ const fmtL = v => v == null ? '—' : '₹' + (+v).toLocaleString('en-IN', { min
 const cls = v => v == null ? 'flatc' : (v > 0 ? 'up' : v < 0 ? 'down' : 'flatc');
 const sgn = v => v == null ? '—' : (v > 0 ? '+' : '') + v.toFixed(2) + '%';
 const pct = (ltp, base) => (ltp && base && base > 0) ? +(((ltp - base) / base) * 100).toFixed(2) : null;
+// Headline % = official exchange index (TradingView/NSE wala number). avgPrevPct sirf fallback
+// (MISC jahan koi index nahi). avgOpenPct ab sirf reference ke liye header me dikhta hai.
+const headPct = s => s.indexPct ?? s.avgPrevPct ?? 0;
+const headTag = s => s.indexPct != null ? (s.indexName || 'index') : 'computed avg (no index)';
 
 function indexBy() {
   BY = {};
@@ -149,13 +153,13 @@ function indexBy() {
 /* ---------- structural renders ---------- */
 function renderSectors() {
   const keepY = window.scrollY;
-  const maxAbs = Math.max(0.3, ...SECTORS.map(s => Math.abs(s.avgOpenPct ?? 0)));
+  const maxAbs = Math.max(0.3, ...SECTORS.map(s => Math.abs(headPct(s))));
   document.getElementById('sectorList').innerHTML = SECTORS.map(s => {
-    const v = s.avgOpenPct ?? 0;
+    const v = headPct(s);
     const w = Math.max(2, Math.abs(v) / maxAbs * 100);
     return `
     <div class="row ${ACTIVE === s.sector ? 'active' : ''}" data-sec="${s.sector}" onclick="pick('${s.sector}')"
-         title="${s.sector} · vs prev: ${sgn(s.avgPrevPct)}">
+         title="${s.sector} · ${headTag(s)} ${sgn(s.indexPct ?? s.avgPrevPct)} · vs open: ${sgn(s.avgOpenPct)} · vs prev(avg): ${sgn(s.avgPrevPct)}">
       <span class="nm">${EMO[s.sector] || '📦'} ${s.sector}<em>${s.stocks.length}</em></span>
       <span class="ud mono"></span>
       <span class="pc mono"></span>
@@ -178,7 +182,8 @@ function renderStocks() {
   el.innerHTML = `
     <div class="sp-head">
       <h2>${EMO[s.sector] || '📦'} ${s.sector}</h2>
-      <span class="avg mono ${cls(s.avgOpenPct)}" data-h="open"></span>
+      <span class="avg mono" data-h="idx" title="official exchange index"></span>
+      <span class="avg mono ${cls(s.avgOpenPct)}" style="font-size:10.5px" data-h="open"></span>
       <span class="avg mono ${cls(s.avgPrevPct)}" style="font-size:10.5px" data-h="prev"></span>
       <span class="sub mono">biggest mover first · ${SORT_KEY === 'prevPct' ? 'CHANGE%' : 'OPEN%'}</span>
     </div>
@@ -227,10 +232,10 @@ function paintCards() {
   for (const s of SECTORS) {
     const c = CARDS[s.sector];
     if (!c) continue;
-    const v = s.avgOpenPct ?? 0;
-    const maxAbs = Math.max(0.3, ...SECTORS.map(x => Math.abs(x.avgOpenPct ?? 0)));
-    c.pc.textContent = sgn(s.avgOpenPct);
-    c.pc.className = 'pc mono ' + cls(s.avgOpenPct);
+    const v = headPct(s);
+    const maxAbs = Math.max(0.3, ...SECTORS.map(x => Math.abs(headPct(x))));
+    c.pc.textContent = sgn(headPct(s));
+    c.pc.className = 'pc mono ' + cls(headPct(s));
     c.ud.innerHTML = `${s.up}<span class="up">↑</span> ${s.down}<span class="down">↓</span>${s.flat ? ` ${s.flat}<span class="flatc">=</span>` : ''}${s.noData ? ` ${s.noData}<span class="flatc">nd</span>` : ''}`;
     c.bar.className = 'bar ' + (v >= 0 ? 'pos' : 'neg');
     c.bar.style.width = Math.max(2, Math.abs(v) / maxAbs * 100) + '%';
@@ -263,7 +268,8 @@ function paintHead() {
   const s = SECTORS.find(x => x.sector === ACTIVE);
   if (!s) return;
   const el = document.getElementById('stockPanel');
-  const ho = el.querySelector('[data-h="open"]'), hp = el.querySelector('[data-h="prev"]');
+  const hi = el.querySelector('[data-h="idx"]'), ho = el.querySelector('[data-h="open"]'), hp = el.querySelector('[data-h="prev"]');
+  if (hi) { hi.textContent = sgn(headPct(s)) + ' ' + headTag(s); hi.className = 'avg mono ' + cls(headPct(s)); }
   if (ho) { ho.textContent = sgn(s.avgOpenPct) + ' vs open'; ho.className = 'avg mono ' + cls(s.avgOpenPct); }
   if (hp) { hp.textContent = sgn(s.avgPrevPct) + ' vs prev'; hp.className = 'avg mono ' + cls(s.avgPrevPct); }
 }

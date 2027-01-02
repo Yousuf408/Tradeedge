@@ -193,102 +193,6 @@ try {
 const USE_ROSTER = ROSTER.size >= ROSTER_REQUIRED;   // file missing -> behave like the old scan-wide universe
 const tokenOf = sym => TOKEN_BY_SYM[normSym(sym)] || ('NSE:' + sym);
 
-/* ---------------- LOCAL REF: industry + market cap, ONE TV call per day ----
-   These are the only two fields the TradingView scan supplies that your own
-   DB/broker cannot: the bucket key (industry) and the cap weight (mcap).
-   Fetched once per session (08:40-09:10 IST, or on first boot) into
-   .realSectors_ref.json. The live /api/sectors build NEVER calls TV.
-   mcap is a WEIGHT + tooltip only, and moves slowly, so a <=1-day-old value
-   is acceptable; asOf is exposed in /api/sectors/meta. */
-const REF_FILE = join(__dir, '.realSectors_ref.json');
-const SECTOR_SOURCE = (process.env.SECTOR_SOURCE || 'local').toLowerCase();   // 'local' | 'tv'
-let REF = loadRef();
-function loadRef() {
-  try {
-    const r = JSON.parse(readFileSync(REF_FILE, 'utf8'));
-    if (r && r.bySym && Object.keys(r.bySym).length >= ROSTER_MIN_MATCH) return r;
-  } catch { /* first boot */ }
-  return null;
-}
-function saveRef() {
-  try { writeFileSync(REF_FILE + '.tmp', JSON.stringify(REF)); renameSync(REF_FILE + '.tmp', REF_FILE); }
-  catch (e) { console.error('[realSectors] ref save fail:', e.message); }
-}
-async function refreshRefFromTV() {
-  const page = await tvPage(0);                       // 1 request, 2500 rows, mcap desc = roster superset
-  const bySym = {};
-  for (const r of page) {
-    const d = r && r.d; if (!d) continue;
-    const k = normSym(d[0]);
-    if (!k || !ROSTER.has(k)) continue;               // ref is roster-only
-    bySym[k] = { industry: d[7] || null, mcap: d[8] > 0 ? d[8] : null };
-  }
-  const n = Object.keys(bySym).length;
-  if (n < ROSTER_MIN_MATCH) throw new Error('TV ref too small: ' + n);
-  REF = { asOf: istDay(), at: new Date().toISOString(), bySym };
-  saveRef();
-  STATUS.refAsOf = REF.asOf; STATUS.refSize = n; STATUS.refErr = null;
-  console.log(`[realSectors] ref refreshed: ${n}/${ROSTER.size} symbols (1 TV call)`);
-  return REF;
-}
-const refWindow = () => {
-  const t = getIST(), d = t.getUTCDay(), mins = t.getUTCHours() * 60 + t.getUTCMinutes();
-  return d >= 1 && d <= 5 && mins >= 8 * 60 + 40 && mins <= 9 * 60 + 10;
-};
-function scheduleRef() {
-  const tick = () => {
-    if (REF && REF.asOf === istDay()) return;
-    if (!refWindow() && REF) return;                  // mid-day restart keeps yesterday's ref
-    refreshRefFromTV().catch(e => { STATUS.refErr = e.message; console.error('[realSectors] ref fail:', e.message); });
-  };
-  setTimeout(tick, 0).unref();      // deferred: STATUS/HOOKS are declared later in this module
-  setInterval(tick, 5 * 60000).unref();
-}
-if (SECTOR_SOURCE === 'local') scheduleRef();
-
-/* RVOL display = TV's time-of-day-normalised semantics: cumulative volume so far
-   vs the pace implied by the 10-day average. At 15:30 (elapsed=375) this equals
-   the raw today/avg10d ratio already used by autoTrader, which is left untouched. */
-function rvolCalc(vol, avg10d, elapsedMin) {
-  if (!(avg10d > 0) || vol == null || vol <= 0) return null;
-  const e = Math.min(375, Math.max(1, elapsedMin));
-  return (vol / avg10d) / (e / 375);      // unrounded: buildSectors() rounds once, like the TV path
-}
-const sessionMinutes = () => {
-  const t = getIST(), mins = t.getUTCHours() * 60 + t.getUTCMinutes();
-  if (mins <= 9 * 60 + 15) return 0;
-  if (mins >= 15 * 60 + 30) return 375;
-  return mins - (9 * 60 + 15);
-};
-
-/* LOCAL SCAN — emits the SAME 9-column row shape scanTV() returns, so
-   restrictToRoster/freezeRoster/buildSectors/applyIndices/overlayLive and the
-   HTTP response are all untouched. Values come from your own caches:
-   ltp/open/prev/volume = broker WS tick (tickMeta) with strategy_bs_snapshot
-   caches as the restart fallback; rvol = 10-day DB average; industry/mcap = ref. */
-function localScan() {
-  if (!REF) throw new Error('local ref missing — refreshRefFromTV() has not run yet');
-  if (!HOOKS || typeof HOOKS.tick !== 'function') throw new Error('local source needs hooks.tick (server.js)');
-  const elapsed = sessionMinutes();
-  const rows = [];
-  for (const [k, e] of ROSTER) {
-    const ref = REF.bySym[k];
-    if (!ref || !ref.industry) continue;              // never seen by TV -> not in table (same as today)
-    const t = HOOKS.tick(e.token) || {};
-    const ltp = t.ltp;
-    if (ltp == null || !(ltp > 0)) continue;          // fresh-only: no tick, no row, no carry
-    const open = t.open ?? null, prev = t.prev ?? null, vol = t.volume ?? null;
-    rows.push({ d: [
-      e.sym, ltp, open,
-      prev > 0 ? (ltp / prev - 1) * 100 : null,     // full precision: buildSectors re-derives prev from it
-      open > 0 ? (ltp / open - 1) * 100 : null,
-      vol, rvolCalc(vol, t.avgVol, elapsed), ref.industry, ref.mcap,
-    ] });
-  }
-  STATUS.scanRows = rows.length; STATUS.scanSource = 'local';
-  return rows;
-}
-
 /* ------------------------------------------------------------ market clock */
 const getIST = () => new Date(Date.now() + 5.5 * 3600 * 1000);
 function marketOpen() {
@@ -521,8 +425,7 @@ let STATUS = { tvOk: null, tvErr: null, snapDate: null, orbSyms: 0, lastBuild: n
                membershipDate: null, membershipAt: null, membershipSize: 0, membershipNew: 0, membershipCarried: 0,
                idxOk: 0, idxErr: 0,
                scanRows: 0, scanUnique: 0, rosterOn: false, rosterSize: 0, rosterMatched: 0,
-               rosterCovered: 0, rosterMissing: [],
-               refAsOf: null, refSize: 0, refErr: null, scanSource: SECTOR_SOURCE };
+               rosterCovered: 0, rosterMissing: [] };
 
 function saveSnap(sectors) {
   try {
@@ -573,15 +476,12 @@ async function getSectors() {
   const ttl = marketOpen() ? CACHE_TTL_LIVE : CACHE_TTL_OFF;
   if (CACHE.sectors && Date.now() - CACHE.ts < ttl) return CACHE;
   try {
-    const [rows, idx] = await Promise.all([
-      SECTOR_SOURCE === 'local' ? Promise.resolve(localScan()) : scanTV(),
-      fetchSectorIndices(),
-    ]);
+    const [rows, idx] = await Promise.all([scanTV(), fetchSectorIndices()]);
     // restrictToRoster runs BEFORE the freeze, so the day's frozen map can only ever
     // contain Nifty-500 symbols; the freeze then carries rows across transient TV gaps.
     const sectors = applyIndices(buildSectors(freezeRoster(restrictToRoster(rows))), idx);
     STATUS.rosterOn = USE_ROSTER;
-    CACHE = { ts: Date.now(), sectors, source: SECTOR_SOURCE === 'local' ? 'local-broker' : 'tradingview-live' };
+    CACHE = { ts: Date.now(), sectors, source: 'tradingview-live' };
     STATUS.tvOk = new Date().toISOString(); STATUS.tvErr = null; STATUS.lastBuild = STATUS.tvOk;
     saveSnap(sectors);
     queueOrbWarm(sectors);
@@ -794,8 +694,7 @@ async function realSectorsHandler(req, res) {
       const c = await getSectors().catch(() => CACHE);
       return send(200, {
         ok: true, live: !!(c && c.sectors), source: c.source, marketOpen: marketOpen(),
-        lastError: STATUS.tvErr, sectorSource: SECTOR_SOURCE,
-        ref: { asOf: STATUS.refAsOf, size: STATUS.refSize, err: STATUS.refErr },
+        lastError: STATUS.tvErr,
         priceSource: HOOKS ? 'broker-ws overlay active' : 'tradingview only (15-min delayed)',
         cacheAgeMs: c.ts ? Date.now() - c.ts : null,
         roster: { on: USE_ROSTER, size: ROSTER.size, matched: STATUS.rosterMatched,
@@ -831,12 +730,6 @@ export function registerRealSectors(app, auth, hooks) {
   console.log('[realSectors] mounted /api/sectors (real-time TV source)');
 }
 export { realSectorsHandler };
-
-/* test seam — used by test/realSectors.local.test.mjs only */
-export const _internal = {
-  localScan, buildSectors, restrictToRoster, rvolCalc, sessionMinutes, normSym, tvPage, overlayLive,
-  setRef: r => { REF = r; }, setHooks: h => { HOOKS = h; }, getRoster: () => ROSTER,
-};
 
 /* standalone: node realSectors.js */
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop())) {
